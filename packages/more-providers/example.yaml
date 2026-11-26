@@ -3,7 +3,7 @@ defaults:
     exclude:
       - { match: '-(free|preview)$' }
   modelDefaults:
-    - { match: '-sol$', contextWindow: 500000 }
+    - { match: '-sol$', contextWindow: 500000, defaultReasoning: medium }
     - { match: '^gpt-6', input: [text, image] }
 
 providers:

@@ -32,9 +32,12 @@ export interface ModelMetadata {
   reasoning?: false | string[]
 }
 
+export type ReasoningEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
 /** One ordered `modelDefaults` rule; the first rule declaring a field wins for that field. */
 export interface ModelDefault extends ModelMetadata {
   pattern: RegExp
+  defaultReasoning?: ReasoningEffort
 }
 
 /** The API-key provider kinds. */
@@ -49,7 +52,15 @@ export interface ResolvedConfig {
 const PROVIDER_ID = /^[a-z0-9][a-z0-9-]*$/u
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u
 const SECRET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/u
-const THINKING_LEVELS = new Set(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const THINKING_LEVELS: ReadonlySet<string> = new Set([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+])
 const CHATGPT_ROUTE = 'chatgpt'
 const PROVIDER_KEYS = new Set([
   'kind',
@@ -95,7 +106,6 @@ const CHATGPT_REJECTED = new Map([
   ['models', 'the chatgpt model catalog is discovered live; remove models'],
   ['modelsURL', 'the chatgpt model catalog is discovered live; remove modelsURL'],
   ['contextWindows', 'the chatgpt catalog carries its own context windows; remove contextWindows'],
-  ['modelDefaults', 'the chatgpt catalog carries its own model metadata; remove modelDefaults'],
   ['compat', 'the chatgpt provider owns its wire compatibility; remove compat'],
   ['headers', 'the chatgpt provider owns its request headers; remove headers'],
   ['zdr', 'the chatgpt provider owns its request headers; remove zdr'],
@@ -116,6 +126,7 @@ const MODEL_DEFAULT_KEYS = new Set([
   'maxTokens',
   'input',
   'reasoning',
+  'defaultReasoning',
 ])
 const FILTER_KEYS = new Set(['include', 'exclude'])
 const PATTERN_KEYS = new Set(['match', 'flags'])
@@ -350,6 +361,24 @@ function optionalReasoning(
   return levels
 }
 
+function isReasoningEffort(value: string): value is ReasoningEffort {
+  return THINKING_LEVELS.has(value)
+}
+
+function optionalThinkingLevel(
+  raw: Record<string, unknown>,
+  key: string,
+  path: string,
+): ReasoningEffort | undefined {
+  const value = raw[key]
+  if (value === undefined || value === null) return undefined
+  const fieldPath = `${path}.${key}`
+  if (typeof value !== 'string' || !isReasoningEffort(value)) {
+    fail(fieldPath, 'expected one of off, minimal, low, medium, high, xhigh, max')
+  }
+  return value
+}
+
 function parseModels(raw: Record<string, unknown>, path: string): ModelConfig[] | undefined {
   const value = raw.models
   if (value === undefined || value === null) return undefined
@@ -407,19 +436,25 @@ function parseModelDefaults(
     const maxTokens = optionalPositiveInteger(record, 'maxTokens', rulePath)
     const input = optionalInput(record, 'input', rulePath)
     const reasoning = optionalReasoning(record, 'reasoning', rulePath)
+    const defaultReasoning = optionalThinkingLevel(record, 'defaultReasoning', rulePath)
     if (
       contextWindow === undefined &&
       maxTokens === undefined &&
       input === undefined &&
-      reasoning === undefined
+      reasoning === undefined &&
+      defaultReasoning === undefined
     ) {
-      fail(rulePath, 'set at least one of contextWindow, maxTokens, input, reasoning')
+      fail(
+        rulePath,
+        'set at least one of contextWindow, maxTokens, input, reasoning, defaultReasoning',
+      )
     }
     const rule: ModelDefault = { pattern }
     if (contextWindow !== undefined) rule.contextWindow = contextWindow
     if (maxTokens !== undefined) rule.maxTokens = maxTokens
     if (input !== undefined) rule.input = input
     if (reasoning !== undefined) rule.reasoning = reasoning
+    if (defaultReasoning !== undefined) rule.defaultReasoning = defaultReasoning
     return rule
   })
 }
@@ -567,6 +602,44 @@ function parseKind(
   return fail(`${path}.kind`, 'expected builtin, custom, command-code, or chatgpt')
 }
 
+function reasoningPolicyRules(
+  rules: readonly ModelDefault[] | undefined,
+): ModelDefault[] | undefined {
+  const selected = rules?.flatMap((rule) =>
+    rule.defaultReasoning === undefined
+      ? []
+      : [{ pattern: rule.pattern, defaultReasoning: rule.defaultReasoning }],
+  )
+  return selected === undefined || selected.length === 0 ? undefined : selected
+}
+
+function requireReasoningPolicyOnly(
+  rules: readonly ModelDefault[] | undefined,
+  path: string,
+  kind: string,
+): void {
+  for (const [index, rule] of (rules ?? []).entries()) {
+    if (
+      rule.contextWindow !== undefined ||
+      rule.maxTokens !== undefined ||
+      rule.input !== undefined ||
+      rule.reasoning !== undefined
+    ) {
+      fail(
+        `${path}.modelDefaults[${index}]`,
+        `${kind} modelDefaults only supports defaultReasoning`,
+      )
+    }
+  }
+}
+
+function mergeDefaultReasoningRules(
+  provider: readonly ModelDefault[] | undefined,
+  global: readonly ModelDefault[] | undefined,
+): ModelDefault[] | undefined {
+  return mergeModelDefaults(reasoningPolicyRules(provider), reasoningPolicyRules(global))
+}
+
 /** Parse one API-key provider into its build spec; every kind owns its fields, so the others are rejected. */
 function parseApiKeyProvider(
   providerId: string,
@@ -587,6 +660,12 @@ function parseApiKeyProvider(
   }
   const displayName = optionalString(raw, 'displayName', path) ?? providerId
   const accounts = parseAccounts(raw, path, secretDir, providerId, displayName, enabled)
+  const providerModelDefaults = parseModelDefaults(raw, path)
+  if (kind !== 'custom') requireReasoningPolicyOnly(providerModelDefaults, path, kind)
+  const defaultReasoningRules = mergeDefaultReasoningRules(
+    providerModelDefaults,
+    defaults?.modelDefaults,
+  )
   const common = {
     providerId,
     route: routeId ?? providerId,
@@ -594,6 +673,7 @@ function parseApiKeyProvider(
     enabled,
     accounts,
     ...(filter === undefined ? {} : { filter }),
+    ...(defaultReasoningRules === undefined ? {} : { defaultReasoningRules }),
   }
 
   for (const key of CHATGPT_ONLY) {
@@ -609,7 +689,6 @@ function parseApiKeyProvider(
         'zdr',
         'models',
         'contextWindows',
-        'modelDefaults',
         'compat',
         'headers',
       ]) {
@@ -620,15 +699,7 @@ function parseApiKeyProvider(
       return { ...common, kind: 'builtin', catalog }
     }
     case 'command-code': {
-      for (const key of [
-        'catalog',
-        'api',
-        'models',
-        'contextWindows',
-        'modelDefaults',
-        'compat',
-        'headers',
-      ]) {
+      for (const key of ['catalog', 'api', 'models', 'contextWindows', 'compat', 'headers']) {
         rejectIfSet(raw, key, path, 'is not supported on a command-code provider')
       }
       const baseURL = optionalUrl(raw, 'baseURL', path, false)
@@ -655,10 +726,7 @@ function parseApiKeyProvider(
         parseContextWindows(raw, path),
         defaults?.contextWindows,
       )
-      const modelDefaults = mergeModelDefaults(
-        parseModelDefaults(raw, path),
-        defaults?.modelDefaults,
-      )
+      const modelDefaults = mergeModelDefaults(providerModelDefaults, defaults?.modelDefaults)
       if (modelsURL === undefined && models === undefined) {
         fail(path, 'custom provider needs modelsURL or models')
       }
@@ -686,6 +754,7 @@ function parseChatGptProvider(
   path: string,
   filter: ModelFilter | undefined,
   enabled: boolean,
+  globalModelDefaults: readonly ModelDefault[] | undefined,
 ): ChatGptProviderSpec {
   for (const [key, entry] of Object.entries(raw)) {
     if (entry === null) fail(`${path}.${key}`, 'null is not a valid provider option')
@@ -693,6 +762,12 @@ function parseChatGptProvider(
   for (const [key, hint] of CHATGPT_REJECTED) {
     rejectIfSet(raw, key, path, hint)
   }
+  const providerModelDefaults = parseModelDefaults(raw, path)
+  requireReasoningPolicyOnly(providerModelDefaults, path, 'chatgpt')
+  const defaultReasoningRules = mergeDefaultReasoningRules(
+    providerModelDefaults,
+    globalModelDefaults,
+  )
   const displayName = optionalString(raw, 'displayName', path) ?? 'ChatGPT (OpenAI)'
   const baseURL = optionalUrl(raw, 'baseURL', path, false)
   const clientVersion = rawString(raw, 'clientVersion', path)
@@ -705,6 +780,7 @@ function parseChatGptProvider(
     kind: 'chatgpt',
     displayName,
     enabled,
+    ...(defaultReasoningRules === undefined ? {} : { defaultReasoningRules }),
     config: {
       ...(baseURL === undefined ? {} : { baseURL }),
       ...(clientVersion === undefined ? {} : { clientVersion }),
@@ -779,7 +855,8 @@ function parseProvider(
   const kind = parseKind(raw, path, providerId)
   const filter = combineFilters(defaults?.filter, parseFilter(raw, path))
   const enabled = optionalBoolean(raw, 'enabled', path) !== false
-  if (kind === 'chatgpt') return parseChatGptProvider(raw, path, filter, enabled)
+  if (kind === 'chatgpt')
+    return parseChatGptProvider(raw, path, filter, enabled, defaults?.modelDefaults)
   return parseApiKeyProvider(providerId, raw, path, kind, secretDir, filter, enabled, defaults)
 }
 

@@ -9,9 +9,11 @@ import type {
   PreparedAdapterCall,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { PiAiAdapterOptions } from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import type { ModelDefault } from '../config.js'
+import { defaultReasoningOf } from '../reasoning.js'
 import { classifyFailure } from './failure-class.js'
 import type { AccountPool, PoolAccount } from './pool.js'
 import { withAttemptAccount } from './pool.js'
@@ -28,6 +30,8 @@ type AttemptOutcome =
 /** Adapter options plus the live pools by route, read once per stream. */
 export interface FailoverPiAiAdapterOptions extends PiAiAdapterOptions {
   pools: () => ReadonlyMap<string, AccountPool>
+  defaultReasoning?: ReadonlyMap<string, readonly ModelDefault[]>
+  onUnsupportedDefaultReasoning?: (provider: string, model: string, effort: string) => void
 }
 
 /**
@@ -36,10 +40,31 @@ export interface FailoverPiAiAdapterOptions extends PiAiAdapterOptions {
  */
 export class FailoverPiAiAdapter extends PiAiAdapter {
   private readonly pools: () => ReadonlyMap<string, AccountPool>
+  private readonly defaultReasoning: ReadonlyMap<string, readonly ModelDefault[]>
+  private readonly onUnsupportedDefaultReasoning:
+    | ((provider: string, model: string, effort: string) => void)
+    | undefined
 
   constructor(options: FailoverPiAiAdapterOptions) {
     super(options)
     this.pools = options.pools
+    this.defaultReasoning = options.defaultReasoning ?? new Map()
+    this.onUnsupportedDefaultReasoning = options.onUnsupportedDefaultReasoning
+  }
+
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal) {
+    const info = await super.resolveModel(provider, model, signal)
+    const effort = defaultReasoningOf(this.defaultReasoning.get(provider), model)
+    if (effort === undefined) return info
+    const effortId = ReasoningEffortId(effort)
+    if (!info.reasoning?.efforts.some((entry) => entry.id === effortId)) {
+      this.onUnsupportedDefaultReasoning?.(provider, model, effort)
+      return info
+    }
+    return {
+      ...info,
+      reasoning: { ...info.reasoning, defaultEffort: effortId },
+    }
   }
 
   /**

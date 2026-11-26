@@ -34,6 +34,8 @@ import type { Logger } from '@deepseek-ai/cordis'
 import { debugQuietly } from '../../diagnostics.js'
 import type { FetchLike } from '../../oauth/transport.js'
 import { isRecord } from '../../record.js'
+import type { ModelDefault } from '../../config.js'
+import { defaultReasoningOf } from '../../reasoning.js'
 import type { ProviderImageServices } from '../../runtime.js'
 import type { ModelCatalog } from './catalog.js'
 import { oauthHeaders } from './auth.js'
@@ -55,6 +57,8 @@ export interface AdapterOptions {
   baseURL: string
   defaultReasoningEffort: string
   defaultReasoningEfforts: string[]
+  defaultReasoningRules?: readonly ModelDefault[]
+  onUnsupportedDefaultReasoning?: (provider: string, model: string, effort: string) => void
   defaultContextWindow: number
   refreshMarginMs: number
   promptCacheKey: boolean
@@ -368,6 +372,14 @@ export class OpenAiOauthAdapter extends LlmAdapter {
     const cfg = this.options
     const contextWindow = entry.contextWindow ?? cfg.defaultContextWindow
     const efforts = entry.reasoning.length > 0 ? entry.reasoning : cfg.defaultReasoningEfforts
+    const requestedDefault = defaultReasoningOf(cfg.defaultReasoningRules, entry.id)
+    const defaultEffort =
+      requestedDefault !== undefined && efforts.includes(requestedDefault)
+        ? requestedDefault
+        : cfg.defaultReasoningEffort
+    if (requestedDefault !== undefined && defaultEffort !== requestedDefault) {
+      cfg.onUnsupportedDefaultReasoning?.(provider, model, requestedDefault)
+    }
     return {
       provider,
       id: entry.id,
@@ -379,7 +391,7 @@ export class OpenAiOauthAdapter extends LlmAdapter {
           id: ReasoningEffortId(effort),
           name: REASONING_EFFORT_NAMES[effort] ?? effort,
         })),
-        defaultEffort: ReasoningEffortId(cfg.defaultReasoningEffort),
+        defaultEffort: ReasoningEffortId(defaultEffort),
       },
     }
   }

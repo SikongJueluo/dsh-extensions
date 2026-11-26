@@ -17,6 +17,7 @@ import type { FetchLike } from '../../oauth/transport.js'
 import { OAUTH_CREDENTIAL_SCOPE, PACKAGE_NAME } from '../../identity.js'
 import { isRecord } from '../../record.js'
 import type { ProviderImageServices } from '../../runtime.js'
+import type { ModelDefault } from '../../config.js'
 import type { ModelFilter } from '../../catalog/filter.js'
 import { CREDENTIAL_ID, PROVIDER, SETTINGS_NAMESPACE } from './identity.js'
 
@@ -45,6 +46,8 @@ interface ResolvedOptions {
   defaultContextWindow: number
   defaultReasoningEffort: string
   defaultReasoningEfforts: string[]
+  defaultReasoningRules?: readonly ModelDefault[]
+  onUnsupportedDefaultReasoning?: (provider: string, model: string, effort: string) => void
   promptCacheKey: boolean
 }
 
@@ -52,6 +55,8 @@ interface ResolvedOptions {
 function resolveAdapterOptions(
   config: ResolvedChatGptConfig,
   displayName: string,
+  defaultReasoningRules?: readonly ModelDefault[],
+  onUnsupportedDefaultReasoning?: (provider: string, model: string, effort: string) => void,
 ): ResolvedOptions {
   return {
     displayName,
@@ -61,6 +66,8 @@ function resolveAdapterOptions(
     defaultContextWindow: config.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
     defaultReasoningEffort: 'high',
     defaultReasoningEfforts: [...DEFAULT_REASONING_EFFORTS],
+    ...(defaultReasoningRules === undefined ? {} : { defaultReasoningRules }),
+    ...(onUnsupportedDefaultReasoning === undefined ? {} : { onUnsupportedDefaultReasoning }),
     promptCacheKey: config.promptCacheKey ?? true,
   }
 }
@@ -71,6 +78,8 @@ export interface RegisterChatGptDeps {
   config: ResolvedChatGptConfig
   tokens: OAuthProvidersService
   images: ProviderImageServices
+  defaultReasoningRules?: readonly ModelDefault[]
+  onUnsupportedDefaultReasoning?: (provider: string, model: string, effort: string) => void
 }
 
 /** Read-only ChatGPT route facts for the providers snapshot. */
@@ -105,10 +114,23 @@ export interface ChatGptRegistration {
 /** Wire the ChatGPT provider: LLM route, catalog, token store, sign-in. */
 export function registerChatGpt(
   ctx: Context,
-  { channel, displayName, tokens, config, images }: RegisterChatGptDeps,
+  {
+    channel,
+    displayName,
+    tokens,
+    config,
+    images,
+    defaultReasoningRules,
+    onUnsupportedDefaultReasoning,
+  }: RegisterChatGptDeps,
 ): ChatGptRegistration {
   const log = ctx.logger(`${PACKAGE_NAME}/chatgpt`)
-  const options = resolveAdapterOptions(config, displayName)
+  const options = resolveAdapterOptions(
+    config,
+    displayName,
+    defaultReasoningRules,
+    onUnsupportedDefaultReasoning,
+  )
   log.info('loaded (provider=%s, baseURL=%s)', PROVIDER, options.baseURL)
 
   let fetchPromise: Promise<FetchLike> | undefined

@@ -273,7 +273,7 @@ describe('resolveConfig: regex model defaults', () => {
     expect(() => resolveConfig(documentWith([]))).toThrow(ConfigError)
   })
 
-  it('rejects model defaults on a builtin provider', () => {
+  it('rejects model metadata rules on a builtin provider', () => {
     expect(() =>
       resolveConfig({
         providers: {
@@ -285,6 +285,55 @@ describe('resolveConfig: regex model defaults', () => {
         },
       }),
     ).toThrow(ConfigError)
+  })
+
+  it('applies global and provider default reasoning rules to every provider kind', () => {
+    const resolved = resolveConfig({
+      defaults: {
+        modelDefaults: [
+          { match: '^gpt', defaultReasoning: 'medium', reasoning: ['low', 'medium'] },
+        ],
+      },
+      providers: {
+        zai: {
+          kind: 'builtin',
+          apiKeyEnv: TEST_ENV_KEY,
+          modelDefaults: [{ match: '^gpt', defaultReasoning: 'high' }],
+        },
+        command: { kind: 'command-code', apiKeyEnv: TEST_ENV_KEY },
+        gateway: {
+          ...catalogProvider,
+          modelDefaults: [{ match: '^gpt', defaultReasoning: 'high' }],
+        },
+        chatgpt: {
+          kind: 'chatgpt',
+          modelDefaults: [{ match: '^gpt', defaultReasoning: 'high' }],
+        },
+      },
+    })
+    const specs = toProviderSpecs(resolved)
+
+    for (const spec of specs) {
+      expect(spec.defaultReasoningRules?.[0]?.defaultReasoning).toBe(
+        spec.route === 'command' ? 'medium' : 'high',
+      )
+      expect(spec.defaultReasoningRules?.map((rule) => rule.defaultReasoning)).toEqual(
+        spec.route === 'command' ? ['medium'] : ['high', 'medium'],
+      )
+    }
+    const custom = resolved.providers.find((provider) => provider.kind === 'custom')
+    expect(custom?.modelDefaults).toEqual(
+      expect.arrayContaining([expect.objectContaining({ reasoning: ['low', 'medium'] })]),
+    )
+    expect(
+      resolved.providers.find((provider) => provider.kind === 'builtin')?.defaultReasoningRules,
+    ).toHaveLength(2)
+  })
+
+  it('rejects unsupported default reasoning values', () => {
+    expect(() =>
+      resolveConfig(documentWith([{ match: '^gpt', defaultReasoning: 'ultra' }])),
+    ).toThrow(/defaultReasoning: expected one of/u)
   })
 
   it('inherits provider rules into the pool but refuses account-level rules', () => {

@@ -18,6 +18,7 @@ import {
 } from './status.js'
 import { PACKAGE_NAME, PLUGIN_NAME } from './identity.js'
 import { createProviderImageServices } from './runtime.js'
+import { registerRecentModels } from './recent.js'
 import type { ChatGptStatusView } from './providers/chatgpt/index.js'
 
 export { PACKAGE_NAME, PLUGIN_NAME } from './identity.js'
@@ -81,6 +82,7 @@ export const inject = ['llm']
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const log = ctx.logger(PACKAGE_NAME)
+  registerRecentModels(ctx)
   const store = registerConfig(ctx, {
     filename: 'more-providers.yaml',
     configFile: config.configFile,

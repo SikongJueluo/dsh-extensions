@@ -21,6 +21,7 @@ interface SpecBase {
   route: string
   displayName: string
   enabled: boolean
+  defaultReasoningRules?: readonly ModelDefault[]
 }
 
 interface ApiKeySpecBase extends SpecBase {

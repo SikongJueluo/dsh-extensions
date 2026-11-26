@@ -3,12 +3,26 @@
  * @module dsh-more-providers/reasoning
  */
 import type { ThinkingLevelMap } from '@earendil-works/pi-ai'
+import type { ModelDefault } from './config.js'
 
 const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
 export const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS)
 
 export const DEFAULT_THINKING_LEVELS = ['low', 'medium', 'high'] as const
+
+export function defaultReasoningOf(
+  rules: readonly ModelDefault[] | undefined,
+  model: string,
+): string | undefined {
+  for (const rule of rules ?? []) {
+    rule.pattern.lastIndex = 0
+    if (rule.pattern.test(model) && rule.defaultReasoning !== undefined) {
+      return rule.defaultReasoning
+    }
+  }
+  return undefined
+}
 
 /**
  * Expand the declared levels into pi-ai's full map: undeclared levels become unavailable, and a declared `off` stays unset so the wire omits the effort.

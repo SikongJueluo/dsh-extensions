@@ -42,7 +42,7 @@ import type {
   CustomProviderSpec,
   ProviderSpec,
 } from './spec.js'
-import type { ModelConfig } from '../config.js'
+import type { ModelConfig, ModelDefault } from '../config.js'
 
 const DEFAULT_RETRY_POLICY = {
   mode: 'normal' as const,
@@ -70,6 +70,7 @@ const AUTH: PiAiAdapterOptions['auth'] = {
 export interface BuildOutcome {
   profiles: Map<string, ResolvedPiAiProviderProfile>
   accounts: Map<string, RouteAccounts>
+  defaultReasoning: ReadonlyMap<string, readonly ModelDefault[]>
   reports: ReadonlyMap<string, RouteBuildReport>
   chatgpt?: ChatGptProviderSpec
 }
@@ -268,10 +269,14 @@ export async function buildRoutes(
 ): Promise<BuildOutcome> {
   const profiles = new Map<string, ResolvedPiAiProviderProfile>()
   const accounts = new Map<string, RouteAccounts>()
+  const defaultReasoning = new Map<string, readonly ModelDefault[]>()
   const reports = new Map<string, RouteBuildReport>()
   let chatgpt: ChatGptProviderSpec | undefined
 
   for (const spec of specs) {
+    if (spec.defaultReasoningRules !== undefined) {
+      defaultReasoning.set(spec.route, spec.defaultReasoningRules)
+    }
     if (spec.kind === 'chatgpt') {
       chatgpt = spec
       continue
@@ -357,7 +362,13 @@ export async function buildRoutes(
     registerRoute(spec, built, members, coverage, profiles, accounts)
     reports.set(spec.route, routeReport(spec.route, true, built))
   }
-  return { profiles, accounts, reports, ...(chatgpt === undefined ? {} : { chatgpt }) }
+  return {
+    profiles,
+    accounts,
+    defaultReasoning,
+    reports,
+    ...(chatgpt === undefined ? {} : { chatgpt }),
+  }
 }
 
 /** The live plugin-side registration one plugin instance owns; every applied generation replaces its adapter. */
@@ -392,7 +403,12 @@ function poolsOf(outcome: BuildOutcome | undefined): ReadonlyMap<string, Account
 function mountChatGpt(
   ctx: Context,
   spec: ChatGptProviderSpec,
-  plumbing: { tokens: OAuthProvidersService; channel: AuthChannel; images: ProviderImageServices },
+  plumbing: {
+    tokens: OAuthProvidersService
+    channel: AuthChannel
+    images: ProviderImageServices
+    onUnsupportedDefaultReasoning: (provider: string, model: string, effort: string) => void
+  },
 ): ChatGptMount {
   let registration: ChatGptRegistration | undefined
   let disposed = false
@@ -404,6 +420,10 @@ function mountChatGpt(
       tokens: plumbing.tokens,
       config: spec.config,
       images: plumbing.images,
+      ...(spec.defaultReasoningRules === undefined
+        ? {}
+        : { defaultReasoningRules: spec.defaultReasoningRules }),
+      onUnsupportedDefaultReasoning: plumbing.onUnsupportedDefaultReasoning,
     })
   })
   return {
@@ -433,6 +453,23 @@ interface Generation {
  */
 export function createRegistry(ctx: Context, deps: RegistryDeps): Registry {
   const accounts = new Map<string, RouteAccounts>()
+  const log = ctx.logger('dsh-more-providers')
+  const warnedDefaultReasoning = new Set<string>()
+  const warnUnsupportedDefaultReasoning = (
+    provider: string,
+    model: string,
+    effort: string,
+  ): void => {
+    const key = JSON.stringify([provider, model, effort])
+    if (warnedDefaultReasoning.has(key)) return
+    warnedDefaultReasoning.add(key)
+    log.warn(
+      'more-providers: %s model %s does not support configured default reasoning effort %s; keeping the adapter default',
+      provider,
+      model,
+      effort,
+    )
+  }
   let keyService: ProviderKeys | undefined
   let current: BuildOutcome | undefined
   let generation: Generation | undefined
@@ -446,6 +483,8 @@ export function createRegistry(ctx: Context, deps: RegistryDeps): Registry {
       resolveApiKey: async (provider) => keyService?.key(provider),
       auth: AUTH,
       pools: () => poolsOf(outcome),
+      defaultReasoning: outcome.defaultReasoning,
+      onUnsupportedDefaultReasoning: warnUnsupportedDefaultReasoning,
     })
 
   const plumbing = (): { tokens: OAuthProvidersService; channel: AuthChannel } => {
@@ -455,7 +494,11 @@ export function createRegistry(ctx: Context, deps: RegistryDeps): Registry {
   }
 
   const mount = (spec: ChatGptProviderSpec): ChatGptMount =>
-    mountChatGpt(ctx, spec, { ...plumbing(), images: deps.images })
+    mountChatGpt(ctx, spec, {
+      ...plumbing(),
+      images: deps.images,
+      onUnsupportedDefaultReasoning: warnUnsupportedDefaultReasoning,
+    })
 
   /** Put the previous adapter back after a refused generation; returns why that failed, if it did. */
   const restoreAdapter = (previous: Generation): string | undefined => {

@@ -132,6 +132,7 @@ defaults:
     - { match: '-astra$', contextWindow: 272000 }
     - { match: '-sol$', contextWindow: 500000 }
     - { match: '-(astra|sol|terra)$', reasoning: [low, medium, high, xhigh, max] }
+    - { match: '^gpt-', defaultReasoning: medium }
   contextWindows:
     gpt-6.2-sol: 272000
   filter:
@@ -161,9 +162,12 @@ providers:
 filter 的叠加是刻意的：`defaults.filter` 是兜底，若按"provider 覆盖"处理，某个 provider 随手写一条
 `exclude` 就会把整体兜底击穿。要放开某个模型，改 `defaults`，不要指望在 provider 上做减法。
 
-作用范围：`defaults.modelDefaults` 与 `defaults.contextWindows` **只作用于 `custom` provider**
-（`builtin` 的元数据来自 pi-ai 目录，`chatgpt` 来自 Codex 后端，硬塞会覆盖它们自己的真值）；
-`defaults.filter` 作用于**所有** provider，包括 `builtin` 与 `chatgpt`。
+作用范围：`modelDefaults` 中的 `defaultReasoning` 是默认选择策略，作用于本插件管理的**全部**
+provider（`custom` / `builtin` / `command-code` / `chatgpt`）；provider 自己的规则优先于
+`defaults.modelDefaults`。它不影响 DSH 官方或其他插件注册的路由。
+`contextWindow` / `maxTokens` / `input` / `reasoning` 等模型元数据以及
+`defaults.contextWindows` 仍然**只作用于 `custom` provider**，不覆盖其他目录的能力声明；
+`defaults.filter` 也作用于本插件管理的全部 provider。
 
 ### `providers.chatgpt`
 
@@ -177,6 +181,7 @@ ChatGPT 订阅走统一的 provider 形状：`kind: chatgpt`，LLM 路由固定�
 | `enabled` | `true` | `false` 关闭。**只停止注册与显示，不删除凭据** |
 | `displayName` | `ChatGPT (OpenAI)` | 选择器显示名 |
 | `filter` | 无 | 与其它 provider 同款的模型白/黑名单 |
+| `modelDefaults` | 无 | 按模型匹配的 `defaultReasoning` 规则，可覆盖全局默认档位 |
 | `baseURL` | `https://chatgpt.com/backend-api/codex` | Codex Responses 后端地址，绝对 http(s) URL |
 | `clientVersion` | 省略/留空 = 取 npm 上 `@openai/codex` 最新版 | 报给后端的 client 版本 |
 | `refreshMarginMs` | `86400000`（24h） | 距过期多久开始刷新 OAuth 授权（正整数，毫秒） |
@@ -193,7 +198,7 @@ ChatGPT 订阅走统一的 provider 形状：`kind: chatgpt`，LLM 路由固定�
 
 | kind | 含义 | 必填 |
 |---|---|---|
-| `builtin` | 使用 pi-ai 内置 catalog（ZAI / OpenCode / Moonshot / MiniMax …） | `catalog` 可省，默认 provider id；**不接受** `api` / `baseURL` / `modelsURL` / `models` / `contextWindows` / `modelDefaults` / `compat` / `headers` / `zdr` |
+| `builtin` | 使用 pi-ai 内置 catalog（ZAI / OpenCode / Moonshot / MiniMax …） | `catalog` 可省，默认 provider id；**不接受** `api` / `baseURL` / `modelsURL` / `models` / `contextWindows` / `compat` / `headers` / `zdr`；`modelDefaults` 仅接受 `defaultReasoning` 策略 |
 | `custom` | 手写 OpenAI/Anthropic 兼容 endpoint | `api`、`baseURL`；`modelsURL` 或 `models` 至少一个 |
 | `command-code` | Command Code 的混合协议目录 | 只有 key；可选 `baseURL` / `modelsURL` / `zdr` |
 | `chatgpt` | ChatGPT 订阅（OAuth，见上） | 只有 `kind` 必填 |
@@ -255,9 +260,10 @@ apiKeyEnv: MDKJ_STABLE_GPT_API_KEY                           # 环境变量
 | `input` | `[text]` | 支持 `text` / `image` |
 | `reasoning` | `[low, medium, high]` | `false` 关闭；数组可用 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` |
 
-模型多时用 `modelDefaults` 按正则批量补元数据。它只存在于 `custom` provider 上，account
-继承 provider 的规则、不能自定义；规则只作用于 `modelsURL` 返回的模型，目录失败/为空时
-它们不生效（此时只有静态 `models` 与 `contextWindows` 生效）：
+模型多时用 `modelDefaults` 按正则批量补元数据。**元数据字段**只在 `custom` provider 上生效，account
+继承 provider 的规则、不能自定义；这些字段只作用于 `modelsURL` 返回的模型，目录失败/为空时
+不生效（此时只有静态 `models` 与 `contextWindows` 生效）。`defaultReasoning` 的范围独立于
+元数据：适用于所有 provider 类型，也适用于静态模型与目录回退后的模型。
 
 ```yaml
 modelDefaults:
@@ -297,6 +303,48 @@ contextWindows:
 
 `modelsURL` 拉取成功时优先用目录；目录缺的字段会由同 id 的静态 `models` 补齐。目录失败/为空时
 整体回退静态 `models`；两者都没有则跳过该 provider（只影响这一条路由）。
+
+#### 默认思考强度（`defaultReasoning`）
+
+`reasoning` 声明模型**支持哪些档位**，`defaultReasoning` 决定选择模型时的**默认档位**，两者独立：
+
+```yaml
+defaults:
+  modelDefaults:
+    - { match: '^gpt-', defaultReasoning: medium }
+
+providers:
+  openai:
+    kind: builtin
+    apiKeyEnv: OPENAI_API_KEY
+    modelDefaults:
+      - { match: '^gpt-', defaultReasoning: high }
+  chatgpt:
+    kind: chatgpt
+    modelDefaults:
+      - { match: '.*', defaultReasoning: medium }
+```
+
+- 接受 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`。
+- 按 provider 规则在前、全局规则在后的顺序，取第一条命中且声明 `defaultReasoning` 的规则。
+- 只有模型当前声明支持该档位时才应用；不支持时保留适配器原有默认，并对同一问题去重告警，
+  不会擅自替换成其他档位，也不会扩大模型能力。
+- 未配置时行为不变；请求中显式指定的档位优先。Web 手动选择档位仍沿用宿主现有的保存语义。
+- `builtin` / `command-code` / `chatgpt` 的 provider 级 `modelDefaults` 只接受
+  `match`、`flags` 与 `defaultReasoning`，不能借此覆写目录的窗口、模态或可用档位。
+
+### 最近使用的模型（Recent）
+
+输入框模型根菜单中的 **Recent** 打开独立选择列表，不注册虚假的 provider，也不改变真实请求路由。
+
+- 每个 DSH profile 在宿主本机保留最近 **5 个不同的 provider/model**，按最近请求时间排序。
+  同一 profile 的会话与连接设备共享，其他 profile 独立。
+- 从功能启用后开始记录用户主会话实际发起的模型请求，覆盖所有 provider；不扫描已有会话历史，
+  不记录子代理、后台任务或工具内部的模型调用。
+- 只保存真实 provider、模型 ID 和使用时间，**不保存思考强度**。点击时使用该模型当前的默认档位，
+  与原生模型列表的选择行为一致。
+- 不在当前可选目录中的模型暂时隐藏，但不从历史中删除；没有记录或所有记录都不可选时，
+  整个 Recent 入口隐藏，之后有可用记录才显示。
 
 ### 过滤（`filter`）
 

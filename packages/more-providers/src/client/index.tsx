@@ -1,5 +1,6 @@
 import { ConfigStatusToast, type DshClientContext } from '@dsh-extensions/ui'
 import { registerProvidersSettings } from './providers'
+import { registerRecentModels } from './recent'
 import './styles.css'
 
 function apply(ctx: DshClientContext) {
@@ -21,7 +22,18 @@ function apply(ctx: DshClientContext) {
     )
   })
   registerProvidersSettings(ctx)
+  registerRecentModels(ctx)
 }
 
 export { apply }
-export const inject = ['slots', 'locale', 'remote', 'remote.llm']
+export const inject = [
+  'slots',
+  'locale',
+  'remote',
+  'remote.llm',
+  'connection',
+  'uiSession',
+  'remoteAccess',
+  'remote.session',
+  'remote.remoteAccess',
+]

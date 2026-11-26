@@ -108,14 +108,11 @@ function createDocument() {
   }
 }
 
-const call = () => Promise.resolve({ ok: false })
+const stubRemoteMethod = () => Promise.resolve({ ok: false })
+const stubRemoteNamespace = new Proxy({}, { get: () => stubRemoteMethod })
 
 function createRemote() {
-  const node = new Proxy(call, {
-    get: () => node,
-    apply: () => Promise.resolve({ ok: false }),
-  })
-  return new Proxy({}, { get: () => node })
+  return new Proxy({}, { get: () => stubRemoteNamespace })
 }
 
 function createContext(registrations, cleanups) {
@@ -130,6 +127,9 @@ function createContext(registrations, cleanups) {
         return { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } }
       }
       if (name === 'sessions') return { binding: () => undefined }
+      if (name === 'connection') {
+        return { generation: { getSnapshot: () => undefined, subscribe: () => () => {} } }
+      }
       return undefined
     },
     logger: () => ({
