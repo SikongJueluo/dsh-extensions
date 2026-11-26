@@ -10,7 +10,7 @@ import { readKey } from './keys.js'
 import type { RouteBuildReport } from './providers.js'
 import { buildRoutes, createRegistry, type BuildOutcome } from './providers/registry.js'
 import { toProviderSpecs } from './providers/spec.js'
-import { registerProvidersRefreshRoute } from './refresh.js'
+import { registerProviderAction } from './actions.js'
 import {
   registerProvidersStatusRoute,
   type ProviderAccountStatus,
@@ -151,7 +151,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     )
   }
 
-  /** Rebuild from the last applied configuration, re-reading every `modelsURL`; a manual retry never touches the file or its revision, keeps the working routes, and reports the ones still without a catalog. */
+  /**
+   * Rebuild from the last applied configuration, re-reading every `modelsURL`, without touching
+   * the file or its revision. The retry also settles cooldowns: a re-fetch that comes back healthy
+   * clears them, while routes that still fail keep cooling.
+   */
   const rescan = async (): Promise<void> => {
     const resolved = live.resolved ?? store.get()
     if (resolved === undefined) {
@@ -162,11 +166,21 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const next = retainFailedRoutes(built, live.built)
     registry.apply(next)
     live.built = next
+    if (failures.length > 0) {
+      const retried = registry.rearmCooldowns()
+      log.warn(
+        'more-providers: catalog re-fetch still fails on %s; cooldowns restarted on %s',
+        failures.join('; '),
+        retried.join(', '),
+      )
+      throw new Error(failures.join('; '))
+    }
+    const cleared = registry.resetCooldowns()
     log.info(
-      'more-providers: re-fetched the model catalog (%d API-key route(s))',
+      'more-providers: re-fetched the model catalog (%d API-key route(s)) and cleared cooldowns on %s',
       built.profiles.size,
+      cleared.join(', '),
     )
-    if (failures.length > 0) throw new Error(failures.join('; '))
   }
 
   /** One queue for both edit-driven reloads and manual re-fetches, so a stale rebuild never replaces a newer one. */
@@ -231,10 +245,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             registry.chatGptView(),
           ),
   })
-  registerProvidersRefreshRoute(ctx, {
+  registerProviderAction(ctx, {
     prefix: '/dsh-more-providers',
     title: 'more-providers',
-    rescan: async () => {
+    action: 'refresh',
+    run: async () => {
       const error = await retryCatalog()
       if (error !== undefined) throw new Error(error)
     },

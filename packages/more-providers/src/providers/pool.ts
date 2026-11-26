@@ -129,6 +129,21 @@ export class AccountPool {
     this.states.delete(accountId)
   }
 
+  /** Forget every cooldown and failure count, so a problem fixed outside dsh takes effect now. */
+  reset(): void {
+    this.states.clear()
+  }
+
+  /** Restart the cooldown clock of every account that is still cooling, keeping its failure count. */
+  rearm(cooldownMs: number): void {
+    const now = Date.now()
+    for (const [accountId, state] of this.states) {
+      if (state.cooldownUntil === undefined || state.cooldownUntil <= now) continue
+      state.cooldownUntil = now + cooldownMs
+      this.states.set(accountId, state)
+    }
+  }
+
   /** One attempt failed: an account-level failure cools the account down, others change nothing. */
   markFailure(accountId: string, failure: LlmFailure): void {
     if (classifyFailure(failure) !== 'account') return
@@ -198,4 +213,16 @@ export class AccountPool {
 /** Carry one generation's runtime health into the next generation's pool for the shared accounts. */
 export function adoptPoolHealth(next: AccountPool, previous: AccountPool): void {
   next.adopt(previous)
+}
+
+/** Drop every cooldown the given pools hold, returning how many routes were touched. */
+export function resetPoolCooldowns(pools: ReadonlyMap<string, AccountPool>): string[] {
+  for (const pool of pools.values()) pool.reset()
+  return [...pools.keys()]
+}
+
+/** Restart the cooldown clock of every cooling account, returning how many routes were touched. */
+export function rearmPoolCooldowns(pools: ReadonlyMap<string, AccountPool>): string[] {
+  for (const pool of pools.values()) pool.rearm(BASE_COOLDOWN_MS)
+  return [...pools.keys()]
 }

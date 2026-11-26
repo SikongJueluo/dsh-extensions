@@ -34,7 +34,6 @@ function Cards({
         state={{ status: 'ready', instances: instances ?? [instance(providers)], readAt: now }}
         t={t}
         now={now}
-        refetch={{ status: 'idle' }}
         onRetry={() => {}}
       />
     </div>

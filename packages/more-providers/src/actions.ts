@@ -1,6 +1,7 @@
 /**
- * The `/dsh-more-providers/refresh` action route: `POST` re-runs catalog discovery for every mounted instance, so a `modelsURL` fetch that failed during a reload can be retried without restarting dsh.
- * @module dsh-more-providers/refresh
+ * The plugin's POST action routes: `refresh` re-runs catalog discovery and `reset-cooldowns`
+ * clears account cooldowns, for every mounted instance, without restarting dsh.
+ * @module dsh-more-providers/actions
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
@@ -9,8 +10,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 
 const MAX_BODY_BYTES = 64 * 1024
 
-/** One instance's catalog re-run; a rejection is reported per instance instead of failing the whole request. */
-export type CatalogRescan = () => Promise<void>
+/** One instance's action; a rejection is reported per instance instead of failing the whole request. */
+export type ProviderAction = () => Promise<void> | void
 
 /** One instance's refresh outcome, as the browser reads it. */
 interface InstanceReport {
@@ -19,34 +20,34 @@ interface InstanceReport {
   error?: string
 }
 
-interface RefreshClient {
+interface ActionClient {
   id: number
   title: string
-  rescan: CatalogRescan
+  run: ProviderAction
   webServer?: Context['webServer']
   connection?: Pick<Context['connection'], 'requestRejection'>
 }
 
-interface RefreshHub {
-  clients: Map<number, RefreshClient>
+interface ActionHub {
+  clients: Map<number, ActionClient>
   route?: { ownerId: number; dispose: () => void }
   nextId: number
 }
 
-const hubs = new Map<string, RefreshHub>()
+const hubs = new Map<string, ActionHub>()
 
-function hubFor(path: string): RefreshHub {
+function hubFor(path: string): ActionHub {
   const existing = hubs.get(path)
   if (existing !== undefined) return existing
-  const hub: RefreshHub = { clients: new Map(), nextId: 0 }
+  const hub: ActionHub = { clients: new Map(), nextId: 0 }
   hubs.set(path, hub)
   return hub
 }
 
-/** Re-run every instance behind one prefix; a failed discovery stays with its own instance. */
+/** Run the action of every instance behind one prefix; a failure stays with its own instance. */
 async function serve(
-  hub: RefreshHub,
-  connection: NonNullable<RefreshClient['connection']>,
+  hub: ActionHub,
+  connection: NonNullable<ActionClient['connection']>,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -77,7 +78,7 @@ async function serve(
   const instances: InstanceReport[] = await Promise.all(
     [...hub.clients.values()].map(async (client) => {
       try {
-        await client.rescan()
+        await client.run()
         return { id: `${client.title}#${String(client.id)}`, ok: true }
       } catch (error) {
         return {
@@ -91,7 +92,7 @@ async function serve(
   respond(200, { instances })
 }
 
-function ensureRefreshRoute(hub: RefreshHub, path: string): void {
+function ensureActionRoute(hub: ActionHub, path: string): void {
   if (hub.route !== undefined || hub.clients.size === 0) return
   const owner = [...hub.clients.values()].find(
     (client) => client.webServer !== undefined && client.connection !== undefined,
@@ -106,35 +107,33 @@ function ensureRefreshRoute(hub: RefreshHub, path: string): void {
   hub.route = { ownerId: owner.id, dispose }
 }
 
-/** Where one mounted instance exposes its catalog re-run. */
-export interface ProvidersRefreshOptions {
+/** Where one mounted instance exposes one action. */
+export interface ProviderActionOptions {
   prefix: string
   title: string
-  rescan: CatalogRescan
+  action: string
+  run: ProviderAction
 }
 
-/** Serve `POST <prefix>/refresh` for every mounted instance that shares the absolute prefix, for example `/dsh-more-providers`. */
-export function registerProvidersRefreshRoute(
-  ctx: Context,
-  options: ProvidersRefreshOptions,
-): void {
+/** Serve `POST <prefix>/<action>` for every mounted instance that shares the absolute prefix, for example `/dsh-more-providers`. */
+export function registerProviderAction(ctx: Context, options: ProviderActionOptions): void {
   const prefix = options.prefix.replace(/\/+$/u, '')
   if (!prefix.startsWith('/') || prefix === '/') {
     throw new Error(
-      `more-providers: refresh prefix must be an absolute path, got "${options.prefix}"`,
+      `more-providers: action prefix must be an absolute path, got "${options.prefix}"`,
     )
   }
-  const path = `${prefix}/refresh`
+  const path = `${prefix}/${options.action}`
   const hub = hubFor(path)
   const id = ++hub.nextId
-  hub.clients.set(id, { id, title: options.title, rescan: options.rescan })
+  hub.clients.set(id, { id, title: options.title, run: options.run })
 
   ctx.inject(['connection', 'webServer'], (svcCtx) => {
     const client = hub.clients.get(id)
     if (client === undefined) return
     client.webServer = svcCtx.webServer
     client.connection = svcCtx.connection
-    ensureRefreshRoute(hub, path)
+    ensureActionRoute(hub, path)
   })
   ctx.effect(
     () => () => {
@@ -142,10 +141,10 @@ export function registerProvidersRefreshRoute(
       if (hub.route?.ownerId === id) {
         hub.route.dispose()
         hub.route = undefined
-        ensureRefreshRoute(hub, path)
+        ensureActionRoute(hub, path)
       }
       if (hub.clients.size === 0) hubs.delete(path)
     },
-    `${path} refresh`,
+    `${path} action`,
   )
 }

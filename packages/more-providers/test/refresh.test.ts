@@ -1,6 +1,7 @@
 /**
- * Catalog re-fetch contract: POST `/dsh-more-providers/refresh` re-runs discovery without a config
- * edit, replaces the served catalog when a provider recovers, and reports the routes still failing.
+ * Refetch contract: POST `/dsh-more-providers/refresh` re-runs discovery without a config edit,
+ * replaces the served catalog when a provider recovers, reports the routes still failing, and
+ * settles account cooldowns from the same outcome.
  * @module dsh-more-providers/test/refresh
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -9,8 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   TEST_ENV_KEY,
   cleanupYamlFiles,
+  collectStream,
   createHarness,
   disposeTracked,
+  generateOptions,
   registeredAdapter,
   waitFor,
   type Harness,
@@ -102,21 +105,22 @@ async function readSnapshot(harness: Harness): Promise<SnapshotInstance | undefi
 }
 
 /** POST the refresh route the plugin registered and read its report. */
-async function postRefresh(
+async function postAction(
   harness: Harness,
+  path: string,
   method = 'POST',
 ): Promise<{ status: number; reports: RefreshReport[] }> {
   await waitFor(
-    () => harness.web.routes.some((route) => route.def.path === REFRESH_PATH),
-    'the refresh route',
+    () => harness.web.routes.some((route) => route.def.path === path),
+    `the ${path} route`,
   )
-  const route = harness.web.routes.find((candidate) => candidate.def.path === REFRESH_PATH)
+  const route = harness.web.routes.find((candidate) => candidate.def.path === path)
   if (route === undefined || !('handler' in route.def)) {
-    throw new Error('the refresh route was not registered')
+    throw new Error(`the ${path} route was not registered`)
   }
   const req = Readable.from([Buffer.from('{}')]) as unknown as IncomingMessage
   req.method = method
-  req.url = REFRESH_PATH
+  req.url = path
   req.headers = { 'content-type': 'application/json' }
   const captured = { status: 0, body: '' }
   const res = {
@@ -133,6 +137,10 @@ async function postRefresh(
   if (captured.status !== 200) return { status: captured.status, reports: [] }
   const payload = JSON.parse(captured.body) as { instances?: RefreshReport[] }
   return { status: captured.status, reports: payload.instances ?? [] }
+}
+
+function postRefresh(harness: Harness, method = 'POST') {
+  return postAction(harness, REFRESH_PATH, method)
 }
 
 afterEach(async () => {
@@ -229,5 +237,123 @@ describe('catalog re-fetch: the settings page retries discovery', () => {
     const result = await postRefresh(harness, 'GET')
     expect(result.status).toBe(405)
     expect(result.reports).toEqual([])
+  })
+})
+/** One route whose catalog endpoint answers like an outage and whose account answers 401. */
+function coolingDocument(): string {
+  return [
+    'providers:',
+    '  mdkj:',
+    '    kind: custom',
+    '    api: openai-responses',
+    '    baseURL: https://reset.invalid/v1',
+    `    apiKeyEnv: ${TEST_ENV_KEY}`,
+    '    modelsURL: https://reset.invalid/v1/models',
+    '    models:',
+    '      - id: m',
+    '  chatgpt: { kind: chatgpt, enabled: false }',
+  ].join('\n')
+}
+
+/** One upstream double: the catalog endpoint and a request answer differently. */
+function splitFetch(
+  catalog: () => Response,
+  request: () => Response,
+): (input: RequestInfo | URL) => Promise<Response> {
+  return async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    return url.endsWith('/v1/models') ? catalog() : request()
+  }
+}
+
+const HEALTHY_CATALOG = new Response(JSON.stringify({ data: [{ id: 'm' }] }), {
+  status: 200,
+  headers: { 'content-type': 'application/json' },
+})
+const OUTAGE_CATALOG = new Response('down', { status: 503 })
+const BAD_KEY = new Response('{"error":"nope"}', { status: 401 })
+
+/** Cool the only account of one harness by sending a request into a 401 upstream. */
+async function coolTheAccount(harness: Harness): Promise<void> {
+  const adapter = registeredAdapter(harness.llm, 'mdkj') as {
+    stream(options: unknown): AsyncIterable<unknown>
+  }
+  await collectStream(
+    adapter.stream(
+      generateOptions('mdkj', 'm', [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]),
+    ) as never,
+  )
+}
+
+describe('refetch: cooldowns follow the re-fetch outcome', () => {
+  interface PoolView {
+    accounts(route: string): { id: string; healthy?: boolean; cooldownUntil?: number }[]
+  }
+
+  it('clears cooldowns when the re-fetched route is healthy again', async () => {
+    vi.stubEnv(TEST_ENV_KEY, 'reset-key')
+    vi.stubGlobal(
+      'fetch',
+      splitFetch(
+        () => HEALTHY_CATALOG.clone(),
+        () => BAD_KEY.clone(),
+      ),
+    )
+    const harness = await createHarness({ yaml: coolingDocument() })
+    await waitFor(
+      () => harness.llm.adapters.some((entry) => entry.providers.includes('mdkj')),
+      'the initial registration',
+    )
+    const keys = harness.ctx.get('providerKeys') as PoolView
+    await coolTheAccount(harness)
+    expect(keys.accounts('mdkj')[0]?.healthy).toBe(false)
+    const before = await readSnapshot(harness)
+
+    const result = await postRefresh(harness)
+
+    expect(result.status).toBe(200)
+    expect(result.reports).toEqual([{ id: 'more-providers#1', ok: true }])
+    expect(keys.accounts('mdkj')[0]?.healthy).toBe(true)
+    expect(keys.accounts('mdkj')[0]?.cooldownUntil).toBeUndefined()
+    const after = await readSnapshot(harness)
+    expect(after?.revision).toBe(before?.revision)
+    expect(after?.appliedRevision).toBe(before?.appliedRevision)
+    expect(after?.providers[0]?.registered).toBe(true)
+  })
+
+  it('restarts the cooldown clock instead of clearing it when the re-fetch still fails', async () => {
+    vi.stubEnv(TEST_ENV_KEY, 'reset-key')
+    vi.stubGlobal(
+      'fetch',
+      splitFetch(
+        () => OUTAGE_CATALOG.clone(),
+        () => BAD_KEY.clone(),
+      ),
+    )
+    const harness = await createHarness({ yaml: coolingDocument() })
+    await waitFor(
+      () => harness.llm.adapters.some((entry) => entry.providers.includes('mdkj')),
+      'the initial registration',
+    )
+    const keys = harness.ctx.get('providerKeys') as PoolView
+    await coolTheAccount(harness)
+    const cooled = keys.accounts('mdkj')[0]
+    expect(cooled?.healthy).toBe(false)
+
+    const result = await postRefresh(harness)
+
+    expect(result.status).toBe(200)
+    expect(result.reports[0]?.ok).toBe(false)
+    const after = keys.accounts('mdkj')[0]
+    expect(after?.healthy).toBe(false)
+    expect(after?.cooldownUntil).toBeDefined()
+    expect(after?.cooldownUntil).toBeGreaterThan(Date.now())
+  })
+
+  it('answers only POST', async () => {
+    vi.stubEnv(TEST_ENV_KEY, 'reset-key')
+    const harness = await createHarness({ yaml: coolingDocument() })
+    const result = await postRefresh(harness, 'GET')
+    expect(result.status).toBe(405)
   })
 })

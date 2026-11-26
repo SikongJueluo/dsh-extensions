@@ -12,6 +12,7 @@ import {
   useState,
   type Dispatch,
   type ReactNode,
+  type RefObject,
   type SetStateAction,
 } from 'react'
 import {
@@ -53,10 +54,11 @@ type SnapshotState =
   | { status: 'ready'; instances: SnapshotInstance[]; readAt: number }
   | { status: 'failed'; detail: string }
 
-/** The catalog re-fetch request: idle, in flight, or failed with the reason and the serving revision it was reported against. */
-type RefetchState =
+/** One header action: idle, in flight, done, or failed with the reason it was reported against. */
+type ActionState =
   | { status: 'idle' }
   | { status: 'busy' }
+  | { status: 'done' }
   | { status: 'failed'; detail: string; appliedKey: string | undefined }
 
 interface OAuthProvider {
@@ -200,9 +202,9 @@ function loadSnapshot(
   )
 }
 
-/** Ask the host to re-read every provider's `modelsURL`; a failed discovery rejects with its reason and leaves the previous registration serving. */
-async function refetchCatalog(): Promise<void> {
-  const response = await fetch(REFRESH_URL, {
+/** POST one host action; a refusal rejects with the reason the route reported. */
+async function postAction(url: string): Promise<void> {
+  const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: '{}',
@@ -210,7 +212,7 @@ async function refetchCatalog(): Promise<void> {
   if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
   const payload: unknown = await response.json()
   if (!isRecord(payload) || !Array.isArray(payload.instances)) {
-    throw new TypeError('malformed refresh response')
+    throw new TypeError(`malformed action response from ${url}`)
   }
   const failures = payload.instances.flatMap((entry) =>
     isRecord(entry) && entry.ok !== true
@@ -461,13 +463,11 @@ export function SnapshotCards({
   t,
   now,
   onRetry,
-  refetch,
 }: {
   state: SnapshotState
   t: Translate
   now: number
   onRetry: () => void
-  refetch: RefetchState
 }) {
   if (state.status === 'loading') {
     return (
@@ -502,11 +502,6 @@ export function SnapshotCards({
 
   return (
     <div className="dshx:flex dshx:flex-col dshx:gap-2">
-      {refetch.status !== 'failed' ? null : (
-        <p className="dshx:text-xs dshx:text-danger">
-          {t('refetchFailed', { detail: shorten(refetch.detail) })}
-        </p>
-      )}
       <InstanceNotices instances={state.instances} t={t} />
       {providers.length === 0 && !failed ? (
         <p className="dshx:text-sm dshx:text-fg-muted">{t('snapshotEmpty')}</p>
@@ -944,10 +939,76 @@ function isRemoteLike(value: unknown): value is RemoteLike {
   return isRecord(value) && isRecord(value.llm) && typeof value.llm.discoverModels === 'function'
 }
 
-/** The whole section: page copy, the re-fetch control, the API-key cards and the OAuth cards. */
+/** Hide a failure once a newer configuration revision has been applied since it happened. */
+function idleWhenStale(state: ActionState, appliedKey: string | undefined): ActionState {
+  return state.status === 'failed' && state.appliedKey !== appliedKey ? { status: 'idle' } : state
+}
+
+/** The re-fetch control: press it, then re-read the snapshot whatever the outcome. */
+function useRefetch(
+  reload: () => void,
+  alive: RefObject<boolean>,
+  appliedKey: string | undefined,
+): { state: ActionState; run: () => void } {
+  const [state, setState] = useState<ActionState>({ status: 'idle' })
+  const run = useCallback(() => {
+    setState({ status: 'busy' })
+    void postAction(REFRESH_URL)
+      .then(
+        () => {
+          if (alive.current) setState({ status: 'done' })
+          return undefined
+        },
+        (error: unknown) => {
+          if (!alive.current) return undefined
+          setState({
+            status: 'failed',
+            detail: error instanceof Error ? error.message : String(error),
+            appliedKey,
+          })
+          return undefined
+        },
+      )
+      .finally(() => {
+        if (alive.current) reload()
+      })
+  }, [alive, appliedKey, reload])
+  return { state, run }
+}
+
+/** The re-fetch button: idle, busy, done, or failed like any header action. */
+function HeaderAction({
+  label,
+  busyLabel,
+  doneLabel,
+  state,
+  onRun,
+}: {
+  label: string
+  busyLabel: string
+  doneLabel: string
+  state: ActionState
+  onRun: () => void
+}) {
+  return (
+    <Button size="sm" variant="secondary" disabled={state.status === 'busy'} onClick={onRun}>
+      {state.status === 'busy' ? (
+        <>
+          <Spinner label={busyLabel} />
+          {busyLabel}
+        </>
+      ) : state.status === 'done' ? (
+        doneLabel
+      ) : (
+        label
+      )}
+    </Button>
+  )
+}
+
+/** The whole section: page copy, the header actions, the API-key cards and the OAuth cards. */
 export function ProvidersSection({ operations, t }: { operations: Operations; t: Translate }) {
   const [snapshot, setSnapshot] = useState<SnapshotState>({ status: 'loading' })
-  const [refetch, setRefetch] = useState<RefetchState>({ status: 'idle' })
   const aliveRef = useRef(true)
 
   const reload = useCallback(() => {
@@ -961,28 +1022,7 @@ export function ProvidersSection({ operations, t }: { operations: Operations; t:
           .join(',')
       : undefined
 
-  const onRefetch = useCallback(() => {
-    setRefetch({ status: 'busy' })
-    void refetchCatalog()
-      .then(
-        () => {
-          if (aliveRef.current) setRefetch({ status: 'idle' })
-          return undefined
-        },
-        (error: unknown) => {
-          if (!aliveRef.current) return undefined
-          setRefetch({
-            status: 'failed',
-            detail: error instanceof Error ? error.message : String(error),
-            appliedKey,
-          })
-          return undefined
-        },
-      )
-      .finally(() => {
-        if (aliveRef.current) reload()
-      })
-  }, [appliedKey, reload])
+  const refetch = useRefetch(reload, aliveRef, appliedKey)
 
   useEffect(() => {
     aliveRef.current = true
@@ -996,8 +1036,7 @@ export function ProvidersSection({ operations, t }: { operations: Operations; t:
     }
   }, [reload, t])
 
-  const visibleRefetch: RefetchState =
-    refetch.status === 'failed' && refetch.appliedKey !== appliedKey ? { status: 'idle' } : refetch
+  const visibleRefetch: ActionState = idleWhenStale(refetch.state, appliedKey)
 
   const routes = snapshot.status === 'ready' ? routesById(snapshot.instances) : undefined
   const now = snapshot.status === 'ready' ? snapshot.readAt : 0
@@ -1011,30 +1050,26 @@ export function ProvidersSection({ operations, t }: { operations: Operations; t:
           <h2 className="dshx:text-base dshx:font-semibold dshx:leading-[22px] dshx:text-fg">
             {t('title')}
           </h2>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={visibleRefetch.status === 'busy'}
-            onClick={onRefetch}
-          >
-            {visibleRefetch.status === 'busy' ? (
-              <>
-                <Spinner label={t('refetching')} />
-                {t('refetching')}
-              </>
-            ) : (
-              t('refetchModels')
-            )}
-          </Button>
+          <HeaderAction
+            label={t('refetchModels')}
+            busyLabel={t('refetching')}
+            doneLabel={t('refetchDone')}
+            state={visibleRefetch}
+            onRun={refetch.run}
+          />
         </div>
         <p className="dshx:text-sm dshx:leading-[20px] dshx:text-fg-muted">{t('intro')}</p>
         {summary === undefined ? null : <SummaryStrip summary={summary} t={t} />}
+        {visibleRefetch.status !== 'failed' ? null : (
+          <p className="dshx:text-xs dshx:text-danger">
+            {t('refetchFailed', { detail: shorten(visibleRefetch.detail) })}
+          </p>
+        )}
       </header>
       <SnapshotCards
         state={snapshot}
         t={t}
         now={now}
-        refetch={visibleRefetch}
         onRetry={() => {
           setSnapshot({ status: 'loading' })
           reload()

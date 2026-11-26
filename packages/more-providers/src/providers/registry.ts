@@ -20,7 +20,13 @@ import {
   type ProviderLogger,
   type RouteBuildReport,
 } from '../providers.js'
-import { AccountPool, adoptPoolHealth, type PoolAccount } from './pool.js'
+import {
+  AccountPool,
+  adoptPoolHealth,
+  rearmPoolCooldowns,
+  resetPoolCooldowns,
+  type PoolAccount,
+} from './pool.js'
 import { FailoverPiAiAdapter } from './failover.js'
 import { OAuthProvidersService } from '../oauth/service.js'
 import { registerAuthChannel, type AuthChannel } from '../oauth/channel.js'
@@ -356,6 +362,12 @@ export async function buildRoutes(
 
 /** The live plugin-side registration one plugin instance owns; every applied generation replaces its adapter. */
 export interface Registry {
+  /** Drop every account cooldown of the serving generation, returning the routes it touched. */
+  resetCooldowns(): string[]
+
+  /** Restart the cooldown clock of the serving generation's cooling accounts. */
+  rearmCooldowns(): string[]
+
   /** The ChatGPT view of the mounted generation, if the configuration has one. */
   chatGptView(): ChatGptStatusView | undefined
   /** Install one built generation: atomic route replacement, carried-over pool health, OAuth remount. */
@@ -513,5 +525,14 @@ export function createRegistry(ctx: Context, deps: RegistryDeps): Registry {
     'more-providers registration',
   )
 
-  return { apply, chatGptView: () => generation?.chatgpt?.view() }
+  const resetCooldowns = (): string[] => resetPoolCooldowns(poolsOf(current))
+
+  const rearmCooldowns = (): string[] => rearmPoolCooldowns(poolsOf(current))
+
+  return {
+    apply,
+    resetCooldowns,
+    rearmCooldowns,
+    chatGptView: () => generation?.chatgpt?.view(),
+  }
 }
