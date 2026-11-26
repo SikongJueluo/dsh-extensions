@@ -157,7 +157,7 @@ needs_user），审核 prompt 自动排队回**当前会话**（保留讨论上�
 
 - **简报永远写原工作区** `.dsh/handoff/`：那是原 agent 在任何沙箱模式下都唯一确定可写、宿主插件又
   可读的位置（`/tmp` 在 bwrap 下是每次调用私有的 tmpfs，`~/.dsh` 不在 workspace-write 允许列表里，
-  详见 `docs/research-dsh-handoff-cross-workspace.md`）。跨区交接不依赖全局存储：插件读原文件、把
+  详见 `docs/research/dsh-handoff-cross-workspace.md`）。跨区交接不依赖全局存储：插件读原文件、把
   内容内联进首 prompt，并把**完整简报复制一份到目标工作区** `.dsh/handoff/`（宿主侧写，不受沙箱
   约束），让超长截断提示指向后继会话可读的副本；复制失败则回退引用原文件（读取不被围栏）。
 - 新 session 的 `meta.cwd` = 所选工作区的 canonical path（`attachSession` 要求 cwd 与 workspace.path

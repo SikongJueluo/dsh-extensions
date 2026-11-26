@@ -126,7 +126,7 @@ abort 不降级 / 配额去重与超时）、真实 `apply()` 的委派路径与
 重名）、`tool-subagent-fork`（继承父模型，旁路）、`tool-workflow` +
 `workflow-ptc`（脚本自由选路，旁路）。保留 `tool-subagent-control` 与
 `tool-subagent-list-agents`。preset 的 `delegation` 组是**嵌套行**，按行 id
-覆盖打不到，必须整份重述预设声明——见 [plan-crew-routes.md](../../docs/plan-crew-routes.md)
+覆盖打不到，必须整份重述预设声明——见 [plan-crew-routes.md](../../docs/plans/crew-routes.md)
 与 `dev.patch.yml`。
 
 **从三档迁移**：不再有 `subagent_quick` / `subagent_smart` / `create_agent.tier`。

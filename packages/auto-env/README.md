@@ -99,4 +99,4 @@ DSH_HOME=<隔离目录> dsh --profile web --patch ./dev.patch.yml --dump-config
                                # 确认 bash-sandbox 被禁用、auto-env 行就位
 ```
 
-设计与可行性调研见仓库 `docs/research-dsh-session-direnv.md`。
+设计与可行性调研见仓库 `docs/archive/research/dsh-session-direnv.md`。

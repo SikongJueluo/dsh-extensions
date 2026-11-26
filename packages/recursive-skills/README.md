@@ -65,7 +65,7 @@ provider 旁边**追加**一个递归 provider：候选进入同一个 `ctx.skil
 | `rank` | `501` | 同层优先级，越小越优先 |
 | `watch` | `true` | 观察扫描目录与 bundle 目录 |
 
-示例（Nix 宿主声明，见 [接入计划](../../docs/plan-dsh-recursive-skills.md)）：
+示例（Nix 宿主声明，见 [接入计划](../../docs/plans/dsh-recursive-skills.md)）：
 
 ```nix
 "recursive-skills" = {

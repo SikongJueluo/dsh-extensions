@@ -15,7 +15,7 @@ answerer**——配置内命令族的 sandbox 提权不再弹窗，也不消耗 
 > `rtk` 条目、在判官之前拿到 Full access——rtk 代理任意命令，默认信任它不比
 > 默认信任 cargo 窄。rtk 自身状态写入应在 rtk 层解决（DB 指进 workspace，或
 > 未来的专用预设）。已装 profile 的存量配置不受种子变化影响；迁移说明见
-> [plan-dsh-toolchain-access.md](../../docs/plan-dsh-toolchain-access.md)。
+> [toolchain-access 接入计划](../../docs/plans/dsh-toolchain-access.md)。
 
 ## 行为
 

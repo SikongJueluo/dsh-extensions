@@ -109,7 +109,7 @@ for (const binary of REQUIRED_BINARIES) {
 if (missing.length > 0) {
   console.error(`check-smoke: missing required program(s): ${missing.join(', ')}`)
   console.error(
-    'These are provided by the host environment (see docs/quality-acceptance-inventory.md).',
+    'These are provided by the host environment (see docs/decisions/quality-acceptance-inventory.md).',
   )
   process.exit(1)
 }

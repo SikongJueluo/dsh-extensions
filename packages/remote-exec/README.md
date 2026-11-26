@@ -3,7 +3,7 @@
 DSH 的白名单远端容器执行工具：一个 `remote_exec` 工具，让模型在**固定 SSH 主机上的固定
 Docker 容器**里跑 fish 命令。阶段一把「执行环境」（target）和「这次在哪个目录跑」（cwd）
 拆开：新增项目只要在已授权容器/挂载里选一个 cwd，不必改 Nix 配置、重启 DSH。设计调研与
-原始接口引文见仓库 `docs/research-dsh-remote-exec-tool.md`。
+原始接口引文见仓库 `docs/archive/research/dsh-remote-exec-tool.md`。
 
 ## 为什么是工具而不是修沙箱里的 ssh
 

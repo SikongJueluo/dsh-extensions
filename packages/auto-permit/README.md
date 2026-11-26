@@ -297,5 +297,5 @@ dsh --profile web --patch $PWD/packages/auto-permit/dev.patch.yml --no-open --po
 
 ## 设计文档
 
-见仓库 `docs/research-dsh-approval-auto-permit.md`（DSH 审批系统调研、
+见仓库 `docs/research/dsh-approval-auto-permit.md`（DSH 审批系统调研、
 pi ai-bash-judge 提示词迁移说明、决策记录）。

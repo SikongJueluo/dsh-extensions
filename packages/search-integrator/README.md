@@ -59,7 +59,7 @@ config in a patch layer). Secrets live in `ctx.credentials` **references**
 
 DeepSeek is NOT available as a search source: its public API has no search
 endpoint (the Responses-compat `web_search` parameter is documented as
-silently ignored) — see `docs/research-multisource-model-search.md`. Every
+silently ignored) — see `docs/research/multisource-model-search.md`. Every
 enabled source sees only the search queries — never the conversation, code,
 or secrets. A hung source is cut off by `perRequestTimeoutMs` and recorded in
 `coverage.failed` without sinking the run.

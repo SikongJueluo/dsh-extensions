@@ -159,6 +159,9 @@ async function stubbedFetch(input: RequestInfo | URL, init?: RequestInit): Promi
       instances: [instance([healthy, cooling, degraded, failed, disabled, chatgpt])],
     })
   }
+  if (url === '/dsh-more-providers/refresh') {
+    return jsonResponse({ instances: [{ id: 'more-providers#1', ok: true }] })
+  }
   if (url.startsWith('/dsh-oauth-providers/')) {
     return jsonResponse({
       result: {

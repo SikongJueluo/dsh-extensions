@@ -28,6 +28,7 @@ import {
   type DshClientContext,
 } from '@dsh-extensions/ui'
 import { isRecord } from '../record.js'
+import { REFETCH_COOLDOWN_MS, secondsLeft } from './cooldown'
 import { en, zh, type Translate } from './messages'
 import {
   accountHealth,
@@ -54,11 +55,11 @@ type SnapshotState =
   | { status: 'ready'; instances: SnapshotInstance[]; readAt: number }
   | { status: 'failed'; detail: string }
 
-/** One header action: idle, in flight, done, or failed with the reason it was reported against. */
-type ActionState =
+/** The re-fetch control: idle, in flight, cooling down after success, or failed with its reason. */
+type RefetchPhase =
   | { status: 'idle' }
   | { status: 'busy' }
-  | { status: 'done' }
+  | { status: 'cooling'; until: number }
   | { status: 'failed'; detail: string; appliedKey: string | undefined }
 
 interface OAuthProvider {
@@ -940,28 +941,46 @@ function isRemoteLike(value: unknown): value is RemoteLike {
 }
 
 /** Hide a failure once a newer configuration revision has been applied since it happened. */
-function idleWhenStale(state: ActionState, appliedKey: string | undefined): ActionState {
+function idleWhenStale(state: RefetchPhase, appliedKey: string | undefined): RefetchPhase {
   return state.status === 'failed' && state.appliedKey !== appliedKey ? { status: 'idle' } : state
 }
 
-/** The re-fetch control: press it, then re-read the snapshot whatever the outcome. */
+/** The re-fetch control: press it, re-read the snapshot, then stay locked for a short cooldown. */
 function useRefetch(
   reload: () => void,
   alive: RefObject<boolean>,
   appliedKey: string | undefined,
-): { state: ActionState; run: () => void } {
-  const [state, setState] = useState<ActionState>({ status: 'idle' })
+): { phase: RefetchPhase; seconds: number; run: () => void } {
+  const [phase, setPhase] = useState<RefetchPhase>({ status: 'idle' })
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (phase.status !== 'cooling') return undefined
+    const timer = setInterval(() => {
+      const at = Date.now()
+      setNow(at)
+      setPhase((current) =>
+        current.status === 'cooling' && current.until <= at ? { status: 'idle' } : current,
+      )
+    }, 200)
+    return () => clearInterval(timer)
+  }, [phase.status])
+
   const run = useCallback(() => {
-    setState({ status: 'busy' })
+    setPhase({ status: 'busy' })
     void postAction(REFRESH_URL)
       .then(
         () => {
-          if (alive.current) setState({ status: 'done' })
+          if (alive.current) {
+            const at = Date.now()
+            setNow(at)
+            setPhase({ status: 'cooling', until: at + REFETCH_COOLDOWN_MS })
+          }
           return undefined
         },
         (error: unknown) => {
           if (!alive.current) return undefined
-          setState({
+          setPhase({
             status: 'failed',
             detail: error instanceof Error ? error.message : String(error),
             appliedKey,
@@ -973,32 +992,66 @@ function useRefetch(
         if (alive.current) reload()
       })
   }, [alive, appliedKey, reload])
-  return { state, run }
+
+  const seconds = phase.status === 'cooling' ? secondsLeft(phase.until, now) : 0
+  return { phase, seconds, run }
 }
 
-/** The re-fetch button: idle, busy, done, or failed like any header action. */
-function HeaderAction({
+/** The check glyph shown while the refetch cooldown counts down: the run is finished, not running. */
+function RefetchGlyph() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="dshx:size-3.5 dshx:text-ok"
+    >
+      <path d="M3.4 8.6 6.4 11.6 12.6 5" />
+    </svg>
+  )
+}
+
+/** The re-fetch button: its own 5s cooldown shows as a glyph plus the seconds still left. */
+function RefetchButton({
+  phase,
+  seconds,
   label,
   busyLabel,
-  doneLabel,
-  state,
+  coolingLabel,
   onRun,
 }: {
+  phase: RefetchPhase
+  seconds: number
   label: string
   busyLabel: string
-  doneLabel: string
-  state: ActionState
+  coolingLabel: string
   onRun: () => void
 }) {
+  const busy = phase.status === 'busy'
+  const cooling = phase.status === 'cooling' && seconds > 0
   return (
-    <Button size="sm" variant="secondary" disabled={state.status === 'busy'} onClick={onRun}>
-      {state.status === 'busy' ? (
+    <Button
+      size="sm"
+      variant="secondary"
+      disabled={busy || cooling}
+      aria-label={cooling ? coolingLabel : label}
+      title={cooling ? coolingLabel : label}
+      onClick={onRun}
+    >
+      {busy ? (
         <>
           <Spinner label={busyLabel} />
           {busyLabel}
         </>
-      ) : state.status === 'done' ? (
-        doneLabel
+      ) : cooling ? (
+        <>
+          <RefetchGlyph />
+          <span className="dshx:tabular-nums">{seconds}s</span>
+        </>
       ) : (
         label
       )}
@@ -1036,7 +1089,7 @@ export function ProvidersSection({ operations, t }: { operations: Operations; t:
     }
   }, [reload, t])
 
-  const visibleRefetch: ActionState = idleWhenStale(refetch.state, appliedKey)
+  const visibleRefetch: RefetchPhase = idleWhenStale(refetch.phase, appliedKey)
 
   const routes = snapshot.status === 'ready' ? routesById(snapshot.instances) : undefined
   const now = snapshot.status === 'ready' ? snapshot.readAt : 0
@@ -1050,11 +1103,12 @@ export function ProvidersSection({ operations, t }: { operations: Operations; t:
           <h2 className="dshx:text-base dshx:font-semibold dshx:leading-[22px] dshx:text-fg">
             {t('title')}
           </h2>
-          <HeaderAction
+          <RefetchButton
+            phase={visibleRefetch}
+            seconds={refetch.seconds}
             label={t('refetchModels')}
             busyLabel={t('refetching')}
-            doneLabel={t('refetchDone')}
-            state={visibleRefetch}
+            coolingLabel={t('refetchCooling', { n: refetch.seconds })}
             onRun={refetch.run}
           />
         </div>

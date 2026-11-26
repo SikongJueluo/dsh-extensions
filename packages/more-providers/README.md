@@ -462,7 +462,7 @@ ctx.get('oauthProviders')?.providers()                 // 可发 token 的 provi
 与同一份凭据写入。
 
 - 顺序：先从 Nix flake / profile 移除旧 bundle 并 rebuild/重启，再部署本包；仓库外的
-  具体 flake 改动与命令见 [plan-more-providers-oauth-merge.md](../../docs/plan-more-providers-oauth-merge.md)。
+  具体 flake 改动与命令见 [OAuth 合并计划](../../docs/plans/more-providers-oauth-merge.md)。
 - 旧 Cordis 行配置里的 `chatgpt:` 覆盖（若有）需要手工搬进 YAML 的 `providers.chatgpt`，
   并补上 `kind: chatgpt`；用默认值时也要写这行（省略即不注册）。
 - 不需要重新登录：凭据记录仍是 `oauth-providers/chatgpt`。
@@ -498,7 +498,7 @@ pnpm -C packages/more-providers smoke
 目录发现与 fallback、`filter`、Command Code 三协议映射、`providerKeys` 服务和 `apply`
 注册路径；不访问网络。共享配置库自身的路径、watch、原子替换与状态路由契约由
 `packages/config` 的 Vitest 覆盖。阶段化实施记录见
-[plan-more-providers-unified-providers.md](../../docs/plan-more-providers-unified-providers.md)。
+[统一 provider 框架计划（归档）](../../docs/archive/plans/more-providers-unified-providers.md)。
 
 ## 已知限制
 

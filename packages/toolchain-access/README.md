@@ -123,7 +123,7 @@ settings.yml 在沙箱内不可见；不授 state 目录时启动即崩（settin
   `PNPM_HOME`/`semgrepState` 等锚点指向的路径）：操作者声明了确切位置，插件
   **不代建**——缺失即 fail-closed 报错。可按需由 Nix 声明式预置
   （`systemd.tmpfiles` 或 activation），见
-  [docs/plan-dsh-toolchain-access.md](../../docs/plan-dsh-toolchain-access.md)。
+  [docs/plans/dsh-toolchain-access.md](../../docs/plans/dsh-toolchain-access.md)。
 
 所有路径（含自建后）都必须通过校验：本 uid 属主、属主可写、非 group/world
 可写、不在底线/凭据树内。

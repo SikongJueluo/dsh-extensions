@@ -128,7 +128,9 @@ let failures = 0
 if (unexpected.length > 0) {
   failures += unexpected.length
   console.error('check-suppressions: inline suppression without an approved entry')
-  console.error('  (adding one is a policy change: docs/quality-gates.md §6, user approval)')
+  console.error(
+    '  (adding one is a policy change: docs/decisions/quality-gates.md §6, user approval)',
+  )
   for (const entry of unexpected.toSorted()) console.error(`  + ${entry}`)
 }
 if (stale.length > 0) {
