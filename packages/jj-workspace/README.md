@@ -14,6 +14,7 @@
 - **统一任务状态**：每次成功创建（工具或 UI）追加一行 JSON 到 `<池>/.dsh-jj-workspace-records.jsonl`，记录 session、项目根、workspace、路径、bookmark、初始 change、固定 base change/commit、来源（tool/ui）与时间。宿主只读观测 workspace 目录身份（登记名 + 实际目录 + `.jj`）与精确名本地 bookmark 的现状（忽略 remote-tracking / absent 行，conflict 不读空 normal_target），再把 `ok` / `moved` / `bookmark-missing` / `workspace-missing` / `conflict` / `unavailable` 通过受支持的 `/dsh-jj-workspace/tasks` 通道送到 Session header 的紧凑状态 pill；工具创建、UI 创建、重启后都读同一份记录。不写任何新的 Session event type，不自动移动/恢复/猜 rename。
 - **创建门控来自公开状态**：新会话控件使用 Forge 面板公开的 `editable`、`creation`、`request`、`blocker`，并叠加 jj 自己的只读/可写根检查；不可创建时 checkbox 禁用并显示原因，已选请求仍可取消撤回。创建中禁止反复 request/cancel。
 - **失败保守保留**：workspace 名、bookmark 名、目标目录任一已存在则在分配前失败；目录以独占 `mkdir` + jj 自身的 workspace 名检查兜底竞态。中途失败保留已创建的目录/workspace/bookmark 并报出具体路径，不自动回滚；cwd 只在整条流程成功后切换。
+- **worker 写后自动快照**：被派到独立 workspace 的子 agent 用 `edit` / `write` / `apply_patch` 改文件后，本包在工具结果返回前替它跑 `jj util snapshot`，所以 lead 在自己的 workspace 里 `jj diff -r '<workspace名>@'` 一定看得到增量，worker 自己不用碰 jj。
 
 ## 宿主契约
 
@@ -60,6 +61,29 @@ Git 实现不是复制：本提供者在 `ctx.isolate('worktrees')` 的私有 re
 
 `retainOnArchive` 与宿主 `worktree` 行同名同义：置 `true` 时归档 Session 不再回收它创建的干净 Git checkout。jj 任务记录写在池内 JSONL，不在该投影里，因此 jj workspace 无论取值都保留。
 
+## worker 自动快照
+
+lead 用 `jj workspace add` 给 worker 建隔离 workspace，并让 worker 的会话目录落在那儿（crew 的 `subagent` / `create_agent` 的 `cwd`）。之后不需要任何约定或额外工具：本包在 `tools/post-execute` 上替 worker 快照它自己的 workspace working copy。
+
+- **触发 A（turn 首次写）**：非 root agent 的 `edit` / `write` / `apply_patch` 成功后，若本 turn 还没快照过**这个 workspace**，就 `await` 跑一次 `jj util snapshot`（jj 子进程 cwd = 该 agent 逻辑目录所在的 workspace 根）。`tools/post-execute` 是 waterfall，宿主会等 listener 的 Promise，因此**工具结果返回时快照已经落盘**。同 turn 对同一 workspace 的后续写只置 dirty 标记，不再起进程。
+- **触发 B（确定性兜底）**：`wait_agent` / `send_message` 返回前，把所有 dirty 的 workspace 逐个补一次快照（每个约 10–30ms）。这是「lead 一醒来就能审查」的保证。记录按 **workspace 根**去重：同一 workspace 下的子目录切换不算换 workspace；一个 worker 同 turn 里跨 workspace（例如换了会话目录）时，离开前那个 workspace 的改动仍留在待补队列里，不会丢。
+- **turn 边界**：宿主真正的 turn 关闭点是 `agent/turn-stopping`（`serial` + await；连续 turn 之间不经过 `idle`）。本包在这里先 flush 待补队列、再清该 agent 的 turn 标记，因此**每个 turn 收尾时 worker 的改动都已经在 jj 里**。`agent/status === 'idle'` 只作为 abort/error 这类不走 turn-stopping 的路径的兜底，仅清标记、不快照。
+- **只覆盖写工具**：`bash` 里改文件不触发快照（实现不了确定性边界），需要时由 agent 显式 `jj util snapshot`。
+- **失败隔离**：只有「目录里找不到 `.jj`」被永久缓存（同一目录后续连命令都不起）；`jj util snapshot` 本身失败（锁冲突、权限瞬断等）只 `ctx.logger.warn`，并留在待补队列里等下次 flush / 下一个 turn 重试，不会被永久跳过。两种情况都不改工具结果、content 与 `kind`。root/lead 自己的写不触发。没有配置键。
+
+### 推荐流程
+
+```sh
+mkdir -p .agents/workspaces                        # jj workspace add 不创建父目录，必须先建好
+jj workspace add --name w1 -r @ -- .agents/workspaces/w1
+# 派活时给 crew 的 subagent / create_agent 传 cwd: .agents/workspaces/w1
+jj diff -r 'w1@' --summary                          # lead 在自己工作区审查增量
+```
+
+- `jj workspace add` 只创建目标目录本身：父目录（如 `.agents/workspaces`）不存在时第一条命令就失败，先 `mkdir -p`。
+- 清理用 `jj workspace remove w1` 一步完成；**不要裸跑 `jj workspace forget`**——不带名字会连 default workspace 一起忘掉（jj 会警告，但已经忘掉了）。
+- 池目录落在父仓库工作区内且没有 ignore 规则时，`w1/` 会作为未跟踪文件出现在父 workspace 的 `jj status` 里；本包不替你改 `.gitignore`。
+
 ## 安装 / 启用
 
 宿主 `dsh` 与 `~/.dsh` 由用户的 Nix 配置声明式管理，本包只产出 bundle，不执行安装。
@@ -86,7 +110,7 @@ bundle 层必须排在 `@deepseek-ai/dsh-experimental-forge-bundle` **之后**�
 
 ```fish
 pnpm --filter dsh-jj-workspace typecheck
-pnpm --filter dsh-jj-workspace test      # 35 个 vitest：真实 jj 临时仓库 + 真实 React 渲染 + 真实 Cordis 依赖契约
+pnpm --filter dsh-jj-workspace test      # 53 个 vitest：真实 jj 临时仓库 + 真实 React 渲染 + 真实 Cordis 依赖契约
 pnpm --filter dsh-jj-workspace smoke     # 真实 Cordis Context + 本地进程 stub：jj/Git 两臂、记录、任务状态、blocker、restart
 pnpm check                                # 全仓 typecheck + build + client syntax
 ```
@@ -110,6 +134,7 @@ pnpm check                                # 全仓 typecheck + build + client sy
 - `src/jj.ts` — jj 领域：VCS 根检测、名字/起点解析、workspace+bookmark 创建、bookmark/workspace 只读探测、记录格式。
 - `src/process.ts` — 受会话 sandbox 约束的 jj / Node 子进程，目录独占分配，记录追加。
 - `src/service.ts` — `worktrees` 提供者：jj 分流 + 隔离 realm 里的 stock Git 委托 + status/tasks 只读状态。
+- `src/worker-snapshot.ts` — worker 写后自动快照（turn 首次 + lead 等待兜底 + negative 缓存）。
 - `src/tool.ts` — VCS 中立的 `create_worktree`。
 - `src/channel.ts` — 浏览器 status/tasks 通道（连接 RPC 信封 + `requestRejection`）。
 - `src/client/index.tsx` — 覆盖原新会话控件 + Session header 任务 pill（构建为 `lib/client.js`）。

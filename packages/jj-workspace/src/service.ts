@@ -18,6 +18,7 @@ import { FsError } from '@deepseek-ai/dsh-fs'
 import { workspaceWritableRoots, type SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import z from '@deepseek-ai/schemastery'
 import { join } from 'node:path'
@@ -43,6 +44,12 @@ import {
   type VcsProbe,
 } from './jj.js'
 import { appendTaskRecord, prepareJjDirectory, runJj, validateProcessConfig } from './process.js'
+import {
+  createPostExecute,
+  findJjWorkspaceRoot,
+  WorkerSnapshotter,
+  type SnapshotHost,
+} from './worker-snapshot.js'
 
 /** Worktree row configuration: the stock Git fields plus the jj arm's two choices. */
 export interface Config {
@@ -129,11 +136,13 @@ export default class JjWorktreeService extends Service {
   private readonly git: WorktreeService
   private readonly lifetime = new AbortController()
   private readonly pending = new Set<Promise<unknown>>()
+  private readonly snapshots: WorkerSnapshotter
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'worktrees')
     validateProcessConfig(config)
     this.config = config
+    this.snapshots = new WorkerSnapshotter(this.snapshotHost(), this.lifetime.signal)
     this.git = new WorktreeService(ctx.isolate('worktrees'), config)
     ctx.effect(
       () => async () => {
@@ -143,6 +152,7 @@ export default class JjWorktreeService extends Service {
       'jj-workspace: stop operations',
     )
     if (config.statusChannel) registerChannel(ctx, this)
+    this.watchWorkerWrites()
   }
 
   /** Create a workspace and enter it: a jj workspace plus a same-name task bookmark when the Session is in a jj repository, otherwise the stock Git worktree. Existing names or paths fail; a failed jj attempt retains what it already created and reports the paths. */
@@ -399,6 +409,38 @@ export default class JjWorktreeService extends Service {
       serializeTaskRecord(record),
       signal,
     )
+  }
+
+  /** Watch tool results and turn ends so delegated workers' writes reach their own workspace. */
+  private watchWorkerWrites(): void {
+    this.ctx.on('tools/post-execute', createPostExecute(this.snapshots))
+    this.ctx.on('agent/turn-stopping', async ({ agent }) => {
+      await this.snapshots.flushDirty()
+      this.snapshots.resetTurn(agent.id)
+    })
+    this.ctx.on('agent/status', ({ agent, status }) => {
+      if (status === 'idle') this.snapshots.resetTurn(agent.id)
+    })
+  }
+
+  /** Bind the snapshotter to this host: the agent's directory, its workspace root, and a warn-only jj run. */
+  private snapshotHost(): SnapshotHost {
+    return {
+      logicalCwd: (agent) => this.ctx.workingDirectory.get(agent.session),
+      workspaceRoot: (cwd, signal) =>
+        findJjWorkspaceRoot(
+          async (path) => this.ctx.fs.lstat(path, undefined, signal),
+          cwd,
+          signal,
+        ),
+      snapshot: async (agent, root, signal) => {
+        const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
+        await runJj(this.ctx, this.config, policy, root, ['util', 'snapshot'], signal)
+      },
+      warn: (error) => {
+        this.ctx.logger.warn(`jj-workspace: worker snapshot skipped; ${messageOf(error)}`)
+      },
+    }
   }
 
   private hostFor(policy: SandboxExecutionPolicy): JjWorkspaceHost {

@@ -84,6 +84,12 @@ YAML 不展开环境变量、不写密钥；密钥仍在原有凭据机制里。
   结果）；前台非 `completed` 结束映射为错误 + 诊断 + 部分输出，run 必 dispose；
   后台 agent 不随工具调用结束或后续 abort 释放。`create_agent` 恒为后台。
 - **depth** 读取宿主 `subagent.maxDepth` 设置，每次委派时解析。
+- **工作目录**：`subagent` / `create_agent` 的可选 `cwd` 原样进宿主
+  `startActivation` 请求——插件不解析路径，绝对路径原样、相对路径按父 agent
+  当前目录解析，目录必须已存在（否则宿主报 `WORKING_DIRECTORY_NOT_FOUND`，
+  crew 不吞错也不创建 agent）。不传则继承父目录。配合 `jj workspace add`
+  可让 worker 在隔离工作区里改文件；`create_agent` 的目录在创建时固定，
+  `send_message` 只是给该 agent 投递消息，没有也不需要有 `cwd`。
 - **backend 能力**：provider（默认 `spawn`）需要 `agentOptions` +
   `prepareContinuable`，缺则挂载即报错；provider 后注册也行
   （`subagent/provider-added` 后补挂）。

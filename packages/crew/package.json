@@ -25,6 +25,7 @@
   "scripts": {
     "build": "tsdown && vite build --config vite.client.config.ts",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
+    "test": "vitest run",
     "clean": "rm -rf lib",
     "prepare": "tsdown && vite build --config vite.client.config.ts",
     "smoke": "node smoke.mjs"
@@ -72,6 +73,8 @@
     "tailwindcss": "catalog:",
     "vite": "catalog:",
     "@deepseek-ai/dsh-client-connection": "catalog:",
-    "@deepseek-ai/dsh-session": "catalog:"
+    "@deepseek-ai/dsh-session": "catalog:",
+    "vitest": "^3.2.4",
+    "jsdom": "catalog:"
   }
 }

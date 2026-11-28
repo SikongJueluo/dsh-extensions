@@ -1,0 +1,3 @@
+- insert:
+    - id: blackboard
+      name: '/home/sikongjueluo/Projects/dsh-extensions/packages/blackboard/lib/index.js'

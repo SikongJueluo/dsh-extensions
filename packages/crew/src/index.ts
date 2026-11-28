@@ -416,7 +416,13 @@ async function startChild(
   subagentProvider: SubagentProvider,
   store: ConfigStore<CrewPolicy>,
   log: { warn(message: string, ...args: unknown[]): void },
-  spec: { route: string; label: string; promptText: string; runInForeground: boolean },
+  spec: {
+    route: string
+    label: string
+    promptText: string
+    runInForeground: boolean
+    cwd?: string
+  },
   exec: ToolRunContext,
 ): Promise<ChildOutcome> {
   const parent = exec.agent
@@ -441,6 +447,7 @@ async function startChild(
     parent,
     agentOptions,
     ...(maxDepth !== undefined ? { maxDepth } : {}),
+    ...(spec.cwd === undefined ? {} : { cwd: spec.cwd }),
   }
   const notice = selectionNotice(spec.route, selection)
   if (notice !== undefined) log.warn('crew: %s', notice)
@@ -545,6 +552,9 @@ const ROUTE_PARAMETER_DESCRIPTION =
 const PROMPT_PARAMETER_DESCRIPTION =
   "The complete, self-contained task for the subagent. It does not share this conversation's context, so include everything it needs."
 
+const CWD_PARAMETER_DESCRIPTION =
+  'Working directory for the worker; it must already exist and is usually a `jj workspace add` checkout so the worker edits an isolated copy. Relative paths resolve against your current directory. Omitted inherits your own directory.'
+
 function routeLine(id: string, desc: string): string {
   return `- ${id}: ${desc.replaceAll(/\s+/gu, ' ').trim()}`
 }
@@ -618,6 +628,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           required: true,
           description: PROMPT_PARAMETER_DESCRIPTION,
         },
+        cwd: {
+          type: 'string',
+          description: CWD_PARAMETER_DESCRIPTION,
+        },
         run_in_background: {
           type: 'boolean',
           description:
@@ -652,6 +666,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             label: args.description,
             promptText: args.prompt,
             runInForeground: args.run_in_background === false,
+            ...(args.cwd === undefined ? {} : { cwd: args.cwd }),
           },
           exec,
         )
@@ -693,6 +708,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           description:
             "The agent's standing responsibility — its charter for every later task. Keep it specific: scope, favored tools, expected output format.",
         },
+        cwd: {
+          type: 'string',
+          description: CWD_PARAMETER_DESCRIPTION,
+        },
       },
       output: {
         schema: createAgentOutputSchema,
@@ -719,6 +738,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             label: args.description,
             promptText: `Take on this standing role:\n\n${args.role}\n\nReply with a one-line confirmation that you are ready, then wait for tasks delivered as messages.`,
             runInForeground: false,
+            ...(args.cwd === undefined ? {} : { cwd: args.cwd }),
           },
           exec,
         )
