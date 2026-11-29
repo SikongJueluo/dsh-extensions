@@ -2,6 +2,9 @@
 
 日期：2026-11-17（Asia/Shanghai）。范围：诊断重复人工授权，不修改审批策略、部署配置或 Buqi 项目。
 
+本文记录当时的 1024 token 上限和随后采用的 `maxOutputTokens` 配置。2026-11-29 起，
+判官调查共用 `timeoutMs` 截止时间，插件的输出 token 配置已移除。见[当前配置](../../packages/auto-permit/README.md#配置)。
+
 ## 结论
 
 这次重复人工授权的直接原因是 **auto-permit 判官响应达到输出 token 上限，插件主动回落到后方审批链**。此前增加的 Podman / 项目文件调查支持已经在工作，并非整体未部署。

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import type { Dirent } from 'node:fs'
-import { access, lstat, open, readdir, readlink, realpath, stat } from 'node:fs/promises'
+import { access, lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -9,28 +8,6 @@ import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { debugQuietly, errorTag } from './diagnostics.js'
 import { isRecord } from './record.js'
-
-export const INSPECT_LIMITS = {
-  maxToolCalls: 12,
-
-  maxOutputBytes: 32 * 1024,
-
-  maxReadBytes: 12 * 1024,
-
-  maxFileBytes: 256 * 1024,
-
-  maxScanBytes: 4 * 1024 * 1024,
-
-  maxVisitedFiles: 400,
-
-  maxMatches: 60,
-
-  maxListEntries: 200,
-
-  maxPathChars: 4096,
-
-  maxMatchLineChars: 300,
-} as const
 
 export interface InspectResult {
   text: string
@@ -41,7 +18,7 @@ export interface InspectResult {
 }
 
 export interface InspectProblem {
-  readonly category: 'budget' | 'evidence-unavailable' | 'evidence-changed'
+  readonly category: 'evidence-unavailable' | 'evidence-changed'
   readonly message: string
 }
 
@@ -70,7 +47,7 @@ const INSPECT_TOOLS: readonly ToolSchema[] = [
   {
     name: 'read_file',
     description:
-      'Read one UTF-8 text file, read-only. Text files outside the session workspace may be read too; results are line-numbered and capped.',
+      'Read one UTF-8 text file, read-only. Text files outside the session workspace may be read too; results are line-numbered.',
     parameters: {
       type: 'object',
       properties: {
@@ -85,7 +62,7 @@ const INSPECT_TOOLS: readonly ToolSchema[] = [
         },
         limit: {
           type: 'integer',
-          description: 'Maximum lines to return; defaults to 400, capped at 600.',
+          description: 'Number of lines to return. Omit to read through the end of the file.',
         },
       },
       required: ['path'],
@@ -111,7 +88,7 @@ const INSPECT_TOOLS: readonly ToolSchema[] = [
   {
     name: 'search_files',
     description:
-      'Case-insensitive literal text search across text files; skips VCS, cache, dependency, build, and sensitive directories, and files larger than 256 KiB.',
+      'Case-insensitive literal text search across text files; skips VCS, cache, dependency, build, and sensitive directories.',
     parameters: {
       type: 'object',
       properties: {
@@ -160,26 +137,12 @@ const DENIED_HOST_FILES = new Set(['/etc/shadow', '/etc/gshadow', '/etc/sudoers'
 
 const DENIED_HOST_DIRS = ['/proc', '/sys', '/dev']
 
-function bytesOf(text: string): number {
-  return Buffer.byteLength(text, 'utf8')
-}
-
-function hashOf(raw: Buffer): string {
-  return createHash('sha256').update(raw).digest('hex')
-}
-
 function lineRange(start: number, end: number): string {
   return start === end ? `${start}` : `${start}-${end}`
 }
 
 function isDeniedComponent(name: string): boolean {
   return DENIED_DIRS.has(name) || DENIED_FILE.test(name)
-}
-
-function clipLine(line: string): string {
-  return line.length > INSPECT_LIMITS.maxMatchLineChars
-    ? `${line.slice(0, INSPECT_LIMITS.maxMatchLineChars)}…`
-    : line
 }
 
 function argumentObject(raw: string): Record<string, unknown> | undefined {
@@ -219,13 +182,12 @@ interface ReadVersion {
 }
 
 type OpenResult =
-  | { kind: 'opened'; raw: Buffer; mtimeMs: number; size: number }
-  | { kind: 'budget'; reason: string }
+  | { kind: 'opened'; hash: string; totalLines: number; mtimeMs: number; size: number }
   | { kind: 'unavailable'; reason: string }
   | { kind: 'refused'; reason: string }
 
 type OpenDirResult =
-  | { kind: 'opened'; dir: string; entries: readonly Dirent[]; close(): Promise<void> }
+  | { kind: 'opened'; dir: string; close(): Promise<void> }
   | { kind: 'unavailable'; reason: string }
   | { kind: 'refused'; reason: string }
 
@@ -241,9 +203,7 @@ interface InspectorState {
   root: string
   cwd: string
   cwdVerified: boolean
-  calls: number
-  outputBytes: number
-  refs: string[]
+  refs: Set<string>
   reads: Map<string, ReadVersion>
   coverage: Map<string, ReadCoverage>
   problem?: InspectProblem
@@ -328,17 +288,41 @@ async function openedPathOf(handle: FileHandle): Promise<string | undefined> {
   }
 }
 
-async function readBounded(handle: FileHandle): Promise<Buffer | undefined> {
-  const chunks: Buffer[] = []
-  let total = 0
+type LineVisitor = (lines: readonly string[], firstLine: number) => void
+
+async function readContent(
+  handle: FileHandle,
+  signal: AbortSignal | undefined,
+  onLines?: LineVisitor,
+): Promise<{ hash: string; totalLines: number } | undefined> {
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(64 * 1024)
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+  let line = ''
+  let totalLines = 1
   for (;;) {
-    const chunk = Buffer.allocUnsafe(64 * 1024)
-    const { bytesRead } = await handle.read(chunk, 0, chunk.length, total)
-    if (bytesRead === 0) return Buffer.concat(chunks)
-    total += bytesRead
-    if (total > INSPECT_LIMITS.maxFileBytes) return undefined
-    chunks.push(chunk.subarray(0, bytesRead))
+    signal?.throwIfAborted()
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null)
+    signal?.throwIfAborted()
+    if (bytesRead === 0) break
+    const bytes = buffer.subarray(0, bytesRead)
+    hash.update(bytes)
+    if (onLines === undefined) continue
+    if (bytes.includes(0)) return undefined
+    const text = decoder.decode(bytes, { stream: true })
+    const lines = text.split('\n')
+    const trailing = lines.pop() ?? ''
+    if (lines.length === 0) {
+      line += trailing
+      continue
+    }
+    lines[0] = line + (lines[0] ?? '')
+    onLines(lines, totalLines)
+    totalLines += lines.length
+    line = trailing
   }
+  if (onLines !== undefined) onLines([line + decoder.decode()], totalLines)
+  return { hash: hash.digest('hex'), totalLines }
 }
 
 function mergedRange(
@@ -397,9 +381,7 @@ export async function createInspector(
     root,
     cwd: base,
     cwdVerified,
-    calls: 0,
-    outputBytes: 0,
-    refs: [],
+    refs: new Set(),
     reads: new Map(),
     coverage: new Map(),
     invalidated: false,
@@ -423,7 +405,6 @@ export async function createInspector(
     denyReason(label, logical, real, sensitiveRoots)
 
   const candidatePath = (input: string): string | undefined => {
-    if (input.length > INSPECT_LIMITS.maxPathChars) return undefined
     if (isAbsolute(input)) return input
     if (!state.cwdVerified) return undefined
     return `${state.cwd}${sep}${input}`
@@ -431,7 +412,6 @@ export async function createInspector(
 
   const resolvePath = async (input: string): Promise<Resolved | string> => {
     signal?.throwIfAborted()
-    if (input.length > INSPECT_LIMITS.maxPathChars) return 'path is too long'
     const logical = candidatePath(input)
     if (logical === undefined) {
       return `path is unverifiable: the working directory ${cwd ?? 'unavailable'} cannot be resolved`
@@ -449,10 +429,6 @@ export async function createInspector(
       return `path is unverifiable: cross-directory evidence cannot be verified on this platform: ${input}`
     }
     return { logical, real, label }
-  }
-
-  const recordRef = (ref: string): void => {
-    if (!state.refs.includes(ref)) state.refs.push(ref)
   }
 
   const recordRead = (
@@ -507,6 +483,7 @@ export async function createInspector(
   const openApproved = async (
     real: string,
     label: string,
+    onLines?: LineVisitor,
     source: string = real,
   ): Promise<OpenResult> => {
     signal?.throwIfAborted()
@@ -526,12 +503,6 @@ export async function createInspector(
     try {
       const info = await handle.stat()
       if (!info.isFile()) return { kind: 'unavailable', reason: `not a regular file: ${label}` }
-      if (info.size > INSPECT_LIMITS.maxFileBytes) {
-        return {
-          kind: 'budget',
-          reason: `file is too large to read (${info.size} bytes): ${label}`,
-        }
-      }
       let anchored: string
       try {
         anchored = await realpath(source)
@@ -581,22 +552,24 @@ export async function createInspector(
           }
         }
       }
-      const raw = await readBounded(handle)
-      signal?.throwIfAborted()
-      if (raw === undefined) {
-        return { kind: 'budget', reason: `file grew too large to read: ${label}` }
-      }
-      return { kind: 'opened', raw, mtimeMs: info.mtimeMs, size: info.size }
+      const content = await readContent(handle, signal, onLines)
+      if (content === undefined)
+        return { kind: 'unavailable', reason: `not a UTF-8 text file: ${label}` }
+      return { kind: 'opened', ...content, mtimeMs: info.mtimeMs, size: info.size }
     } finally {
       await handle.close()
     }
   }
 
-  const openApprovedDir = async (real: string, label: string): Promise<OpenDirResult> => {
+  const openApprovedDir = async (
+    real: string,
+    label: string,
+    source = real,
+  ): Promise<OpenDirResult> => {
     signal?.throwIfAborted()
     let expected
     try {
-      expected = await stat(real)
+      expected = await stat(source)
     } catch {
       return { kind: 'unavailable', reason: `path is unavailable: ${label}` }
     }
@@ -608,17 +581,12 @@ export async function createInspector(
           reason: `path is unverifiable: cross-directory evidence cannot be verified on this platform: ${label}`,
         }
       }
-      try {
-        const entries = await readdir(real, { withFileTypes: true })
-        return { kind: 'opened', dir: real, entries, close: () => Promise.resolve() }
-      } catch {
-        return { kind: 'unavailable', reason: `cannot read directory: ${label}` }
-      }
+      return { kind: 'opened', dir: real, close: () => Promise.resolve() }
     }
     let handle: FileHandle
     try {
       handle = await open(
-        real,
+        source,
         constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       )
     } catch (error) {
@@ -630,7 +598,7 @@ export async function createInspector(
       if (!info.isDirectory()) return { kind: 'unavailable', reason: `not a directory: ${label}` }
       let anchored: string
       try {
-        anchored = await realpath(real)
+        anchored = await realpath(source)
       } catch {
         return {
           kind: 'refused',
@@ -641,7 +609,7 @@ export async function createInspector(
       if (refused !== undefined) return { kind: 'refused', reason: refused }
       let confirmed
       try {
-        confirmed = await stat(real)
+        confirmed = await stat(source)
       } catch {
         return {
           kind: 'refused',
@@ -676,33 +644,11 @@ export async function createInspector(
         }
       }
       const dir = `/proc/self/fd/${handle.fd}`
-      let entries: Dirent[]
-      try {
-        entries = await readdir(dir, { withFileTypes: true })
-      } catch {
-        return { kind: 'unavailable', reason: `cannot read directory: ${label}` }
-      }
       kept = true
-      return { kind: 'opened', dir, entries, close: () => handle.close() }
+      return { kind: 'opened', dir, close: () => handle.close() }
     } finally {
       if (!kept) await handle.close().catch(() => undefined)
     }
-  }
-
-  const spend = (text: string, incomplete = false): InspectResult => {
-    const bytes = bytesOf(text)
-    if (state.outputBytes + bytes > INSPECT_LIMITS.maxOutputBytes) {
-      return fail(
-        `evidence output budget exhausted after ${state.outputBytes} of ${INSPECT_LIMITS.maxOutputBytes} bytes; return DEFER`,
-        'budget',
-        true,
-      )
-    }
-    state.outputBytes += bytes
-    if (incomplete) {
-      markProblem('budget', 'evidence result was truncated or capped')
-    }
-    return { text, isError: false, ...(incomplete ? { incomplete: true } : {}) }
   }
 
   const readOne = async (args: Record<string, unknown>): Promise<InspectResult> => {
@@ -710,54 +656,33 @@ export async function createInspector(
     if (input === undefined) return fail('read_file needs a path')
     const resolved = await resolvePath(input)
     if (typeof resolved === 'string') return fail(resolved)
-    const opened = await openApproved(resolved.real, resolved.label)
-    if (opened.kind === 'budget') return fail(opened.reason, 'budget', true)
-    if (opened.kind !== 'opened') return fail(opened.reason)
-    const { raw } = opened
-    const info = { mtimeMs: opened.mtimeMs, size: opened.size }
-    if (raw.subarray(0, 1024).includes(0)) {
-      return fail(`not a UTF-8 text file: ${resolved.label}`)
-    }
-    const lines = raw.toString('utf8').split('\n')
     const offset = Math.max(1, integerArgument(args, 'offset') ?? 1)
-    const limit = Math.min(600, Math.max(1, integerArgument(args, 'limit') ?? 400))
-    if (offset > lines.length) {
-      return fail(`offset ${offset} is past the end of ${resolved.label} (${lines.length} lines)`)
+    const limit = Math.max(1, integerArgument(args, 'limit') ?? Infinity)
+    const chunks: string[] = []
+    let returned = 0
+    const opened = await openApproved(resolved.real, resolved.label, (lines, firstLine) => {
+      const from = Math.max(0, offset - firstLine)
+      const selected = lines.slice(from, from + limit - returned)
+      if (selected.length === 0) return
+      chunks.push(selected.map((line, i) => `${firstLine + from + i}: ${line}`).join('\n'))
+      returned += selected.length
+    })
+    if (opened.kind !== 'opened') return fail(opened.reason)
+    if (offset > opened.totalLines) {
+      return fail(
+        `offset ${offset} is past the end of ${resolved.label} (${opened.totalLines} lines)`,
+      )
     }
-    const hash = hashOf(raw)
-    if (!recordRead(resolved, hash, info)) {
+    if (!recordRead(resolved, opened.hash, opened)) {
       return fail(
         `evidence changed since it was first read: ${resolved.label}`,
         'evidence-changed',
         true,
       )
     }
-    const selected = lines.slice(offset - 1, offset - 1 + limit)
-    let text = selected.map((line, index) => `${offset + index}: ${line}`).join('\n')
-    let truncated = false
-    let returned = selected.length
-    if (bytesOf(text) > INSPECT_LIMITS.maxReadBytes) {
-      const kept: string[] = []
-      let used = 0
-      for (const line of selected) {
-        const next = `${offset + kept.length}: ${line}`
-        if (used + bytesOf(next) + 1 > INSPECT_LIMITS.maxReadBytes) break
-        kept.push(next)
-        used += bytesOf(next) + 1
-      }
-      text = kept.join('\n')
-      returned = kept.length
-      truncated = true
-    }
-    if (truncated) text += '\n…[truncated; request a narrower offset/limit]'
-    recordRef(
-      `${resolved.label}:${lineRange(offset, Math.max(offset, Math.min(offset - 1 + returned, lines.length)))}`,
-    )
-    const result = spend(text, truncated)
-    if (!result.isError) {
-      recordCoverage(resolved.real, hash, info, lines.length, offset, returned)
-    }
-    return result
+    recordCoverage(resolved.real, opened.hash, opened, opened.totalLines, offset, returned)
+    state.refs.add(`${resolved.label}:${lineRange(offset, offset + returned - 1)}`)
+    return { text: chunks.join('\n'), isError: false }
   }
 
   const listOne = async (args: Record<string, unknown>): Promise<InspectResult> => {
@@ -767,39 +692,20 @@ export async function createInspector(
     const opened = await openApprovedDir(resolved.real, resolved.label)
     if (opened.kind !== 'opened') return fail(opened.reason)
     try {
-      signal?.throwIfAborted()
-      const eligible = opened.entries
-        .filter((entry) => !isDeniedComponent(entry.name))
-        .filter((entry) => {
-          const full = resolve(resolved.real, entry.name)
-          return deny(labelOf(root, full, full), full, full) === undefined
-        })
-        .toSorted(
-          (a, b) =>
-            Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name),
-        )
-      const visible = eligible.slice(0, INSPECT_LIMITS.maxListEntries)
       const lines: string[] = []
-      for (const entry of visible) {
-        if (entry.isDirectory()) {
-          lines.push(`dir  ${entry.name}/`)
-          continue
-        }
-        if (entry.isSymbolicLink()) {
-          lines.push(`link ${entry.name}`)
-          continue
-        }
-        try {
+      for await (const entry of await opendir(opened.dir)) {
+        signal?.throwIfAborted()
+        const full = join(resolved.real, entry.name)
+        if (deny(labelOf(root, full, full), full, full) !== undefined) continue
+        if (entry.isDirectory()) lines.push(`dir  ${entry.name}/`)
+        else if (entry.isSymbolicLink()) lines.push(`link ${entry.name}`)
+        else {
           const child = await lstat(join(opened.dir, entry.name))
           lines.push(`file ${entry.name} (${child.size} bytes)`)
-        } catch {
-          lines.push(`file ${entry.name}`)
         }
       }
-      const omitted = eligible.length - visible.length
-      if (omitted > 0) lines.push(`…[${omitted} more entries omitted]`)
-      recordRef(resolved.label === '.' ? 'list:.' : `list:${resolved.label}`)
-      return spend(lines.join('\n'), omitted > 0)
+      state.refs.add(resolved.label === '.' ? 'list:.' : `list:${resolved.label}`)
+      return { text: lines.join('\n'), isError: false }
     } finally {
       await opened.close()
     }
@@ -811,99 +717,55 @@ export async function createInspector(
     const input = stringArgument(args, 'path') ?? '.'
     const resolved = await resolvePath(input)
     if (typeof resolved === 'string') return fail(resolved)
-    const baseInfo = await stat(resolved.real)
     const needleLower = needle.toLowerCase()
-    const matches: string[] = []
-    let visited = 0
-    let scanned = 0
-    let skipped = 0
-    let lineTruncated = false
-    let capped = false
+    let matches = ''
+    const searchFile = async (file: Resolved, source: string): Promise<string | undefined> => {
+      let found = ''
+      const refs: string[] = []
+      const opened = await openApproved(
+        file.real,
+        file.label,
+        (lines, firstLine) => {
+          const group: string[] = []
+          lines.forEach((line, index) => {
+            if (!line.toLowerCase().includes(needleLower)) return
+            const ref = `${file.label}:${firstLine + index}`
+            group.push(`${ref}: ${line.trim()}\n`)
+            refs.push(ref)
+          })
+          found += group.join('')
+        },
+        source,
+      )
+      if (opened.kind !== 'opened') return opened.reason
+      if (!recordRead(file, opened.hash, opened))
+        return `evidence changed during search: ${file.label}`
+      for (const ref of refs) state.refs.add(ref)
+      matches += found
+      return undefined
+    }
 
-    const visit = async (dirReal: string): Promise<void> => {
-      if (capped) return
-      signal?.throwIfAborted()
-      const opened = await openApprovedDir(dirReal, labelOf(root, dirReal, dirReal))
+    let incomplete: string | undefined
+    const visit = async (real: string, source: string): Promise<void> => {
+      const opened = await openApprovedDir(real, labelOf(root, real, real), source)
       if (opened.kind !== 'opened') {
-        markProblem('evidence-unavailable', opened.reason)
-        capped = true
+        incomplete ??= opened.reason
         return
       }
       try {
-        const entries = [...opened.entries]
-        entries.sort(
-          (a, b) =>
-            Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name),
-        )
-        for (const entry of entries) {
-          if (capped) return
-          if (isDeniedComponent(entry.name)) continue
-          if (entry.isDirectory() && SEARCH_SKIP_DIRS.has(entry.name)) continue
-          const full = join(dirReal, entry.name)
+        for await (const entry of await opendir(opened.dir)) {
+          signal?.throwIfAborted()
+          const full = join(real, entry.name)
           if (deny(labelOf(root, full, full), full, full) !== undefined) continue
+          const child = join(opened.dir, entry.name)
           if (entry.isDirectory()) {
-            await visit(full)
-            continue
-          }
-          if (!entry.isFile()) continue
-          visited += 1
-          if (visited > INSPECT_LIMITS.maxVisitedFiles) {
-            capped = true
-            return
-          }
-          const label = labelOf(root, full, full)
-          let raw: Buffer
-          try {
-            const fileInfo = await stat(full)
-            if (fileInfo.size > INSPECT_LIMITS.maxFileBytes) {
-              skipped += 1
-              continue
-            }
-            if (scanned + fileInfo.size > INSPECT_LIMITS.maxScanBytes) {
-              capped = true
-              return
-            }
-            const openedFile = await openApproved(full, label, join(opened.dir, entry.name))
-            if (openedFile.kind === 'refused') {
-              markProblem('evidence-unavailable', openedFile.reason)
-              capped = true
-              return
-            }
-            if (openedFile.kind !== 'opened') {
-              skipped += 1
-              continue
-            }
-            raw = openedFile.raw
-            scanned += raw.length
-            if (
-              !recordRead({ logical: full, real: full, label }, hashOf(raw), {
-                mtimeMs: openedFile.mtimeMs,
-                size: openedFile.size,
-              })
-            ) {
-              capped = true
-              return
-            }
-          } catch {
-            skipped += 1
-            continue
-          }
-          if (raw.subarray(0, 1024).includes(0)) {
-            skipped += 1
-            continue
-          }
-          const lines = raw.toString('utf8').split('\n')
-          for (let i = 0; i < lines.length; i += 1) {
-            const line = lines[i] ?? ''
-            if (!line.toLowerCase().includes(needleLower)) continue
-            const trimmed = line.trim()
-            if (trimmed.length > INSPECT_LIMITS.maxMatchLineChars) lineTruncated = true
-            matches.push(`${label}:${i + 1}: ${clipLine(trimmed)}`)
-            recordRef(`${label}:${i + 1}`)
-            if (matches.length >= INSPECT_LIMITS.maxMatches) {
-              capped = true
-              return
-            }
+            if (!SEARCH_SKIP_DIRS.has(entry.name)) await visit(full, child)
+          } else if (entry.isFile()) {
+            const problem = await searchFile(
+              { logical: full, real: full, label: labelOf(root, full, full) },
+              child,
+            )
+            if (problem !== undefined) incomplete ??= problem
           }
         }
       } finally {
@@ -911,60 +773,16 @@ export async function createInspector(
       }
     }
 
-    if (baseInfo.isDirectory()) {
-      await visit(resolved.real)
-    } else {
-      if (!baseInfo.isFile()) return fail(`not a regular file: ${resolved.label}`)
-      if (baseInfo.size > INSPECT_LIMITS.maxFileBytes) {
-        return fail(
-          `file is too large to search (${baseInfo.size} bytes): ${resolved.label}`,
-          'budget',
-          true,
-        )
-      }
-      const opened = await openApproved(resolved.real, resolved.label)
-      if (opened.kind === 'budget') return fail(opened.reason, 'budget', true)
-      if (opened.kind !== 'opened') return fail(opened.reason)
-      const { raw } = opened
-      if (raw.subarray(0, 1024).includes(0)) {
-        return fail(`not a UTF-8 text file: ${resolved.label}`)
-      }
-      if (!recordRead(resolved, hashOf(raw), { mtimeMs: opened.mtimeMs, size: opened.size })) {
-        return fail(
-          `evidence changed since it was first read: ${resolved.label}`,
-          'evidence-changed',
-          true,
-        )
-      }
-      const lines = raw.toString('utf8').split('\n')
-      for (let i = 0; i < lines.length; i += 1) {
-        const line = lines[i] ?? ''
-        if (!line.toLowerCase().includes(needleLower)) continue
-        const trimmed = line.trim()
-        if (trimmed.length > INSPECT_LIMITS.maxMatchLineChars) lineTruncated = true
-        matches.push(`${resolved.label}:${i + 1}: ${clipLine(trimmed)}`)
-        recordRef(`${resolved.label}:${i + 1}`)
-        if (matches.length >= INSPECT_LIMITS.maxMatches) {
-          capped = true
-          break
-        }
-      }
+    if ((await stat(resolved.real)).isDirectory()) await visit(resolved.real, resolved.real)
+    else {
+      const problem = await searchFile(resolved, resolved.real)
+      if (problem !== undefined)
+        return fail(problem, state.invalidated ? 'evidence-changed' : 'evidence-unavailable')
     }
-
-    const notes: string[] = []
-    if (skipped > 0) notes.push(`${skipped} large or binary file(s) skipped`)
-    if (lineTruncated) notes.push('one or more matched lines were truncated')
-    const note = notes.length > 0 ? `\n…[${notes.join('; ')}]` : ''
-    const incomplete = capped || skipped > 0 || lineTruncated
-    if (matches.length === 0) {
-      return spend(
-        `no matches for ${JSON.stringify(needle)}${capped ? ' (search capped)' : ''}${note}`,
-        incomplete,
-      )
-    }
-    const text =
-      matches.join('\n') + (capped ? '\n…[search capped; results are incomplete]' : '') + note
-    return spend(text, incomplete)
+    const text = matches === '' ? `no matches for ${JSON.stringify(needle)}` : matches.slice(0, -1)
+    if (incomplete !== undefined)
+      return fail(`${text}\nsearch incomplete: ${incomplete}`, 'evidence-unavailable', true)
+    return { text, isError: false }
   }
 
   const fullReadOf = async (logical: string, real: string): Promise<boolean> => {
@@ -1014,21 +832,7 @@ export async function createInspector(
   return {
     tools: INSPECT_TOOLS,
     async execute(name, argumentsJson) {
-      if (state.calls >= INSPECT_LIMITS.maxToolCalls) {
-        return fail(
-          `tool budget exhausted (${INSPECT_LIMITS.maxToolCalls} calls); return DEFER`,
-          'budget',
-          true,
-        )
-      }
-      if (state.outputBytes >= INSPECT_LIMITS.maxOutputBytes) {
-        return fail(
-          `evidence budget exhausted (${INSPECT_LIMITS.maxOutputBytes} bytes); return DEFER`,
-          'budget',
-          true,
-        )
-      }
-      state.calls += 1
+      signal?.throwIfAborted()
       const args = argumentObject(argumentsJson)
       if (args === undefined) return fail('tool arguments are not a JSON object')
       try {
@@ -1049,6 +853,7 @@ export async function createInspector(
     async fullyRead(path) {
       const candidates = typeof path === 'string' ? [path] : path
       for (const candidate of candidates) {
+        signal?.throwIfAborted()
         const logical = candidatePath(candidate)
         if (logical === undefined) return false
         let real: string
@@ -1065,6 +870,7 @@ export async function createInspector(
     async changedFiles() {
       const changed = new Set(state.changed)
       for (const [logical, before] of state.reads) {
+        signal?.throwIfAborted()
         const accessed = labelOf(root, logical, before.real)
         let realNow: string
         try {
@@ -1079,18 +885,14 @@ export async function createInspector(
         }
         try {
           const after = await stat(realNow)
-          if (
-            !after.isFile() ||
-            after.mtimeMs !== before.mtimeMs ||
-            after.size !== before.size ||
-            after.size > INSPECT_LIMITS.maxFileBytes
-          ) {
+          if (!after.isFile() || after.mtimeMs !== before.mtimeMs || after.size !== before.size) {
             changed.add(accessed)
             continue
           }
           const opened = await openApproved(realNow, accessed)
-          if (opened.kind !== 'opened' || hashOf(opened.raw) !== before.hash) changed.add(accessed)
+          if (opened.kind !== 'opened' || opened.hash !== before.hash) changed.add(accessed)
         } catch {
+          signal?.throwIfAborted()
           changed.add(accessed)
         }
       }

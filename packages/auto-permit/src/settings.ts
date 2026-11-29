@@ -3,11 +3,7 @@ import Schema from '@deepseek-ai/schemastery'
 import { TrustedWrappersSchema } from './wrappers.js'
 import type { TrustedWrappers } from './wrappers.js'
 
-export const JUDGE_OUTPUT_TOKENS = {
-  default: 8192,
-  min: 256,
-  max: 32768,
-} as const
+export const DEFAULT_JUDGE_TIMEOUT_MS = 45_000
 
 export interface AutoPermitSettings {
   enabled: boolean
@@ -18,7 +14,7 @@ export interface AutoPermitSettings {
 
   reasoningEffort?: string
 
-  maxOutputTokens?: number
+  timeoutMs?: number
 
   trustedWrappers?: TrustedWrappers
 }
@@ -28,7 +24,7 @@ export interface Config {
   provider: Volatile<string>
   model: Volatile<string>
   reasoningEffort?: Volatile<string | undefined>
-  maxOutputTokens: Volatile<number>
+  timeoutMs: Volatile<number>
   trustedWrappers: Volatile<TrustedWrappers>
 }
 
@@ -50,13 +46,13 @@ export const Config = Schema.object({
   reasoningEffort: Schema.string()
     .volatile()
     .description('Optional reasoning effort for the judge model.'),
-  maxOutputTokens: Schema.natural()
-    .min(JUDGE_OUTPUT_TOKENS.min)
-    .max(JUDGE_OUTPUT_TOKENS.max)
-    .default(JUDGE_OUTPUT_TOKENS.default)
+  timeoutMs: Schema.natural()
+    .min(1)
+    .max(2 ** 31 - 1)
+    .default(DEFAULT_JUDGE_TIMEOUT_MS)
     .volatile()
     .description(
-      'Output-token budget for each judge model request. Reasoning tokens count toward it.',
+      'Total time in milliseconds for one approval investigation before asking the user.',
     ),
   trustedWrappers: TrustedWrappersSchema,
 })
@@ -67,7 +63,7 @@ export function registerSettings(_ctx: Context, config: Config): () => AutoPermi
     provider: config.provider.get(),
     model: config.model.get(),
     reasoningEffort: config.reasoningEffort?.get(),
-    maxOutputTokens: config.maxOutputTokens.get(),
+    timeoutMs: config.timeoutMs.get(),
     trustedWrappers: config.trustedWrappers.get(),
   })
 }

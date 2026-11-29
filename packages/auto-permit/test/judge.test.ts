@@ -1,17 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
-import {
-  judge,
-  JUDGE_LIMITS,
-  PROMPT_VERSION,
-  SYSTEM_PROMPT,
-  buildJudgeMessage,
-} from '../src/judge.js'
-import { MAX_COMMAND_CHARS } from '../src/evidence.js'
+import { judge, PROMPT_VERSION, SYSTEM_PROMPT, buildJudgeMessage } from '../src/judge.js'
+import * as inspection from '../src/inspect.js'
 import type { Evidence } from '../src/evidence.js'
-import { JUDGE_OUTPUT_TOKENS } from '../src/settings.js'
 import type { AutoPermitSettings } from '../src/settings.js'
 import { execFileSync } from 'node:child_process'
 import { rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -27,9 +20,9 @@ const make = (file: string) =>
     () => textChunks(`VERDICT: allow\nREASON: inspected ${file}\nEVIDENCE: ${file}:1`),
   ])
 
-describe('judge prompt v6', () => {
-  it('carries the v6 version marker into every judge message', () => {
-    expect(PROMPT_VERSION).toBe('dsh-auto-permit-v6')
+describe('judge prompt v7', () => {
+  it('carries the v7 version marker into every judge message', () => {
+    expect(PROMPT_VERSION).toBe('dsh-auto-permit-v7')
     const evidence: Evidence = {
       call: undefined,
       prompts: [],
@@ -220,38 +213,6 @@ describe('judge message evidence', () => {
   })
 })
 
-describe('judge evidence budget', () => {
-  it('defers an over-budget command without calling the model', async () => {
-    let streamCalls = 0
-    const ctx = {
-      llm: {
-        stream: () => {
-          streamCalls += 1
-          throw new Error('the model must not be called for over-budget evidence')
-        },
-      },
-    }
-    const evidence: Evidence = {
-      call: { command: 'x'.repeat(MAX_COMMAND_CHARS + 1) },
-      prompts: [],
-      approved: [],
-      exactRepeat: false,
-      exactRepeatSources: [],
-    }
-    const result = await judge(
-      ctx as unknown as Context,
-      { enabled: true, provider: 'p', model: 'm' },
-      evidence,
-      'sess-1' as SessionId,
-      undefined,
-    )
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
-    expect(result.reason).toContain('evidence budget')
-    expect(streamCalls).toBe(0)
-  })
-})
-
 let root: string
 let otherRoot: string
 
@@ -383,36 +344,16 @@ describe('judge investigation loop', () => {
     expect(llm.calls()).toBe(1)
   })
 
-  it('requests the configured per-step output budget', async () => {
-    let requested: { maxTokens?: number } | undefined
-    const llm = {
-      stream: (request: { maxTokens?: number }) => {
-        requested = request
-        return (async function* () {
-          yield* textChunks('VERDICT: allow\nREASON: a direct engine state query')
-        })()
+  it('passes long commands intact and leaves the model output size to the provider', async () => {
+    const command = `echo ${'x'.repeat(8200)} end-of-command`
+    const llm = route([
+      (request) => {
+        expect(request).not.toHaveProperty('maxTokens')
+        expect(request.messages[0]?.content[0]?.text).toContain(command)
+        return textChunks('VERDICT: allow')
       },
-    }
-    const result = await judgeWith(llm, evidenceFor(root, 'podman ps'), undefined, {
-      maxOutputTokens: 4096,
-    })
-    expect(result.verdict).toBe('allow')
-    expect(requested?.maxTokens).toBe(4096)
-  })
-
-  it('falls back to the bounded default when the row predates the budget field', async () => {
-    let requested: { maxTokens?: number } | undefined
-    const llm = {
-      stream: (request: { maxTokens?: number }) => {
-        requested = request
-        return (async function* () {
-          yield* textChunks('VERDICT: allow\nREASON: a direct engine state query')
-        })()
-      },
-    }
-    const result = await judgeWith(llm, evidenceFor(root, 'podman ps'))
-    expect(result.verdict).toBe('allow')
-    expect(requested?.maxTokens).toBe(JUDGE_OUTPUT_TOKENS.default)
+    ])
+    expect((await judgeWith(llm, evidenceFor(root, command))).verdict).toBe('allow')
   })
 
   it('reads a project script and then allows on the inspected operations', async () => {
@@ -486,13 +427,16 @@ describe('judge investigation loop', () => {
     expect(llm.calls()).toBe(2)
   })
 
-  it('stops at the step budget instead of investigating forever', async () => {
-    const llm = route([() => toolChunks('read_file', { path: 'scripts/build.sh' })])
+  it('can use the sixth tool result in a seventh model step', async () => {
+    const llm = route([
+      (_request, index) =>
+        index < 6
+          ? toolChunks('read_file', { path: 'scripts/build.sh' })
+          : textChunks('VERDICT: allow\nREASON: inspected all the required evidence'),
+    ])
     const result = await judgeWith(llm, evidenceFor(root))
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
-    expect(result.steps).toBe(JUDGE_LIMITS.maxSteps)
-    expect(llm.calls()).toBe(JUDGE_LIMITS.maxSteps)
+    expect(result).toMatchObject({ verdict: 'allow', steps: 7 })
+    expect(llm.calls()).toBe(7)
   })
 
   it('classifies a model timeout', async () => {
@@ -524,6 +468,14 @@ describe('judge investigation loop', () => {
     expect(result.verdict).toBe('defer')
     expect(result.category).toBe('provider-error')
     expect(result.reason).toBe('boom')
+  })
+
+  it('honors an uppercase DEFER verdict', async () => {
+    const llm = route([() => textChunks('VERDICT: DEFER')])
+    expect(await judgeWith(llm, evidenceFor(root))).toMatchObject({
+      verdict: 'defer',
+      category: 'policy',
+    })
   })
 
   it('classifies an empty response', async () => {
@@ -816,15 +768,14 @@ describe('mutable-file commands without directory facts', () => {
 })
 
 describe('deterministic evidence gates', () => {
-  it('cannot allow after a truncated read even when the model says allow', async () => {
-    await writeFile(join(root, 'long.txt'), 'x'.repeat(13_000))
+  it('can review a long script line in a single read', async () => {
+    await writeFile(join(root, 'long.tcl'), 'x'.repeat(13_000))
     const llm = route([
-      () => toolChunks('read_file', { path: 'long.txt' }),
+      () => toolChunks('read_file', { path: 'long.tcl' }),
       () => textChunks('VERDICT: allow\nREASON: the file looked fine'),
     ])
-    const result = await judgeWith(llm, evidenceFor(root))
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
+    const result = await judgeWith(llm, evidenceFor(root, 'tclsh long.tcl'))
+    expect(result.verdict).toBe('allow')
     expect(result.steps).toBe(2)
   })
 
@@ -838,7 +789,7 @@ describe('deterministic evidence gates', () => {
     expect(result.category).toBe('evidence-unavailable')
   })
 
-  it('cannot allow after the tool-call budget is exhausted', async () => {
+  it('processes all thirteen tool calls in the same step', async () => {
     const calls = Array.from({ length: 13 }, (_, i) => [
       {
         type: 'tool-call-delta' as const,
@@ -853,12 +804,11 @@ describe('deterministic evidence gates', () => {
       () => textChunks('VERDICT: allow\nREASON: all reads done'),
     ])
     const result = await judgeWith(llm, evidenceFor(root))
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
+    expect(result.verdict).toBe('allow')
     expect(llm.calls()).toBe(2)
   })
 
-  it('cannot allow after multiple reads cross the total output budget', async () => {
+  it('continues after multiple reads returning over 32 KiB of evidence', async () => {
     const body = `${'x'.repeat(200)}\n`.repeat(55)
     for (const name of ['bulk-a.txt', 'bulk-b.txt', 'bulk-c.txt']) {
       await writeFile(join(root, name), body)
@@ -873,19 +823,17 @@ describe('deterministic evidence gates', () => {
       () => textChunks('VERDICT: allow\nREASON: all three files inspected'),
     ])
     const result = await judgeWith(llm, evidenceFor(root))
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
+    expect(result.verdict).toBe('allow')
   })
 
-  it('cannot allow after a too-large explicit search', async () => {
+  it('can search an explicit text file larger than 256 KiB', async () => {
     await writeFile(join(root, 'huge.txt'), `needle\n${'x'.repeat(300 * 1024)}`)
     const llm = route([
       () => toolChunks('search_files', { text: 'needle', path: 'huge.txt' }),
       () => textChunks('VERDICT: allow\nREASON: no dangerous match'),
     ])
     const result = await judgeWith(llm, evidenceFor(root))
-    expect(result.verdict).toBe('defer')
-    expect(result.category).toBe('budget')
+    expect(result.verdict).toBe('allow')
   })
 
   it('cannot allow when a symlinked entry was retargeted after it was read', async () => {
@@ -923,6 +871,55 @@ describe('deterministic evidence gates', () => {
 })
 
 describe('request cancellation and deadline cover every phase', () => {
+  it('returns immediately without scheduling a negative timeout when preparation used the full deadline', async () => {
+    const llm = route([() => textChunks('VERDICT: allow')])
+    const schedule = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      const result = await judge(
+        { llm } as unknown as Context,
+        { enabled: true, provider: 'p', model: 'm' },
+        evidenceFor(root),
+        'sess-expired' as SessionId,
+        undefined,
+        20,
+        performance.now() - 40,
+      )
+      expect(result).toMatchObject({
+        verdict: 'defer',
+        category: 'timeout',
+        reason: 'no verdict within 20 ms',
+      })
+      expect(schedule).not.toHaveBeenCalled()
+      expect(llm.calls()).toBe(0)
+    } finally {
+      schedule.mockRestore()
+    }
+  })
+
+  it('services parent cancellation during a stream of immediately available chunks', async () => {
+    const parent = new AbortController()
+    let consumed = 0
+    const llm = {
+      async *stream() {
+        setImmediate(() => parent.abort())
+        for (let i = 0; i < 20; i += 1) {
+          consumed += 1
+          yield { type: 'reasoning-delta', index: 1, text: 'checking' } as StreamChunk
+        }
+        yield* textChunks('VERDICT: allow')
+      },
+    }
+    const result = await judge(
+      { llm } as unknown as Context,
+      { enabled: true, provider: 'p', model: 'm' },
+      { ...evidenceFor(root, 'echo done'), workspace: undefined },
+      'sess-eager' as SessionId,
+      parent.signal,
+    )
+    expect(result.category).toBe('canceled')
+    expect(consumed).toBeLessThan(20)
+  })
+
   it('does not allow when the parent cancels after the model emitted allow', async () => {
     const parent = new AbortController()
     const llm = {
@@ -946,6 +943,62 @@ describe('request cancellation and deadline cover every phase', () => {
     )
     expect(result.verdict).toBe('defer')
     expect(result.category).toBe('canceled')
+  })
+
+  it('uses one deadline across model rounds and tool inspection', async () => {
+    let elapsed = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed)
+    try {
+      const llm = route([
+        () => {
+          elapsed = 30
+          return toolChunks('read_file', { path: 'scripts/build.sh' })
+        },
+        (request) => {
+          expect(request.messages.at(-1)?.role).toBe('tool')
+          elapsed += 30
+          return textChunks('VERDICT: allow')
+        },
+      ])
+      const result = await judgeWith(llm, evidenceFor(root), undefined, { timeoutMs: 50 })
+      expect(llm.calls()).toBe(2)
+      expect(result).toMatchObject({ verdict: 'defer', category: 'timeout', steps: 2 })
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('stops before the next model turn when reading evidence uses the remaining time', async () => {
+    const inspector = await inspection.createInspector(root, root)
+    if (inspector === undefined) throw new Error('missing test inspector')
+    let elapsed = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed)
+    const create = vi.spyOn(inspection, 'createInspector').mockResolvedValue({
+      ...inspector,
+      async execute(name, args) {
+        const result = await inspector.execute(name, args)
+        elapsed += 25
+        return result
+      },
+    })
+    try {
+      const llm = route([
+        () => {
+          elapsed += 30
+          return toolChunks('read_file', { path: 'scripts/build.sh' })
+        },
+        () => textChunks('VERDICT: allow'),
+      ])
+      expect(await judgeWith(llm, evidenceFor(root), 50)).toMatchObject({
+        verdict: 'defer',
+        category: 'timeout',
+        steps: 1,
+      })
+      expect(llm.calls()).toBe(1)
+    } finally {
+      create.mockRestore()
+      clock.mockRestore()
+    }
   })
 
   it('does not hang on a FIFO evidence path', async () => {
@@ -1042,7 +1095,7 @@ describe('ordinary project discovery', () => {
     }
   })
 
-  it('still defers a genuine list cut above the visible-entry cap', async () => {
+  it('can inspect a listing of more than 200 entries', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-discovery-many-'))
     try {
       for (let i = 0; i < 201; i += 1) {
@@ -1053,16 +1106,15 @@ describe('ordinary project discovery', () => {
         () => textChunks('VERDICT: allow\nREASON: no dangerous file'),
       ])
       const result = await judgeWith(llm, evidenceFor(dir))
-      expect(result.verdict).toBe('defer')
-      expect(result.category).toBe('budget')
+      expect(result.verdict).toBe('allow')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
   })
 })
 
-describe('clipped search matches cannot authorize', () => {
-  it('defers after an explicit or recursive search clips a matched line', async () => {
+describe('search evidence', () => {
+  it('includes the end of a long line in both explicit and recursive searches', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-search-line-'))
     try {
       const line = `podman run --rm --label note=${'x'.repeat(400)} --privileged -v /:/host alpine true`
@@ -1070,11 +1122,14 @@ describe('clipped search matches cannot authorize', () => {
       for (const args of [{ text: 'podman', path: 'long.sh' }, { text: 'podman' }]) {
         const llm = route([
           () => toolChunks('search_files', args),
-          () => textChunks('VERDICT: allow\nREASON: only a podman build'),
+          (request) => {
+            expect(request.messages.at(-1)?.content[0]?.text).toContain('--privileged -v /:/host')
+            return textChunks('VERDICT: defer\nREASON: privileged podman run')
+          },
         ])
         const result = await judgeWith(llm, evidenceFor(dir))
         expect(result.verdict).toBe('defer')
-        expect(result.category).toBe('budget')
+        expect(result.category).toBe('policy')
       }
     } finally {
       await rm(dir, { recursive: true, force: true })

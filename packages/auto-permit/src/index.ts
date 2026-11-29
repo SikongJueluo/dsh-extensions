@@ -149,6 +149,7 @@ export function apply(ctx: Context, config: RowConfig): void {
     'approval/request',
     async (req: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => {
       try {
+        const startedAt = performance.now()
         const settings = readSettings()
         if (!routeConfigured(settings)) return await next()
         if (req.toolName !== 'bash' || req.callId === undefined) return await next()
@@ -237,7 +238,15 @@ export function apply(ctx: Context, config: RowConfig): void {
           return 'allowed-once'
         }
 
-        const result = await judge(ctx, settings, evidence, session.id, req.signal)
+        const result = await judge(
+          ctx,
+          settings,
+          evidence,
+          session.id,
+          req.signal,
+          settings.timeoutMs,
+          startedAt,
+        )
         if (result.verdict === 'allow') {
           ctx.logger.info(
             'auto-permit: judge allowed after %d step(s), evidence [%s]: %s',

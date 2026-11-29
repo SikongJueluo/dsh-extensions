@@ -24,17 +24,14 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
 3. **精确记忆**：同一条命令 + 同一提权目标本会话已被链路后方（人工弹窗）
    放行过 → 直接放行，不调用模型。容器引擎调用、`.sh` / `.bash` / `.tcl` 脚本和
    命中 `trustedWrappers` 的命令跳过精确记忆，每次重审当前脚本和命令。
-4. **判官调查与判决**：每次审批启动一个短生命周期、干净上下文的只读判官
-   回合，证据 = 会话内全部用户 prompt（截最近 16 条）+ 待批命令全文（含
-   description / justification、调用 workdir，分别标记为 agent 声称或调用
-   上下文）+ 宿主记录的 effective cwd 与按宿主规则解析的 working directory
-   + 不可变会话 workspace + 宿主报告的可写根目录 + 本会话已批准命令列表。
-   命中声明的包装器时，另附操作者对该入口的说明。判官只有三个工具：
-   `read_file`、`list_dir`、`search_files`——读文件、列目录、按字面搜索；
-   没有 shell、写文件、网络、Podman 或再委派。简单命令可直接判；脚本 /
-   Makefile / wrapper 的实际效果决定请求时，判官先按需读取项目证据再判。
-   `VERDICT: allow` → 放行；其余一切（defer、超时、预算耗尽、模型/解析
-   失败、证据不可读或放行前被修改）→ 回落到人工弹窗，并带稳定分类。
+4. **判官调查与判决**。每次审批启动一次只读调查。判官收到会话内全部人类消息的文本、
+   待批命令全文、agent 填写的 description 与 justification、调用 workdir、宿主记录的
+   effective cwd 与解析后的 working directory、会话 workspace、当前可写根和已批准的
+   bash 命令。命中声明的包装器时，另附操作者对该入口的说明。
+   判官可以用 `read_file`、`list_dir`、`search_files` 读文件、列目录和按字面搜索。
+   简单命令可直接裁决。脚本、Makefile 或包装器决定实际效果时，先取证再裁决。
+   完整的 `VERDICT: allow` 经权限与证据复核后放行。判官明确 defer、超时、模型调用
+   或解析失败、证据缺失或变化时，审批带原因交回人工。
 
 证据来源：待批命令从会话日志恢复，两种形态等价——直接调用读顶层
 `tool/call`（`callId` + JSON 字符串参数），`run_code`（PTC）子调用读宿主
@@ -44,17 +41,10 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
 畸形参数、同 id 内容冲突（含 workdir 冲突）、缺 start 事件的旧宿主一律视为
 证据不可恢复 → `next()` 交人工，绝不猜测。
 
-**待批命令不做截断**：硬规则、容器边界和白名单必须看到完整输入，危险尾部
-不能因为截断前缀而消失。判官侧另有 8000 字符的证据预算；完整命令超过预算
-时**直接 defer 交人工**（`the complete command exceeds the judge evidence
-budget`），绝不用截断前缀让模型判完整命令。
+硬规则、白名单和判官都使用完整命令，包括末尾的操作。判官按时间顺序收到人类消息和
+已批准命令的全文，因此长交接中的正式任务与后续补充都可用于判断用户意图。
 
-**长人类输入保留首尾与正式 Task**：单条 prompt 超过剩余预算时，不再只取
-前缀。新格式保留开头与结尾（最新授权通常在尾部），并单独抽取
-`## Task` / `## 任务` 小节（位于被省略中段时），所有省略都带字数标记。
-这修复了实测中 13,184 字符 handoff 把位于 12,841 的正式 Task 截掉的问题。
-
-### 判官调查的边界（v6）
+### 判官调查的边界
 
 - **跨目录只读**。判官可以读取已授权工作区和其他目录的普通文本，例如综合脚本
   静态 `source` 的共享 IP 库。跨目录读取需通过 Linux 的 `/proc/self/fd` 核实打开的文件；
@@ -65,31 +55,20 @@ budget`），绝不用截断前缀让模型判完整命令。
   - `.git`、`.jj`、`.ssh`、`.gnupg`、`.aws`、`.kube`、`.docker`、`.password-store`，
     `.env*`（示例 `.env.example`、`.env.sample`、`.env.template` 可读），
     `.netrc`、`.git-credentials` 和私钥文件。
-- **预算**：每次审批最多 6 个模型 step、12 次工具调用、32 KiB 证据输出
-  （单次读 12 KiB、单文件 256 KiB、搜索扫描 4 MiB / 400 文件 / 60 条匹配）、
-  总时限 45 秒。工具证据总输出是**硬上限**：会越界的整次结果被拒绝，不截断后
-  放行。任何工具错误、截断、搜索上限、超大/非文本文件或预算耗尽都会把本回合
-  永久标记为不可 ALLOW；后续成功读取不会“补全”并清除该事实，最终裁决由程序
-  强制回人工。策略排除项（`.git`、`.env`、`node_modules` 等）**不计入**
-  `list_dir` 截断；只有真正超过可见条目上限、或 `search_files` 匹配行被
-  裁剪、或有文件被跳过时才算不完整。
-- **模型输出预算**：每次模型请求的输出预算默认 8192 token（行 config
-  `maxOutputTokens`，允许 256–32768）。思考模型的 reasoning token 计入该
-  预算，因此按可见输出估算的 1024 会在 `high` 思考下截断判决。命中上限仍然
-  一律 defer 交人工，不解析残缺 verdict，也不因片段里出现 `allow` 而放行。
-  每个 step 通过 `ctx.logger` 记录 finish kind、请求预算、effort、usage 与
-  耗时，用于区分 token 截断、政策 DEFER 和超时。usage 取决于适配器上报：
-  当前 DeepSeek 适配器给出 input / output / cache 计数，不单独提供
-  `reasoningTokens`，因此总输出可观测，精确思考用量可能缺失。
+- **整轮时限**。判官请求的 `prompt_version` 为 `dsh-auto-permit-v7`。`timeoutMs` 默认 `45000` 毫秒，
+  从收集会话证据到最终复核共用一个截止时间。
+  期间判官可以按需调用多轮模型和只读工具。到期仍未完成则以 `timeout` 交回人工，
+  父请求取消则终止调查。模型回复与工具调用次数、会话历史、文件读取和搜索结果均无插件配额。
+- **模型容量**。上下文窗口和输出 token 容量由所选模型与服务商决定。请求超出服务商的
+  上下文窗口而被拒，或服务商以 `max-tokens` 结束回复时，审批转人工。后者分类为
+  `invalid-response`，即使截断文本里已有 `allow` 也一样。每次模型回复的结束原因、
+  思考强度、适配器上报的 token 用量与累计耗时可在 `ctx.logger` 查到。
 - **版本复核**：判官读过的每个逻辑路径记录 realpath 目标 + 内容 sha256 +
   `mtime+size`。同一路径第二次读取若目标或哈希变化，立即 invalidated 并拒绝
   后续 ALLOW；准备 ALLOW 前还会重新 realpath、stat、重读哈希，因此 symlink
   在读后被改指、文件跨两次读取被改都会触发 `evidence-changed`。这是有限
   防护，不是冻结程序或环境，也不消除最终检查之后的 TOCTOU。
-- **生命周期**：45 秒截止在创建 inspector 之前开始；模型流、所有工具 I/O、
-  最终复核都与请求 signal 竞速，取消/超时后即使模型已输出 `VERDICT: allow`
-  也不会放行。
-- **失败分类**：`policy`（判官明确 DEFER）、`budget`、`timeout`、`canceled`、
+- **失败分类**包括 `policy`（判官明确 DEFER）、`timeout`、`canceled`、
   `provider-error`、`invalid-response`、`empty-response`、
   `evidence-unavailable`、`evidence-changed`、`internal-error`。分类与判官
   引用的文件:行号进入 notice 与 `ctx.logger`，便于事后复现。
@@ -108,7 +87,7 @@ budget`），绝不用截断前缀让模型判完整命令。
   `working-directory/change`，再回退不可变 header）；
 - `resolved_working_directory`：按宿主 `resolveWorkdir` 规则解析——
   省略 workdir 就用 effective cwd，相对 workdir 拼接到 effective cwd，
-  绝对 workdir 原样；拿不到有效目录或路径超长标 unavailable。
+  绝对 workdir 原样。无法取得有效目录时显示 `unavailable`。
 
 `session_workspace` 是会话最初打开的项目（`session.header.cwd`）。判官用
 `resolved_working_directory` 解释 `$PWD` 和相对路径，用 `authorized_writable_roots`
@@ -139,8 +118,8 @@ budget`），绝不用截断前缀让模型判完整命令。
 - `auto-permit ✓ allowed: <命令>`——判官放行；
 - `auto-permit ✓ allowed (seen this session): <命令>`——精确记忆命中，
   零模型调用；
-- `auto-permit ✎ deferred to you: <命令>`——判官不确定/超时/预算耗尽/模型
-  失败，回人工弹窗（展开可见分类、理由与证据文件:行号）；
+- `auto-permit ✎ deferred to you: <命令>` 表示交回人工。
+  展开可见裁决分类、理由与证据文件的行号。
 - `auto-permit ⚠ irreversible shape — needs you: <命令>`——高风险形状
   直接转人工；
 - `auto-permit ⚠ container boundary — needs you: <命令>`——容器边界形状
@@ -182,7 +161,7 @@ node packages/auto-permit/test/notice-order.mjs
 它用真实 `Session` 重放失败会话的事件顺序，断言 `assistant(tool_calls)` 后面
 紧跟配对的 `tool` 消息；surface-append 路径失败，`agent.inject()` 路径通过。
 
-## 判官判据（v6）
+## 判官判据
 
 1. **显式意图**（v3）：用户明确意图点名/唯一识别每个操作的目标与效果、
    覆盖其完整范围、效果可恢复 → 可 ALLOW。
@@ -235,7 +214,7 @@ namespace 与 overlay 属于判据 3 的审查范围。
 历史背景：v3（2026-10-21，随 [dsh-toolchain-access](../toolchain-access/)
 迁移）收敛 v2 的「缓存副作用可 ALLOW」判据；v2（2026-10-02）当时目录授权
 尚不存在，按命令提权是唯一出口，如今缓存需求由 toolchain-access 的
-`cargo-cache` 等预设承担。当前判官 prompt 版本为 `dsh-auto-permit-v6`。
+`cargo-cache` 等预设承担。受信任包装器判据自 `dsh-auto-permit-v6` 引入。
 
 容器硬规则按 token 做文本扫描。可能多拦，也可能漏掉变量、非常规 wrapper 等
 写法，后者由判官按容器判据继续审查。
@@ -254,8 +233,8 @@ namespace 与 overlay 属于判据 3 的审查范围。
 - **enabled**（默认开；未配置判官模型时不生效）。
 - **provider** / **model**：判官模型路由。必须显式指定——不跟随会话模型，
   避免主模型审自己。可选 **reasoningEffort** 思考强度。
-- **maxOutputTokens**（默认 8192，范围 256–32768）：单次模型请求的输出
-  token 预算；思考 token 计入。达到上限仍回人工。
+- **timeoutMs**（默认 `45000`）。一次判官调查可用的总毫秒数。旧行配置中的
+  `maxOutputTokens` 已移除，升级时可从声明中删去。
 - **trustedWrappers**（默认 `{}`）：以裸命令名为键，每个值含 `description` 和
   可选绝对路径列表 `paths`。只有命令段的首命令精确等于键或所列路径时，判官才
   会收到对应说明。`./vivado-run`、`scripts/vivado-run` 和未声明的绝对路径都
@@ -263,7 +242,7 @@ namespace 与 overlay 属于判据 3 的审查范围。
   静态引号保留命令名的含义，例如 `"vivado-run"` 同样命中并触发重审。普通重定向保留段首匹配；
   here-document、命令替换、子 shell、Bash 特殊引号（`$'…'`、`$"…"`）或反斜杠续行等不能可靠分段的输入不附包装器声明。
 
-`trustedWrappers` 与 `maxOutputTokens` 在 NixOS、profile patch 或 settings API 中
+`trustedWrappers` 与 `timeoutMs` 可在 NixOS、profile patch 或 settings API 中
 设置。Web 设置分区提供开关、模型和思考强度。
 
 两种配置方式（取决于行的来源层，dsh 0.2 的规则是"行 config 权威归定义层"）：

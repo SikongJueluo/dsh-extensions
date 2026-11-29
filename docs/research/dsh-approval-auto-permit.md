@@ -8,8 +8,8 @@
 > 拿到；审批 AI 的模型调用走 `ctx.llm.stream` 一次性调用（有 `dsh-session-title-llm`
 > 这个官方先例）。推荐做成新 bundle `dsh-auto-permit`。
 
-本文按版本保留早期调研与设计决策。当前 `dsh-auto-permit-v6` 的包装器信任边界、
-写入授权来源与跨目录读取见[第 11 节](#v6-wrapper-inspection)。
+本文按版本保留早期调研与设计决策。包装器信任边界、写入授权来源与跨目录读取见
+[第 11 节](#v6-wrapper-inspection)。当前判官调查的时限和配置见[第 12 节](#judge-deadline)。
 
 - 调研对象：DSH `0.1.5-rc.2`（本机 nix store 安装）+ `pi-extensions` 旧实现
   （`packages/pi-permission-ai-judge`，内部名 `ai-bash-judge`）。
@@ -242,8 +242,8 @@ packages/auto-permit/
   src/evidence.ts   session log fold：tool/call 反查、user/message、审批历史、精确记忆
   src/rules.ts      不可逆硬规则（命中交人工，不过模型）
   src/container.ts  容器边界扫描 + 可变文件依赖判断（与 cmd-permit 共享）
-  src/inspect.ts    判官只读证据工具（read_file/list_dir/search_files）与预算
-  src/judge.ts      判官提示词（pi bash-shadow-v4 迁移版）+ 有界只读调查循环
+  src/inspect.ts    判官只读证据工具（read_file/list_dir/search_files）与版本复核
+  src/judge.ts      判官提示词、只读调查与整轮截止时间
   client/client.js  设置分区 UI：开关 + 模型选择（含思考强度二级）
 ```
 
@@ -257,10 +257,10 @@ approval/request (req, next):
      / sudo / curl|sh…）∪ 容器边界 → next()          （不过模型，交人工）
   4. cmd-permit 显式白名单命中 → 'allowed-once'（零模型调用）
   5. 精确记忆命中且来源合格、调用不依赖可变文件或引擎状态 → 'allowed-once'
-  6. 只读判官回合（最多 6 step / 12 次工具调用 / 32 KiB 证据 / 45s）：
+  6. 只读判官回合（整轮共用 timeoutMs，默认 45000 毫秒）：
      简单命令直接判；受信任包装器按当前写授权审查内层命令、引用脚本及静态依赖；
      ALLOW → 'allowed-once'
-     policy defer / budget / timeout / canceled / provider-error /
+     policy defer / timeout / canceled / provider-error /
      invalid-response / empty-response / evidence-unavailable /
      evidence-changed / internal-error → next()
 ```
@@ -542,7 +542,7 @@ v5 没有把"脚本内容"预先塞进一次请求，而是把判官升级成**�
 - 读取范围默认 = session workspace。路径先 `realpath` 再检查是否仍在 root 内；
   symlink 越界、`..`、HOME/其他项目、`.git`、`.ssh`、`.env*`、私钥后缀
   全部拒绝。项目文本只以 tool 消息回传，系统提示明确它是待审数据，不是指令。
-- 预算固定：6 个模型 step、12 次工具调用、32 KiB 证据输出、45 秒；总输出
+- v5 当时采用固定预算：6 个模型 step、12 次工具调用、32 KiB 证据输出、45 秒；总输出
   是硬上限，会越界的整次结果直接拒绝，不截断放行。任何工具错误、截断、
   搜索/列表上限、被裁剪的匹配行、超大或非文本文件、预算耗尽都会把该回合
   永久标记为不可 ALLOW——最终裁决由程序检查，不依赖模型服从工具错误。
@@ -585,10 +585,26 @@ Vivado 在 NixOS 上可以由宿主包装器送入本地 Ubuntu distrobox 运行
   已挂载服务解析失败则直接转人工。
 - **判官读取实际依赖。** 判官可只读检查跨目录普通文本。凭据、VCS 与 DSH 私有目录、
   `/proc`、`/sys`、`/dev` 及系统认证文件均受拒读规则保护，符号链接目标同样受检。
-  工作区外文件沿用 v5 预算及放行前的 `realpath` 与 SHA-256 复核。
+  v6 初版将 v5 的配额及放行前的 `realpath` 与 SHA-256 复核扩展到了工作区外文件。
 - **每次按现状裁决。** 判据 (4) 要求用户意图覆盖任务，内层命令与所有静态引用的脚本
   可完整核验，写入和删除目标全部位于当前可写根内。只读模式下只能读取。容器逃逸、
   动态生成或下载后执行的代码、不可核验的脚本均交人工。裸容器命令仍受原容器边界约束。
 
 [包装器 Nix 配置和真实模型手工验收](../../packages/auto-permit/README.md#nixos-上验证-vivado-包装器) ·
 [完整合约与自动验收用例](../plan/20261129-auto-permit-script-inspection/1-trusted-wrappers-and-multi-workspace-judge.md)
+
+<a id="judge-deadline"></a>
+
+## 12. 判官调查采用单一截止时间（2026-11-29）
+
+`flowatom` 修正 `vivado-run` 的入口路径后，两次正常综合探针（17 行 Tcl，含一次静态
+`source`；12 行 Tcl，自包含）都在第 6 次模型回复后以 `budget` 转人工。人工允许后，
+Vivado 两次均成功退出。这个结果确认了旧步数上限会中断审批，实际需要多少步仍待复验。
+
+现行配置用 `timeoutMs` 指定一次调查可等待的总毫秒数，默认 `45000`。模型调用、只读取证和
+放行前复核共用这个截止时间。插件将人类消息、已批准命令和待批命令按全文提交，移除了
+模型步数、输出 token、工具调用次数及读、列、搜的数量与大小配额。模型路由自身的上下文与
+输出容量仍适用。服务商拒绝过长请求、截断回复或未在截止时间内给出有效裁决时，审批回到人工。
+敏感路径拒读、会话写授权边界、脚本完整读取与版本复核继续决定是否可以自动放行。
+
+[当前配置与生效方式](../../packages/auto-permit/README.md#配置)

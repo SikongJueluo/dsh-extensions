@@ -6,7 +6,7 @@ import {
   mkdtemp,
   mkdir,
   open,
-  readdir,
+  opendir,
   readlink,
   realpath,
   rename,
@@ -18,7 +18,7 @@ import {
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { INSPECT_LIMITS, createInspector } from '../src/inspect.js'
+import { createInspector } from '../src/inspect.js'
 import type { Inspector } from '../src/inspect.js'
 
 let root: string
@@ -78,7 +78,7 @@ afterAll(async () => {
 })
 
 describe('read_file', () => {
-  it('returns bounded line-numbered text', async () => {
+  it('returns line-numbered text', async () => {
     const result = await inspector.execute(
       'read_file',
       JSON.stringify({ path: 'scripts/build.sh' }),
@@ -295,23 +295,15 @@ describe('read_file', () => {
     }
   })
 
-  it('does not invent a line range when one line exceeds the read budget', async () => {
-    const longLine = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-longline-'))
-    try {
-      await writeFile(
-        join(longLine, 'long.txt'),
-        `${'x'.repeat(INSPECT_LIMITS.maxReadBytes + 100)}\n`,
-      )
-      const scoped = (await createInspector(longLine, longLine)) as Inspector
-      const result = await scoped.execute('read_file', JSON.stringify({ path: 'long.txt' }))
-      expect(result.isError).toBe(false)
-      expect(result.incomplete).toBe(true)
-      expect(result.text).toContain('truncated')
-      expect(scoped.references().at(-1)).toBe('long.txt:1')
-      expect(scoped.problem()?.category).toBe('budget')
-    } finally {
-      await rm(longLine, { recursive: true, force: true })
-    }
+  it('reads and verifies long lines across UTF-8 chunk boundaries', async () => {
+    const line = `${'x'.repeat(64 * 1024 - 1)}工具🧪`
+    const path = join(root, 'unicode.txt')
+    await writeFile(path, `${line}\n`)
+    const result = await inspector.execute('read_file', JSON.stringify({ path }))
+    expect(result.text).toBe(`1: ${line}\n2: `)
+    expect(inspector.references()).toContain('unicode.txt:1-2')
+    expect(await inspector.fullyRead(path)).toBe(true)
+    expect(await inspector.changedFiles()).toEqual([])
   })
 
   it('reports a missing file instead of guessing', async () => {
@@ -452,64 +444,49 @@ describe('working directory resolution', () => {
   })
 })
 
-describe('bounds and versions', () => {
-  it('stops after the tool-call budget', async () => {
-    const budget = (await createInspector(root, root)) as Inspector
-    let last
-    for (let i = 0; i < INSPECT_LIMITS.maxToolCalls; i += 1) {
-      last = await budget.execute('read_file', JSON.stringify({ path: 'src/app.py' }))
-      expect(last.isError).toBe(false)
+describe('evidence collection and versions', () => {
+  it('collects repeated complete reads past the former call and byte limits', async () => {
+    const body = `${'a'.repeat(320)}\n`.repeat(1000)
+    const path = join(root, 'large.tcl')
+    await writeFile(path, body)
+    for (let i = 0; i < 14; i += 1) {
+      const result = await inspector.execute('read_file', JSON.stringify({ path }))
+      expect(result.isError).toBe(false)
+      expect(result.text.endsWith('1001: ')).toBe(true)
     }
-    last = await budget.execute('read_file', JSON.stringify({ path: 'src/app.py' }))
-    expect(last.isError).toBe(true)
-    expect(last.incomplete).toBe(true)
-    expect(last.text).toContain('tool budget exhausted')
-    expect(budget.problem()?.category).toBe('budget')
+    expect(inspector.references()).toEqual(['large.tcl:1-1001'])
+    expect(await inspector.fullyRead(path)).toBe(true)
+    expect(await inspector.changedFiles()).toEqual([])
+    expect(inspector.problem()).toBeUndefined()
   })
 
-  it('refuses a result that would cross the total output budget', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-output-'))
+  it('aborts a multi-chunk read before publishing evidence', async () => {
+    const controller = new AbortController()
+    const scoped = (await createInspector(root, root, controller.signal)) as Inspector
+    const path = join(root, 'cancel-read.tcl')
+    await writeFile(path, 'a'.repeat(192 * 1024))
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode').mockImplementationOnce(() => {
+      controller.abort(new Error('deadline'))
+      return 'first chunk'
+    })
     try {
-      const body = `${'a'.repeat(180)}\n`.repeat(70)
-      for (const name of ['a.txt', 'b.txt', 'c.txt']) await writeFile(join(dir, name), body)
-      const scoped = (await createInspector(dir, dir)) as Inspector
-      let returned = 0
-      let lastError = false
-      for (const name of ['a.txt', 'b.txt', 'c.txt']) {
-        const result = await scoped.execute('read_file', JSON.stringify({ path: name }))
-        if (result.isError) lastError = true
-        else returned += Buffer.byteLength(result.text, 'utf8')
-        if (result.incomplete) expect(scoped.problem()?.category).toBe('budget')
-      }
-      expect(lastError).toBe(true)
-      expect(returned).toBeLessThanOrEqual(INSPECT_LIMITS.maxOutputBytes)
-      expect(scoped.problem()?.category).toBe('budget')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('rejects a too-large explicit search file instead of clipping matches', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-big-'))
-    try {
-      await writeFile(join(dir, 'big.txt'), `needle\n${'x'.repeat(300 * 1024)}`)
-      const scoped = (await createInspector(dir, dir)) as Inspector
-      const result = await scoped.execute(
-        'search_files',
-        JSON.stringify({ text: 'needle', path: 'big.txt' }),
+      await expect(scoped.execute('read_file', JSON.stringify({ path }))).rejects.toThrow(
+        'deadline',
       )
-      expect(result.isError).toBe(true)
-      expect(result.text).toContain('too large')
-      expect(scoped.problem()?.category).toBe('budget')
+      expect(decode).toHaveBeenCalledTimes(1)
+      expect(scoped.references()).toEqual([])
     } finally {
-      await rm(dir, { recursive: true, force: true })
+      decode.mockRestore()
     }
   })
 
   it('rejects a binary explicit search file', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-bin-'))
     try {
-      await writeFile(join(dir, 'bin.dat'), Buffer.from([0, 1, 2, 3, 0, 4]))
+      await writeFile(
+        join(dir, 'bin.dat'),
+        Buffer.concat([Buffer.from('secret needle\n'.repeat(6000)), Buffer.from([0])]),
+      )
       const scoped = (await createInspector(dir, dir)) as Inspector
       const result = await scoped.execute(
         'search_files',
@@ -517,6 +494,9 @@ describe('bounds and versions', () => {
       )
       expect(result.isError).toBe(true)
       expect(result.text).toContain('not a UTF-8')
+      expect(result.text).not.toContain('secret needle')
+      expect(scoped.references()).toEqual([])
+      expect(scoped.problem()?.category).toBe('evidence-unavailable')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -644,55 +624,24 @@ describe('policy exclusions are not truncation', () => {
     }
   })
 
-  it('still gates a genuine list cut above the visible-entry cap', async () => {
+  it('lists and searches the full directory past the former scan and result limits', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-many-'))
+    const line = `needle ${'x'.repeat(400)} important tail`
     try {
-      for (let i = 0; i < INSPECT_LIMITS.maxListEntries + 1; i += 1) {
-        await writeFile(join(dir, `file-${String(i).padStart(3, '0')}.txt`), 'x\n')
+      for (let i = 0; i < 401; i += 1) {
+        await writeFile(join(dir, `file-${i}.txt`), `${line}\n${'z'.repeat(11 * 1024)}`)
       }
       const scoped = (await createInspector(dir, dir)) as Inspector
-      const listed = await scoped.execute('list_dir', JSON.stringify({ path: '.' }))
-      expect(listed.incomplete).toBe(true)
-      expect(listed.text).toContain('more entries omitted')
-      expect(scoped.problem()?.category).toBe('budget')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-})
-
-describe('truncated match lines are incomplete evidence', () => {
-  it('marks an explicit single-file search whose matched line was clipped', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-line-'))
-    try {
-      const line = `podman run --rm --label note=${'x'.repeat(400)} --privileged -v /:/host alpine true`
-      await writeFile(join(dir, 'long.sh'), `${line}\n`)
-      const scoped = (await createInspector(dir, dir)) as Inspector
-      const result = await scoped.execute(
-        'search_files',
-        JSON.stringify({ text: 'podman', path: 'long.sh' }),
-      )
-      expect(result.isError).toBe(false)
-      expect(result.incomplete).toBe(true)
-      expect(result.text).not.toContain('privileged')
-      expect(result.text).toContain('matched lines were truncated')
-      expect(scoped.problem()?.category).toBe('budget')
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('marks a recursive search whose matched line was clipped', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-line-dir-'))
-    try {
-      const line = `podman run --rm --label note=${'x'.repeat(400)} --privileged -v /:/host alpine true`
-      await writeFile(join(dir, 'long.sh'), `${line}\n`)
-      const scoped = (await createInspector(dir, dir)) as Inspector
-      const result = await scoped.execute('search_files', JSON.stringify({ text: 'podman' }))
-      expect(result.isError).toBe(false)
-      expect(result.incomplete).toBe(true)
-      expect(result.text).toContain('matched lines were truncated')
-      expect(scoped.problem()?.category).toBe('budget')
+      const listed = await scoped.execute('list_dir', '{}')
+      expect(listed.isError).toBe(false)
+      expect(listed.text.split('\n')).toHaveLength(401)
+      expect(listed.text).toContain('file-400.txt')
+      const search = await scoped.execute('search_files', JSON.stringify({ text: 'NEEDLE' }))
+      expect(search.isError).toBe(false)
+      expect(search.text.split('\n')).toHaveLength(401)
+      expect(search.text).toContain(`file-400.txt:1: ${line}`)
+      expect(scoped.references()).toHaveLength(402)
+      expect(scoped.problem()).toBeUndefined()
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -733,15 +682,16 @@ describe('fullyRead', () => {
     expect(await scoped.fullyRead('script.sh')).toBe(true)
   })
 
-  it('treats a byte-truncated read as incomplete', async () => {
-    const truncated = (await createInspector(dir, dir)) as Inspector
-    const first = await truncated.execute(
-      'read_file',
-      JSON.stringify({ path: 'big.tcl', limit: 600 }),
-    )
-    expect(first.isError).toBe(false)
-    expect(first.incomplete).toBe(true)
-    expect(await truncated.fullyRead('big.tcl')).toBe(false)
+  it('honours an explicit requested range above 600 lines', async () => {
+    const path = join(dir, 'many-lines.tcl')
+    await writeFile(path, 'puts x\n'.repeat(900))
+    const scoped = (await createInspector(dir, dir)) as Inspector
+    const result = await scoped.execute('read_file', JSON.stringify({ path, limit: 850 }))
+    expect(result.isError).toBe(false)
+    expect(result.text.endsWith('850: puts x')).toBe(true)
+    expect(await scoped.fullyRead(path)).toBe(false)
+    await scoped.execute('read_file', JSON.stringify({ path, offset: 851 }))
+    expect(await scoped.fullyRead(path)).toBe(true)
   })
 
   it('accepts consecutive pages that together cover the file', async () => {
@@ -918,12 +868,12 @@ async function loadWithSwap(before: () => Promise<void>): Promise<typeof createI
     access,
     lstat,
     open,
-    readdir: async (path: string, options: { withFileTypes: true }) => {
+    opendir: async (path: string) => {
       if (armed) {
         armed = false
         await before()
       }
-      return readdir(path, options)
+      return opendir(path)
     },
     readlink,
     realpath,

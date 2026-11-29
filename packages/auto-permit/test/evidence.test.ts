@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { collectEvidence, foldPrompt, MAX_COMMAND_CHARS, MAX_PATH_CHARS } from '../src/evidence.js'
+import { collectEvidence } from '../src/evidence.js'
 
 interface Fixture {
   type: string
@@ -509,16 +509,20 @@ describe('execution context: workdir, effective cwd, and session workspace', () 
     expect(evidence.resolvedWorkdir).toBeUndefined()
   })
 
-  it('treats an over-long workdir as unresolved and clips it for display', () => {
-    const workdir = `/${'x'.repeat(MAX_PATH_CHARS * 2)}`
-    const evidence = collectEvidence(
-      sessionOf([ptcStart(1, 'root:ptc:1', { command: 'podman build .', workdir })], {
-        cwd: '/home/u/app',
-      }),
-      'root:ptc:1',
-    )
-    expect(evidence.call?.workdir?.endsWith('…[truncated]')).toBe(true)
-    expect(evidence.resolvedWorkdir).toBeUndefined()
+  it('retains complete workspace, effective cwd and call paths', () => {
+    const directory = 'component/'.repeat(450)
+    const workspace = `/home/u/${directory}project`
+    const cwd = `/home/u/${directory}other`
+    for (const workdir of [`${directory}src`, `/${directory}src`]) {
+      const session = sessionOf([ptcStart(1, 'root:ptc:1', { command: 'make', workdir })], {
+        cwd: workspace,
+      })
+      const evidence = collectEvidence(session, 'root:ptc:1', cwd)
+      expect(evidence.workspace).toBe(workspace)
+      expect(evidence.effectiveCwd).toBe(cwd)
+      expect(evidence.call?.workdir).toBe(workdir)
+      expect(evidence.resolvedWorkdir).toBe(workdir.startsWith('/') ? workdir : `${cwd}/${workdir}`)
+    }
   })
 })
 
@@ -555,7 +559,7 @@ describe('unchanged policy around the fold', () => {
   })
 
   it('never clips the complete command: hard rules and the allowlist must see all of it', () => {
-    const long = `uv sync ${'x'.repeat(MAX_COMMAND_CHARS)}`
+    const long = `uv sync ${'x'.repeat(9000)}`
     const evidence = collectEvidence(
       sessionOf([ptcStart(1, 'root:ptc:1', { command: long })]),
       'root:ptc:1',
@@ -565,43 +569,27 @@ describe('unchanged policy around the fold', () => {
   })
 })
 
-describe('long human prompts', () => {
-  it('keeps both ends and the formal Task in a handoff longer than the budget', () => {
-    const head = `HEAD-INTENT ${'a'.repeat(12790)}`
-    const task = '## Task\nImplement the container build with the read-only judge.\n'
-    const tail = `${'t'.repeat(200)} TAIL-AUTHORIZATION`
-    const folded = foldPrompt(head + task + tail, 12000)
-    expect(folded.length).toBeLessThanOrEqual(12000)
-    expect(folded).toContain('HEAD-INTENT')
-    expect(folded).toContain('## Task')
-    expect(folded).toContain('read-only judge')
-    expect(folded).toContain('TAIL-AUTHORIZATION')
-    expect(folded).toContain('characters omitted')
+describe('complete session evidence', () => {
+  it('keeps every human message in order, including complete long messages', () => {
+    const prompts = Array.from({ length: 20 }, (_, index) => `request ${index}`)
+    prompts[0] = `  ${'a'.repeat(8000)}\nRun only the local build.\n${'z'.repeat(8000)}\n`
+    const events = prompts.map((text, index) => userPrompt(index + 1, text))
+    expect(collectEvidence(sessionOf(events), 'pending').prompts).toEqual(prompts)
   })
 
-  it('extracts a Task section that would otherwise sit in the omitted middle', () => {
-    const text = `${'a'.repeat(7000)}\n## Task\nMIDDLE-TASK-DETAIL ${'m'.repeat(500)}\n${'z'.repeat(6000)}`
-    const folded = foldPrompt(text, 12000)
-    expect(folded).toContain('## Task (extracted)')
-    expect(folded).toContain('MIDDLE-TASK-DETAIL')
-    expect(folded.length).toBeLessThanOrEqual(12000)
-  })
-
-  it('feeds the bounded prompt through collectEvidence without losing the Task', () => {
-    const task = '## Task\nRun the RealSense wire test with podman.\n'
-    const text = `${'a'.repeat(12800)}${task}${'z'.repeat(300)}`
-    const evidence = collectEvidence(
-      sessionOf([
-        userPrompt(1, text),
-        userPrompt(2, 'newest authorization: only build, do not install'),
-        ptcStart(3, 'root:ptc:1', UV_ARGS),
-      ]),
-      'root:ptc:1',
-    )
-    const joined = evidence.prompts.join('\n')
-    expect(joined).toContain('Run the RealSense wire test')
-    expect(joined).toContain('newest authorization')
-    expect(joined.length).toBeLessThanOrEqual(12000)
-    expect(evidence.prompts.at(-1)).toContain('newest authorization')
+  it('keeps every approved command in full and in order', () => {
+    const commands = Array.from({ length: 12 }, (_, index) => `make target-${index}`)
+    commands[11] = `printf %s ${'x'.repeat(9000)}`
+    const events = commands.flatMap((command, index) => {
+      const callId = `call-${index}`
+      const approvalId = `approval-${index}`
+      const seq = index * 3 + 1
+      return [
+        directCall(seq, callId, 'bash', { command }),
+        asked(seq + 1, approvalId, callId),
+        decided(seq + 2, approvalId, 'allowed-once'),
+      ]
+    })
+    expect(collectEvidence(sessionOf(events), 'pending').approved).toEqual(commands)
   })
 })

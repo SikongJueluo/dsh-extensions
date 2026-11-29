@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { apply, Config } from '../src/index.js'
-import { MAX_COMMAND_CHARS } from '../src/evidence.js'
 
 const WRAPPERS = { 'vivado-run': { description: 'Local Vivado toolchain entry' } }
 
@@ -44,6 +43,7 @@ function makeFixture(
     trustedWrappers?: typeof WRAPPERS
     workspace?: string
     workingDirectory?: string
+    timeoutMs?: number
     sandboxPolicy?: { resolve(request: { session: { id: string } }): unknown }
   } = {},
 ): Fixture {
@@ -108,6 +108,7 @@ function makeFixture(
       provider: 'test-provider',
       model: 'test-model',
       trustedWrappers: options.trustedWrappers,
+      timeoutMs: options.timeoutMs,
     }),
   )
   const answer = (
@@ -204,6 +205,31 @@ describe('auto-permit answerer over PTC evidence', () => {
     const notices = fixture.injected.map((message) => message.source?.summary ?? '')
     expect(notices.some((summary) => summary.includes('irreversible'))).toBe(false)
     expect(notices.some((summary) => summary.includes('deferred'))).toBe(true)
+  })
+
+  it('counts preparation against the configured deadline before dispatching the judge', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1000)
+    try {
+      const fixture = makeFixture(undefined, {
+        timeoutMs: 50,
+        verdicts: ['VERDICT: allow'],
+        sandboxPolicy: {
+          resolve: () => {
+            clock.mockReturnValue(1060)
+            return { mode: 'workspace-write', workspaceRoot: WORKSPACE }
+          },
+        },
+      })
+      directBash(fixture, 'slow-preparation', { command: 'echo hello' })
+      expect(await fixture.answer('slow-preparation')).toEqual({
+        outcome: 'rejected',
+        fellThrough: true,
+      })
+      expect(fixture.llmCalls).toHaveLength(0)
+      expect(fixture.injected[0]?.content?.[0]?.text).toContain('judge (timeout)')
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('renders the judge category and evidence references in the deferred notice', async () => {
@@ -620,8 +646,8 @@ describe('container boundary', () => {
     }
   })
 
-  it('applies hard rules to the complete command even beyond the judge budget', async () => {
-    const command = `podman run --rm --label note=${'x'.repeat(MAX_COMMAND_CHARS + 100)} --privileged alpine true`
+  it('applies hard rules to the end of a long command', async () => {
+    const command = `podman run --rm --label note=${'x'.repeat(9000)} --privileged alpine true`
     for (const form of ['direct', 'ptc']) {
       const fixture = makeFixture()
       const callId = `bulk-${form}`
@@ -638,17 +664,12 @@ describe('container boundary', () => {
     }
   })
 
-  it('defers an over-budget command instead of judging a truncated prefix', async () => {
-    const fixture = makeFixture()
-    const command = `echo ${'x'.repeat(MAX_COMMAND_CHARS + 1)}`
+  it('hands the complete long command to the judge', async () => {
+    const fixture = makeFixture(undefined, { verdicts: ['VERDICT: allow'] })
+    const command = `echo ${'x'.repeat(9000)} end-of-command`
     directBash(fixture, 'huge', { command, sandbox_permissions: 'danger-full-access' })
-    const { outcome, fellThrough } = await fixture.answer('huge')
-    expect(fellThrough).toBe(true)
-    expect(outcome).toBe('rejected')
-    expect(fixture.llmCalls).toHaveLength(0)
-    expect(fixture.injected.some((message) => message.source?.summary?.includes('deferred'))).toBe(
-      true,
-    )
+    expect(await fixture.answer('huge')).toEqual({ outcome: 'allowed-once', fellThrough: false })
+    expect(fixture.llmCalls[0]?.messages[0]?.content[0]?.text).toContain(JSON.stringify(command))
   })
 
   it('resolves an omitted workdir against the host effective cwd, not the header', async () => {

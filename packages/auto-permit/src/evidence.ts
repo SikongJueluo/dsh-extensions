@@ -33,15 +33,6 @@ export interface Evidence {
   exactRepeatSources: readonly string[]
 }
 
-const MAX_PROMPTS = 16
-const MAX_PROMPT_CHARS = 12000
-const MAX_APPROVED = 8
-const MAX_APPROVED_CHARS = 400
-
-export const MAX_COMMAND_CHARS = 8000
-
-export const MAX_PATH_CHARS = 4096
-
 interface Folded {
   calls: Map<string, BashCall>
   asked: Map<string, { toolName: string; callId?: string }>
@@ -100,15 +91,9 @@ function workspaceOf(session: Session): string | undefined {
   return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
 }
 
-function boundedPath(value: string | undefined): string | undefined {
-  if (value === undefined || value === '') return undefined
-  return value.length > MAX_PATH_CHARS ? undefined : value
-}
-
 function resolveWorkdir(workdir: string | undefined, cwd: string | undefined): string | undefined {
   if (cwd === undefined) return undefined
   if (workdir === undefined) return cwd
-  if (workdir.length > MAX_PATH_CHARS) return undefined
   return isAbsolute(workdir) ? workdir : `${cwd}${sep}${workdir}`
 }
 
@@ -193,8 +178,8 @@ function fold(events: readonly SessionEvent[]): Folded {
         const message = data as { source?: { kind?: unknown }; content?: unknown }
         if (message.source?.kind !== 'user') break
         if (!Array.isArray(message.content)) break
-        const text = textOf(message.content).trim()
-        if (text !== '') prompts.push(text)
+        const text = textOf(message.content)
+        if (text.trim() !== '') prompts.push(text)
         break
       }
       default:
@@ -202,62 +187,6 @@ function fold(events: readonly SessionEvent[]): Folded {
     }
   }
   return { calls, asked, decided, prompts, ...(cwd === undefined ? {} : { cwd }) }
-}
-
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…[truncated]` : text
-}
-
-interface TaskSection {
-  start: number
-
-  text: string
-}
-
-function findTaskSection(text: string): TaskSection | undefined {
-  const pattern = /^(#{1,3})[ \t]+(?:Task|任务)\b.*$/gimu
-  let match: RegExpExecArray | null = null
-  let last: RegExpExecArray | null = null
-  while ((match = pattern.exec(text)) !== null) last = match
-  if (last === null) return undefined
-  const level = (last[1] ?? '#').length
-  const bodyStart = last.index + last[0].length
-  const nextHeading = new RegExp(`\\n#{1,${level}}[ \\t]+`, 'gu')
-  nextHeading.lastIndex = bodyStart
-  const next = nextHeading.exec(text)
-  const end = next === null ? text.length : next.index + 1
-  return { start: last.index, text: text.slice(last.index, end) }
-}
-
-const marker = (count: number): string => `\n…[${Math.max(0, count)} characters omitted]…\n`
-
-export function foldPrompt(text: string, budget: number): string {
-  if (text.length <= budget) return text
-  if (budget < 200) return text.slice(0, Math.max(0, budget))
-  const reserve = 160
-  const tasks = budget >= 800 ? findTaskSection(text) : undefined
-  const baseHead = Math.floor((budget - reserve) * 0.55)
-  if (tasks !== undefined) {
-    const inTail = tasks.start >= text.length - Math.floor(budget * 0.4)
-    const inHead = tasks.start < baseHead
-    if (!inTail && !inHead) {
-      const taskText = tasks.text.slice(0, Math.min(tasks.text.length, Math.floor(budget * 0.4)))
-      const rest = Math.max(200, budget - reserve - taskText.length - 24)
-      const headBudget = Math.floor(rest * 0.5)
-      const tailBudget = rest - headBudget
-      const head = text.slice(0, headBudget)
-      const tail = text.slice(text.length - tailBudget)
-      const omitted = text.length - head.length - tail.length - taskText.length
-      return `${head}${marker(omitted)}## Task (extracted)\n${taskText}${
-        tailBudget > 0 ? `\n…[end of prompt]…\n${tail}` : ''
-      }`
-    }
-  }
-  const headBudget = baseHead
-  const tailBudget = budget - reserve - headBudget
-  const head = text.slice(0, headBudget)
-  const tail = text.slice(text.length - tailBudget)
-  return `${head}${marker(text.length - head.length - tail.length)}${tail}`
 }
 
 export function collectEvidence(session: Session, callId: string, effectiveCwd?: string): Evidence {
@@ -289,43 +218,16 @@ export function collectEvidence(session: Session, callId: string, effectiveCwd?:
     }
   }
 
-  const call = pending
-
-  const workspace = boundedPath(workspaceOf(session))
-
-  const currentCwd =
-    effectiveCwd !== undefined
-      ? boundedPath(effectiveCwd)
-      : cwd !== undefined
-        ? boundedPath(cwd)
-        : workspace
-
-  const promptWindow: string[] = []
-  let budget = MAX_PROMPT_CHARS
-  for (let i = prompts.length - 1; i >= 0 && promptWindow.length < MAX_PROMPTS; i -= 1) {
-    const text = prompts[i]
-    if (text === undefined) break
-    if (text.length > budget) {
-      promptWindow.unshift(foldPrompt(text, budget))
-      break
-    }
-    budget -= text.length
-    promptWindow.unshift(text)
-  }
+  const workspace = workspaceOf(session)
+  const currentCwd = effectiveCwd === '' ? undefined : (effectiveCwd ?? cwd ?? workspace)
 
   return {
-    call:
-      call === undefined
-        ? undefined
-        : {
-            ...call,
-            ...(call.workdir === undefined ? {} : { workdir: clip(call.workdir, MAX_PATH_CHARS) }),
-          },
+    call: pending,
     workspace,
     effectiveCwd: currentCwd,
-    resolvedWorkdir: resolveWorkdir(call?.workdir, currentCwd),
-    prompts: promptWindow,
-    approved: approved.slice(-MAX_APPROVED).map((command) => clip(command, MAX_APPROVED_CHARS)),
+    resolvedWorkdir: resolveWorkdir(pending?.workdir, currentCwd),
+    prompts,
+    approved,
     exactRepeat: repeatSources.length > 0,
     exactRepeatSources: repeatSources,
   }
