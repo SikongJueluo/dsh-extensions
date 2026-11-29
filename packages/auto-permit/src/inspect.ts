@@ -3,7 +3,7 @@ import { constants } from 'node:fs'
 import { access, lstat, open, opendir, readlink, realpath, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Logger } from '@deepseek-ai/cordis'
 import type { ToolSchema } from '@deepseek-ai/dsh-llm'
 import { debugQuietly, errorTag } from './diagnostics.js'
@@ -22,6 +22,8 @@ export interface InspectProblem {
   readonly message: string
 }
 
+type ReadStatus = { kind: 'read' } | { kind: 'unread'; path: string } | { kind: 'unavailable' }
+
 export interface Inspector {
   readonly tools: readonly ToolSchema[]
 
@@ -32,18 +34,17 @@ export interface Inspector {
   changedFiles(): Promise<readonly string[]>
 
   /**
-   * Reports whether the whole file was read in this investigation.
-   * Candidates are tried in order; only a missing path advances to the next candidate.
-   * A candidate that exists but is refused or incompletely read ends the query as false.
+   * Checks the first existing candidate in order, using only metadata and recorded coverage.
+   * A refused or unverifiable candidate stops the search.
    */
-  fullyRead(path: string | readonly string[]): Promise<boolean>
+  readStatus(path: string | readonly string[]): Promise<ReadStatus>
 
   problem(): InspectProblem | undefined
 
   invalidated(): boolean
 }
 
-const INSPECT_TOOLS: readonly ToolSchema[] = [
+const INSPECT_TOOLS = [
   {
     name: 'read_file',
     description:
@@ -58,10 +59,12 @@ const INSPECT_TOOLS: readonly ToolSchema[] = [
         },
         offset: {
           type: 'integer',
+          minimum: 1,
           description: '1-based first line to return; defaults to 1.',
         },
         limit: {
           type: 'integer',
+          minimum: 1,
           description: 'Number of lines to return. Omit to read through the end of the file.',
         },
       },
@@ -106,7 +109,7 @@ const INSPECT_TOOLS: readonly ToolSchema[] = [
       additionalProperties: false,
     },
   },
-]
+] satisfies readonly ToolSchema[]
 
 const DENIED_DIRS = new Set([
   '.git',
@@ -160,9 +163,8 @@ function stringArgument(args: Record<string, unknown>, name: string): string | u
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
-function integerArgument(args: Record<string, unknown>, name: string): number | undefined {
-  const value = args[name]
-  return typeof value === 'number' && Number.isInteger(value) ? value : undefined
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
 }
 
 interface Resolved {
@@ -172,6 +174,8 @@ interface Resolved {
 
   label: string
 }
+
+type LookupFailure = { kind: 'missing' | 'refused'; message: string }
 
 interface ReadVersion {
   logical: string
@@ -206,7 +210,8 @@ interface InspectorState {
   refs: Set<string>
   reads: Map<string, ReadVersion>
   coverage: Map<string, ReadCoverage>
-  problem?: InspectProblem
+  fatalProblem?: InspectProblem
+  lookupMiss?: InspectProblem
   invalidated: boolean
   changed: Set<string>
 }
@@ -389,7 +394,7 @@ export async function createInspector(
   }
 
   const markProblem = (category: InspectProblem['category'], message: string): void => {
-    state.problem ??= { category, message }
+    state.fatalProblem ??= { category, message }
   }
 
   const fail = (
@@ -410,25 +415,63 @@ export async function createInspector(
     return `${state.cwd}${sep}${input}`
   }
 
-  const resolvePath = async (input: string): Promise<Resolved | string> => {
-    signal?.throwIfAborted()
+  const resolvePath = async (input: string): Promise<Resolved | LookupFailure> => {
     const logical = candidatePath(input)
     if (logical === undefined) {
-      return `path is unverifiable: the working directory ${cwd ?? 'unavailable'} cannot be resolved`
+      return {
+        kind: 'refused',
+        message: `path is unverifiable: the working directory ${cwd ?? 'unavailable'} cannot be resolved`,
+      }
     }
-    let real: string
-    try {
-      real = await realpath(logical)
-    } catch {
-      return `path is unavailable: ${input}`
+    const spelledRefusal = deny(input, logical, logical)
+    if (spelledRefusal !== undefined) return { kind: 'refused', message: spelledRefusal }
+    const unavailable = `path is unavailable: ${input}`
+    let prefix = logical
+    for (;;) {
+      signal?.throwIfAborted()
+      let real: string
+      try {
+        real = await realpath(prefix)
+      } catch (error) {
+        if (!isMissingPath(error) || state.reads.has(logical))
+          return { kind: 'refused', message: unavailable }
+        try {
+          await lstat(prefix)
+          return { kind: 'refused', message: unavailable }
+        } catch (entryError) {
+          if (!isMissingPath(entryError)) return { kind: 'refused', message: unavailable }
+        }
+        const parent = dirname(prefix)
+        if (parent === prefix) return { kind: 'refused', message: unavailable }
+        prefix = parent
+        continue
+      }
+      const target =
+        prefix === logical ? real : resolve(`${real}${sep}${logical.slice(prefix.length)}`)
+      const label = labelOf(root, logical, target)
+      const refused = deny(label, real, target)
+      if (refused !== undefined) return { kind: 'refused', message: refused }
+      if (!procFd && !contains(root, target)) {
+        return {
+          kind: 'refused',
+          message: `path is unverifiable: cross-directory evidence cannot be verified on this platform: ${input}`,
+        }
+      }
+      if (prefix !== logical) return { kind: 'missing', message: unavailable }
+      return { logical, real, label }
     }
-    const label = labelOf(root, logical, real)
-    const refused = deny(label, logical, real)
-    if (refused !== undefined) return refused
-    if (!procFd && !contains(root, real)) {
-      return `path is unverifiable: cross-directory evidence cannot be verified on this platform: ${input}`
-    }
-    return { logical, real, label }
+  }
+
+  const failedLookup = ({ kind, message }: LookupFailure): InspectResult => {
+    if (kind === 'refused') return fail(message)
+    state.lookupMiss = { category: 'evidence-unavailable', message }
+    return { text: message, isError: true }
+  }
+
+  const invalidate = (label: string): void => {
+    state.invalidated = true
+    state.changed.add(label)
+    markProblem('evidence-changed', `evidence changed during the investigation: ${label}`)
   }
 
   const recordRead = (
@@ -448,10 +491,7 @@ export async function createInspector(
       return true
     }
     if (prior.real !== resolved.real || prior.hash !== hash) {
-      const accessed = labelOf(root, resolved.logical, resolved.real)
-      state.invalidated = true
-      state.changed.add(accessed)
-      markProblem('evidence-changed', `evidence changed during the investigation: ${accessed}`)
+      invalidate(resolved.label)
       return false
     }
     return true
@@ -654,10 +694,14 @@ export async function createInspector(
   const readOne = async (args: Record<string, unknown>): Promise<InspectResult> => {
     const input = stringArgument(args, 'path')
     if (input === undefined) return fail('read_file needs a path')
+    if (args.offset !== undefined && !positiveInteger(args.offset))
+      return fail('read_file offset must be a positive integer')
+    if (args.limit !== undefined && !positiveInteger(args.limit))
+      return fail('read_file limit must be a positive integer')
+    const offset = args.offset ?? 1
+    const limit = args.limit ?? Infinity
     const resolved = await resolvePath(input)
-    if (typeof resolved === 'string') return fail(resolved)
-    const offset = Math.max(1, integerArgument(args, 'offset') ?? 1)
-    const limit = Math.max(1, integerArgument(args, 'limit') ?? Infinity)
+    if ('kind' in resolved) return failedLookup(resolved)
     const chunks: string[] = []
     let returned = 0
     const opened = await openApproved(resolved.real, resolved.label, (lines, firstLine) => {
@@ -682,13 +726,14 @@ export async function createInspector(
     }
     recordCoverage(resolved.real, opened.hash, opened, opened.totalLines, offset, returned)
     state.refs.add(`${resolved.label}:${lineRange(offset, offset + returned - 1)}`)
+    delete state.lookupMiss
     return { text: chunks.join('\n'), isError: false }
   }
 
   const listOne = async (args: Record<string, unknown>): Promise<InspectResult> => {
     const input = stringArgument(args, 'path') ?? '.'
     const resolved = await resolvePath(input)
-    if (typeof resolved === 'string') return fail(resolved)
+    if ('kind' in resolved) return failedLookup(resolved)
     const opened = await openApprovedDir(resolved.real, resolved.label)
     if (opened.kind !== 'opened') return fail(opened.reason)
     try {
@@ -716,7 +761,7 @@ export async function createInspector(
     if (needle === undefined) return fail('search_files needs literal text')
     const input = stringArgument(args, 'path') ?? '.'
     const resolved = await resolvePath(input)
-    if (typeof resolved === 'string') return fail(resolved)
+    if ('kind' in resolved) return failedLookup(resolved)
     const needleLower = needle.toLowerCase()
     let matches = ''
     const searchFile = async (file: Resolved, source: string): Promise<string | undefined> => {
@@ -785,48 +830,72 @@ export async function createInspector(
     return { text, isError: false }
   }
 
-  const fullReadOf = async (logical: string, real: string): Promise<boolean> => {
-    const label = labelOf(root, logical, real)
-    if (deny(label, logical, real) !== undefined) return false
-    if (!procFd && !contains(root, real)) return false
-    const coverage = state.coverage.get(real)
-    if (coverage === undefined) return false
-    if (state.changed.has(label)) return false
-    const [only] = coverage.ranges
-    const complete =
-      coverage.ranges.length === 1 &&
-      only !== undefined &&
-      only[0] <= 1 &&
-      only[1] >= coverage.totalLines
-    if (!complete) return false
+  const versionChanged = async (before: ReadVersion): Promise<boolean> => {
+    signal?.throwIfAborted()
+    try {
+      const realNow = await realpath(before.logical)
+      if (realNow !== before.real) return true
+      const after = await stat(realNow)
+      if (!after.isFile() || after.mtimeMs !== before.mtimeMs || after.size !== before.size)
+        return true
+      const opened = await openApproved(realNow, labelOf(root, before.logical, before.real))
+      return opened.kind !== 'opened' || opened.hash !== before.hash
+    } catch {
+      signal?.throwIfAborted()
+      return true
+    }
+  }
+
+  const statusOf = async (
+    { logical, real, label }: Resolved,
+    path: string,
+  ): Promise<ReadStatus> => {
+    if (state.changed.has(label)) return { kind: 'unavailable' }
     let current
     try {
       current = await stat(real)
+      if (!current.isFile()) return { kind: 'unavailable' }
+      await access(real, constants.R_OK)
     } catch {
-      return false
+      return { kind: 'unavailable' }
     }
-    if (
-      !current.isFile() ||
-      current.mtimeMs !== coverage.mtimeMs ||
-      current.size !== coverage.size
-    ) {
-      return false
-    }
+    const coverage = state.coverage.get(real)
     const prior = state.reads.get(logical)
-    if (prior !== undefined && (prior.real !== real || prior.hash !== coverage.hash)) {
-      state.invalidated = true
-      state.changed.add(label)
-      markProblem('evidence-changed', `evidence changed during the investigation: ${label}`)
-      return false
+    if (
+      (prior !== undefined && prior.real !== real) ||
+      (coverage !== undefined &&
+        (coverage.mtimeMs !== current.mtimeMs ||
+          coverage.size !== current.size ||
+          (prior !== undefined && prior.hash !== coverage.hash)))
+    ) {
+      invalidate(label)
+      return { kind: 'unavailable' }
     }
-    state.reads.set(logical, {
-      logical,
-      real,
-      hash: coverage.hash,
-      mtimeMs: coverage.mtimeMs,
-      size: coverage.size,
-    })
-    return true
+    const only = coverage?.ranges[0]
+    if (
+      coverage === undefined ||
+      coverage.ranges.length !== 1 ||
+      only === undefined ||
+      only[0] > 1 ||
+      only[1] < coverage.totalLines
+    ) {
+      return { kind: 'unread', path }
+    }
+    if (prior === undefined) {
+      const binding = {
+        logical,
+        real,
+        hash: coverage.hash,
+        mtimeMs: coverage.mtimeMs,
+        size: coverage.size,
+      }
+      if (await versionChanged(binding)) {
+        invalidate(label)
+        return { kind: 'unavailable' }
+      }
+      state.reads.set(logical, binding)
+    }
+    return { kind: 'read' }
   }
 
   return {
@@ -835,11 +904,16 @@ export async function createInspector(
       signal?.throwIfAborted()
       const args = argumentObject(argumentsJson)
       if (args === undefined) return fail('tool arguments are not a JSON object')
+      const tool = INSPECT_TOOLS.find((item) => item.name === name)
+      if (tool === undefined) return fail(`unknown evidence tool: ${name}`)
+      if (Object.keys(args).some((key) => !Object.hasOwn(tool.parameters.properties, key)))
+        return fail(`unexpected argument for ${name}`)
+      if ('path' in args && stringArgument(args, 'path') === undefined)
+        return fail(`${name} needs a non-empty path`)
       try {
         if (name === 'read_file') return await readOne(args)
         if (name === 'list_dir') return await listOne(args)
-        if (name === 'search_files') return await searchOne(args)
-        return fail(`unknown evidence tool: ${name}`)
+        return await searchOne(args)
       } catch (error) {
         if (signal?.aborted === true) throw error
         return fail(
@@ -848,53 +922,21 @@ export async function createInspector(
       }
     },
     references: () => [...state.refs],
-    problem: () => state.problem,
+    problem: () => state.fatalProblem ?? state.lookupMiss,
     invalidated: () => state.invalidated,
-    async fullyRead(path) {
+    async readStatus(path) {
       const candidates = typeof path === 'string' ? [path] : path
       for (const candidate of candidates) {
-        signal?.throwIfAborted()
-        const logical = candidatePath(candidate)
-        if (logical === undefined) return false
-        let real: string
-        try {
-          real = await realpath(logical)
-        } catch (error) {
-          if (!isMissingPath(error)) return false
-          continue
-        }
-        return fullReadOf(logical, real)
+        const resolved = await resolvePath(candidate)
+        if (!('kind' in resolved)) return statusOf(resolved, candidate)
+        if (resolved.kind === 'refused') return { kind: 'unavailable' }
       }
-      return false
+      return { kind: 'unavailable' }
     },
     async changedFiles() {
       const changed = new Set(state.changed)
-      for (const [logical, before] of state.reads) {
-        signal?.throwIfAborted()
-        const accessed = labelOf(root, logical, before.real)
-        let realNow: string
-        try {
-          realNow = await realpath(logical)
-        } catch {
-          changed.add(accessed)
-          continue
-        }
-        if (realNow !== before.real) {
-          changed.add(accessed)
-          continue
-        }
-        try {
-          const after = await stat(realNow)
-          if (!after.isFile() || after.mtimeMs !== before.mtimeMs || after.size !== before.size) {
-            changed.add(accessed)
-            continue
-          }
-          const opened = await openApproved(realNow, accessed)
-          if (opened.kind !== 'opened' || opened.hash !== before.hash) changed.add(accessed)
-        } catch {
-          signal?.throwIfAborted()
-          changed.add(accessed)
-        }
+      for (const before of state.reads.values()) {
+        if (await versionChanged(before)) changed.add(labelOf(root, before.logical, before.real))
       }
       return [...changed]
     },

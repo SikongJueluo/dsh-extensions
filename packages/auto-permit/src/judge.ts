@@ -211,6 +211,7 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+const MAX_READ_REMINDERS = 1
 const VERDICT_PATTERN = /^\s*VERDICT:\s*(allow|defer)\b/imu
 const REASON_PATTERN = /^\s*REASON:\s*(.+)$/imu
 const EVIDENCE_PATTERN = /^\s*EVIDENCE:\s*(.+)$/imu
@@ -262,11 +263,29 @@ function scriptPath(cwd: string | undefined, word: CommandToken | undefined): st
   return cwd === undefined ? undefined : `${cwd}${sep}${word.value}`
 }
 
+interface UnreadScript {
+  kind: 'path' | 'unresolved'
+  value: string
+}
+
+async function unreadFile(
+  paths: string | readonly string[] | undefined,
+  description: string,
+  inspector: Inspector,
+): Promise<UnreadScript | undefined> {
+  if (paths !== undefined) {
+    const status = await inspector.readStatus(paths)
+    if (status.kind === 'read') return undefined
+    if (status.kind === 'unread') return { kind: 'path', value: status.path }
+  }
+  return { kind: 'unresolved', value: description }
+}
+
 async function unreadMakefile(
   args: readonly CommandToken[],
   cwd: string | undefined,
   inspector: Inspector,
-): Promise<string | undefined> {
+): Promise<UnreadScript | undefined> {
   if (args.length === 1 && ['--version', '--help', '-v', '-h'].includes(args[0]?.value ?? ''))
     return undefined
   const files: CommandToken[] = []
@@ -280,20 +299,25 @@ async function unreadMakefile(
     const value = suffix
       ? { ...arg, value: name?.startsWith('--') ? suffix.slice(1) : suffix }
       : args[++i]
-    if (value === undefined || !value.literal) return 'unresolved makefile argument'
+    if (value === undefined || !value.literal) {
+      return { kind: 'unresolved', value: 'unresolved makefile argument' }
+    }
     if (name === '-C' || name === '--directory') directory = scriptPath(directory, value)
+    else if (value.value === '-') return { kind: 'unresolved', value: 'makefile from stdin' }
     else files.push(value)
   }
   if (files.length === 0) {
-    if (directory === undefined) return 'Makefile (unresolved working directory)'
+    if (directory === undefined) {
+      return { kind: 'unresolved', value: 'Makefile (unresolved working directory)' }
+    }
     const defaults = ['GNUmakefile', 'makefile', 'Makefile'].map(
       (name) => `${directory}${sep}${name}`,
     )
-    return (await inspector.fullyRead(defaults)) ? undefined : `default makefile in ${directory}`
+    return unreadFile(defaults, `default makefile in ${directory}`, inspector)
   }
   for (const file of files) {
-    const path = scriptPath(directory, file)
-    if (path === undefined || !(await inspector.fullyRead(path))) return file.value
+    const unread = await unreadFile(scriptPath(directory, file), file.value, inspector)
+    if (unread !== undefined) return unread
   }
   return undefined
 }
@@ -324,11 +348,11 @@ async function unreadCommand(
   inspector: Inspector,
   entries: ReadonlySet<string>,
   insideWrapper = false,
-): Promise<string | undefined> {
+): Promise<UnreadScript | undefined> {
   let cwd = initialCwd
   const parsed = commandSegments(command)
-  if ((insideWrapper || entries.size > 0) && (parsed.unsupported || parsed.heredoc))
-    return 'unresolved shell command'
+  if (parsed.unsupported || parsed.heredoc)
+    return { kind: 'unresolved', value: 'unresolved shell command' }
   for (const segment of parsed.tokens) {
     const at = segment.findIndex((token) => token.role === 'word')
     if (at === -1) continue
@@ -358,7 +382,7 @@ async function unreadCommand(
       const codeOption = options.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(arg.value))
       if (codeOption >= 0) {
         const body = args[codeOption + 1]
-        if (!body?.literal) return 'unresolved inner shell command'
+        if (!body?.literal) return { kind: 'unresolved', value: 'unresolved inner shell command' }
         const unread = await unreadCommand(body.value, cwd, inspector, entries, wrapped)
         if (unread !== undefined) return unread
         continue
@@ -374,8 +398,8 @@ async function unreadCommand(
       : scriptArguments(program, args, wrapped)
     for (const script of scripts) {
       if (!wrapped && !/\.tcl$/iu.test(script.value)) continue
-      const path = scriptPath(cwd, script)
-      if (path === undefined || !(await inspector.fullyRead(path))) return script.value
+      const unread = await unreadFile(scriptPath(cwd, script), script.value, inspector)
+      if (unread !== undefined) return unread
     }
   }
   return undefined
@@ -386,7 +410,7 @@ function unreadScript(
   inspector: Inspector,
   evidence: Evidence,
   wrappers: TrustedWrappers = {},
-): Promise<string | undefined> {
+): Promise<UnreadScript | undefined> {
   const names = evidence.matchedWrappers ?? []
   if (names.length === 0 && !/\.tcl\b/iu.test(command)) return Promise.resolve(undefined)
   const entries = new Set(names)
@@ -543,6 +567,7 @@ export async function judge(
       buildJudgeMessage(evidence, undefined, tools !== undefined, settings.trustedWrappers),
     ]
 
+    let reminders = 0
     for (;;) {
       step += 1
       const beforeStep = stopRequested(step)
@@ -589,6 +614,17 @@ export async function judge(
         )
       }
 
+      const replayReply = (): Message => {
+        const replayState = assembler.replayState
+        return createAssistantMessage({
+          content: blocks,
+          source: {
+            provider: settings.provider,
+            model: settings.model,
+            ...(replayState === undefined ? {} : { replayState }),
+          },
+        })
+      }
       const text = textOf(blocks)
       const calls = blocks.filter((block): block is ToolCallBlock => block.type === 'tool-call')
       const verdict = VERDICT_PATTERN.exec(text)
@@ -609,10 +645,6 @@ export async function judge(
           return defer('evidence-changed', 'a path changed during the investigation', step)
         }
         if (inspector !== undefined) {
-          const unread = await abortable(
-            unreadScript(evidence.call.command, inspector, evidence, settings.trustedWrappers),
-            controller.signal,
-          )
           const changed = await abortable(inspector.changedFiles(), controller.signal)
           const afterCheck = stopRequested(step)
           if (afterCheck !== undefined) return afterCheck
@@ -623,10 +655,35 @@ export async function judge(
               step,
             )
           }
+          const unread = await abortable(
+            unreadScript(evidence.call.command, inspector, evidence, settings.trustedWrappers),
+            controller.signal,
+          )
+          const afterLookup = stopRequested(step)
+          if (afterLookup !== undefined) return afterLookup
+          if (inspector.invalidated()) {
+            return defer('evidence-changed', inspector.problem()?.message, step)
+          }
           if (unread !== undefined) {
+            if (reminders < MAX_READ_REMINDERS && unread.kind === 'path') {
+              reminders += 1
+              messages.push(
+                replayReply(),
+                createUserMessage({
+                  content: [
+                    {
+                      type: 'text',
+                      text: `The referenced script ${quote(unread.value)} has not been read in full. Call read_file on this path and omit the limit argument to read through the end before issuing your final verdict.`,
+                    },
+                  ],
+                  source: { kind: 'auto-permit-judge' },
+                }),
+              )
+              continue
+            }
             return defer(
               'evidence-unavailable',
-              `referenced script was not fully inspected: ${unread}`,
+              `referenced script was not fully inspected: ${unread.value}`,
               step,
             )
           }
@@ -651,17 +708,7 @@ export async function judge(
             )
       }
 
-      const replayState = assembler.replayState
-      messages.push(
-        createAssistantMessage({
-          content: blocks,
-          source: {
-            provider: settings.provider,
-            model: settings.model,
-            ...(replayState === undefined ? {} : { replayState }),
-          },
-        }),
-      )
+      messages.push(replayReply())
       for (const call of calls) {
         await yieldToEventLoop()
         const beforeTool = stopRequested(step)

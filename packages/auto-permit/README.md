@@ -55,8 +55,14 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
   - `.git`、`.jj`、`.ssh`、`.gnupg`、`.aws`、`.kube`、`.docker`、`.password-store`，
     `.env*`（示例 `.env.example`、`.env.sample`、`.env.template` 可读），
     `.netrc`、`.git-credentials` 和私钥文件。
-- **整轮时限**。判官请求的 `prompt_version` 为 `dsh-auto-permit-v7`。`timeoutMs` 默认 `45000` 毫秒，
-  从收集会话证据到最终复核共用一个截止时间。
+- **脚本补读**。判官请求标记为 `dsh-auto-permit-v8`。例如 `vivado-run vivado -source scripts/synth.tcl`
+  若在脚本读全前收到 `allow`，插件会在本次审批中提醒一次，给出可解析的脚本路径，请判官自行调用
+  `read_file` 并省略 `limit` 读到文件末尾。提醒后再次请求放行时仍未读全，或脚本路径无法静态确定，均转人工。
+  `vivado-run vivado -version` 等自包含命令可以直接裁决。
+- **路径查找**。猜错普通路径遇到 `ENOENT` 后，判官可以继续定位文件。同一次调查中成功执行 `read_file`
+  才会清除这次查找错误，放行时仍须验证实际引用的脚本。拒读敏感路径、文件身份或内容变化、无效工具请求
+  等错误一旦发生，本次审批就不能自动放行。
+- **整轮时限**。`timeoutMs` 默认 `45000` 毫秒，从收集会话证据到补读和最终复核共用一个截止时间。
   期间判官可以按需调用多轮模型和只读工具。到期仍未完成则以 `timeout` 交回人工，
   父请求取消则终止调查。模型回复与工具调用次数、会话历史、文件读取和搜索结果均无插件配额。
 - **模型容量**。上下文窗口和输出 token 容量由所选模型与服务商决定。请求超出服务商的
@@ -77,7 +83,7 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
   待批命令。
 - **判官模型可见的数据**。按需读取的文件片段会发送给配置的判官模型，包括会话
   工作区外的共享脚本。选择有权处理这些源码、支持原生 tool calls 的 provider。
-  模型工具调用失败时回到人工弹窗。
+  模型服务调用失败时，审批回到人工弹窗。
 
 **执行目录分三件事**，不能混用：
 

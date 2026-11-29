@@ -13,6 +13,7 @@ import {
   rm,
   stat,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
@@ -302,7 +303,7 @@ describe('read_file', () => {
     const result = await inspector.execute('read_file', JSON.stringify({ path }))
     expect(result.text).toBe(`1: ${line}\n2: `)
     expect(inspector.references()).toContain('unicode.txt:1-2')
-    expect(await inspector.fullyRead(path)).toBe(true)
+    expect(await inspector.readStatus(path)).toEqual({ kind: 'read' })
     expect(await inspector.changedFiles()).toEqual([])
   })
 
@@ -310,6 +311,73 @@ describe('read_file', () => {
     const result = await inspector.execute('read_file', JSON.stringify({ path: 'missing.sh' }))
     expect(result.isError).toBe(true)
     expect(result.text).toContain('unavailable')
+  })
+})
+
+describe('path lookup recovery', () => {
+  it.each(['read_file', 'list_dir', 'search_files'])(
+    'recovers a %s lookup miss only after a later valid read_file',
+    async (name) => {
+      const read = () =>
+        inspector.execute('read_file', JSON.stringify({ path: 'scripts/build.sh' }))
+      expect((await read()).isError).toBe(false)
+      const missing = await inspector.execute(
+        name,
+        JSON.stringify({
+          path: 'missing/subdir',
+          ...(name === 'search_files' ? { text: 'podman' } : {}),
+        }),
+      )
+      expect(missing.isError).toBe(true)
+      expect(inspector.problem()).toEqual({
+        category: 'evidence-unavailable',
+        message: missing.text,
+      })
+      expect((await inspector.execute('list_dir', '{"path":"scripts"}')).isError).toBe(false)
+      expect(
+        (await inspector.execute('search_files', '{"path":"scripts","text":"podman"}')).isError,
+      ).toBe(false)
+      expect(inspector.problem()?.message).toBe(missing.text)
+      expect((await read()).isError).toBe(false)
+      expect(inspector.problem()).toBeUndefined()
+    },
+  )
+
+  it.each([
+    ['read_file', '{"path":".ssh/missing"}'],
+    ['read_file', '{"path":"scripts/build.sh/missing"}'],
+    ['read_file', '{"path":"scripts"}'],
+    ['read_file', '{"path":"scripts/build.sh","offset":99}'],
+    ['read_file', '{"path":"missing","limit":"1"}'],
+    ['read_file', '{"path":"scripts/build.sh","offset":0}'],
+    ['read_file', '{"path":"scripts/build.sh","unknown":true}'],
+    ['list_dir', '{"path":false}'],
+    ['search_files', '{"text":"echo","path":false}'],
+    ['search_files', '[]'],
+    ['unknown', '{}'],
+  ])('retains a fatal %s error for %s across misses and successful reads', async (name, args) => {
+    const miss = () => inspector.execute('read_file', '{"path":"missing.sh"}')
+    await miss()
+    const fatal = await inspector.execute(name, args)
+    expect(fatal.isError).toBe(true)
+    await miss()
+    expect((await inspector.execute('read_file', '{"path":"scripts/build.sh"}')).isError).toBe(
+      false,
+    )
+    expect(inspector.problem()).toEqual({ category: 'evidence-unavailable', message: fatal.text })
+  })
+
+  it('refuses a missing path underneath a sensitive directory alias', async () => {
+    const path = join(root, 'private-config')
+    await symlink(dshHome, path)
+    const refused = await inspector.execute(
+      'read_file',
+      JSON.stringify({ path: `${path}/absent/subpath` }),
+    )
+    expect(refused.isError).toBe(true)
+    expect(refused.text).toContain('not readable')
+    await inspector.execute('read_file', '{"path":"scripts/build.sh"}')
+    expect(inspector.problem()?.message).toBe(refused.text)
   })
 })
 
@@ -455,7 +523,7 @@ describe('evidence collection and versions', () => {
       expect(result.text.endsWith('1001: ')).toBe(true)
     }
     expect(inspector.references()).toEqual(['large.tcl:1-1001'])
-    expect(await inspector.fullyRead(path)).toBe(true)
+    expect(await inspector.readStatus(path)).toEqual({ kind: 'read' })
     expect(await inspector.changedFiles()).toEqual([])
     expect(inspector.problem()).toBeUndefined()
   })
@@ -648,7 +716,7 @@ describe('policy exclusions are not truncation', () => {
   })
 })
 
-describe('fullyRead', () => {
+describe('readStatus', () => {
   let dir: string
 
   beforeAll(async () => {
@@ -665,21 +733,21 @@ describe('fullyRead', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  it('is true only after read_file returned the whole file', async () => {
+  it('reports the script to read until read_file returned all lines', async () => {
     const scoped = (await createInspector(dir, dir)) as Inspector
-    expect(await scoped.fullyRead('script.sh')).toBe(false)
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'unread', path: 'script.sh' })
     const partial = await scoped.execute(
       'read_file',
       JSON.stringify({ path: 'script.sh', limit: 1 }),
     )
     expect(partial.isError).toBe(false)
-    expect(await scoped.fullyRead('script.sh')).toBe(false)
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'unread', path: 'script.sh' })
     const whole = await scoped.execute(
       'read_file',
       JSON.stringify({ path: 'script.sh', offset: 2 }),
     )
     expect(whole.isError).toBe(false)
-    expect(await scoped.fullyRead('script.sh')).toBe(true)
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'read' })
   })
 
   it('honours an explicit requested range above 600 lines', async () => {
@@ -689,9 +757,9 @@ describe('fullyRead', () => {
     const result = await scoped.execute('read_file', JSON.stringify({ path, limit: 850 }))
     expect(result.isError).toBe(false)
     expect(result.text.endsWith('850: puts x')).toBe(true)
-    expect(await scoped.fullyRead(path)).toBe(false)
+    expect(await scoped.readStatus(path)).toEqual({ kind: 'unread', path })
     await scoped.execute('read_file', JSON.stringify({ path, offset: 851 }))
-    expect(await scoped.fullyRead(path)).toBe(true)
+    expect(await scoped.readStatus(path)).toEqual({ kind: 'read' })
   })
 
   it('accepts consecutive pages that together cover the file', async () => {
@@ -703,30 +771,33 @@ describe('fullyRead', () => {
       )
       expect(page.isError).toBe(false)
     }
-    expect(await paged.fullyRead('big.tcl')).toBe(true)
+    expect(await paged.readStatus('big.tcl')).toEqual({ kind: 'read' })
   })
 
   it('never counts list_dir or search_files as a full read', async () => {
     const scoped = (await createInspector(dir, dir)) as Inspector
     await scoped.execute('list_dir', JSON.stringify({ path: '.' }))
     await scoped.execute('search_files', JSON.stringify({ text: 'echo two', path: 'script.sh' }))
-    expect(await scoped.fullyRead('script.sh')).toBe(false)
-    expect(await scoped.fullyRead(join(dir, 'script.sh'))).toBe(false)
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'unread', path: 'script.sh' })
+    expect(await scoped.readStatus(join(dir, 'script.sh'))).toEqual({
+      kind: 'unread',
+      path: join(dir, 'script.sh'),
+    })
   })
 
   it('accepts the relative, absolute, and symlinked spellings of one file', async () => {
     const scoped = (await createInspector(dir, dir)) as Inspector
     await scoped.execute('read_file', JSON.stringify({ path: 'script.sh' }))
-    expect(await scoped.fullyRead('script.sh')).toBe(true)
-    expect(await scoped.fullyRead(join(dir, 'script.sh'))).toBe(true)
-    expect(await scoped.fullyRead('alias.sh')).toBe(true)
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'read' })
+    expect(await scoped.readStatus(join(dir, 'script.sh'))).toEqual({ kind: 'read' })
+    expect(await scoped.readStatus('alias.sh')).toEqual({ kind: 'read' })
   })
 
   it('rejects a missing path and a refused sensitive path', async () => {
     const scoped = (await createInspector(dir, dir)) as Inspector
-    expect(await scoped.fullyRead('missing.sh')).toBe(false)
-    expect(await scoped.fullyRead('/etc/shadow')).toBe(false)
-    expect(await scoped.fullyRead(join(dshHome, 'config.yaml'))).toBe(false)
+    expect(await scoped.readStatus('missing.sh')).toEqual({ kind: 'unavailable' })
+    expect(await scoped.readStatus('/etc/shadow')).toEqual({ kind: 'unavailable' })
+    expect(await scoped.readStatus(join(dshHome, 'config.yaml'))).toEqual({ kind: 'unavailable' })
   })
 
   it('fails a full read whose symlink was retargeted before the query', async () => {
@@ -739,10 +810,11 @@ describe('fullyRead', () => {
       expect(
         (await scoped.execute('read_file', JSON.stringify({ path: 'entry.sh' }))).isError,
       ).toBe(false)
-      expect(await scoped.fullyRead('entry.sh')).toBe(true)
+      expect(await scoped.readStatus('entry.sh')).toEqual({ kind: 'read' })
       await rm(join(linked, 'entry.sh'))
       await symlink(join(linked, 'bad.sh'), join(linked, 'entry.sh'))
-      expect(await scoped.fullyRead('entry.sh')).toBe(false)
+      expect(await scoped.readStatus('entry.sh')).toEqual({ kind: 'unavailable' })
+      expect(scoped.invalidated()).toBe(true)
       expect(await scoped.changedFiles()).toContain('entry.sh')
     } finally {
       await rm(linked, { recursive: true, force: true })
@@ -757,7 +829,7 @@ describe('fullyRead', () => {
       const scoped = (await createInspector(linked, linked)) as Inspector
       const read = await scoped.execute('read_file', JSON.stringify({ path: 'impl.sh' }))
       expect(read.isError).toBe(false)
-      expect(await scoped.fullyRead('run.sh')).toBe(true)
+      expect(await scoped.readStatus('run.sh')).toEqual({ kind: 'read' })
       await rm(join(linked, 'run.sh'))
       await symlink(join(linked, 'other.sh'), join(linked, 'run.sh'))
       expect(await scoped.changedFiles()).toContain('run.sh')
@@ -766,16 +838,34 @@ describe('fullyRead', () => {
     }
   })
 
-  it('stops being true once the fully read file changes', async () => {
+  it('rechecks the hash before binding a newly encountered script alias', async () => {
+    const path = join(dir, 'alias-impl.sh')
+    const alias = join(dir, 'alias-entry.sh')
+    const time = new Date('2020-01-01T00:00:00Z')
+    await writeFile(path, 'echo one')
+    await utimes(path, time, time)
+    await symlink(path, alias)
+    const scoped = (await createInspector(dir, dir)) as Inspector
+    await scoped.execute('read_file', JSON.stringify({ path }))
+    expect(await scoped.changedFiles()).toEqual([])
+    await writeFile(path, 'echo two')
+    await utimes(path, time, time)
+    expect(await scoped.readStatus(alias)).toEqual({ kind: 'unavailable' })
+    expect(scoped.problem()?.category).toBe('evidence-changed')
+    expect(scoped.invalidated()).toBe(true)
+  })
+
+  it('invalidates the evidence once the fully read file changes', async () => {
     const changing = await mkdtemp(join(tmpdir(), 'dsh-auto-permit-fullread-change-'))
     try {
       const file = join(changing, 'run.sh')
       await writeFile(file, 'echo before\n')
       const scoped = (await createInspector(changing, changing)) as Inspector
       await scoped.execute('read_file', JSON.stringify({ path: 'run.sh' }))
-      expect(await scoped.fullyRead('run.sh')).toBe(true)
+      expect(await scoped.readStatus('run.sh')).toEqual({ kind: 'read' })
       await writeFile(file, 'echo after\n')
-      expect(await scoped.fullyRead('run.sh')).toBe(false)
+      expect(await scoped.readStatus('run.sh')).toEqual({ kind: 'unavailable' })
+      expect(scoped.invalidated()).toBe(true)
       expect(await scoped.changedFiles()).toEqual(['run.sh'])
     } finally {
       await rm(changing, { recursive: true, force: true })
@@ -785,8 +875,8 @@ describe('fullyRead', () => {
   it('refuses a relative query when the working directory is unverifiable', async () => {
     const scoped = (await createInspector(dir, join(dir, 'gone'))) as Inspector
     await scoped.execute('read_file', JSON.stringify({ path: join(dir, 'script.sh') }))
-    expect(await scoped.fullyRead(join(dir, 'script.sh'))).toBe(true)
-    expect(await scoped.fullyRead('script.sh')).toBe(false)
+    expect(await scoped.readStatus(join(dir, 'script.sh'))).toEqual({ kind: 'read' })
+    expect(await scoped.readStatus('script.sh')).toEqual({ kind: 'unavailable' })
   })
 
   it('advances past missing candidates to the first file that exists', async () => {
@@ -795,10 +885,10 @@ describe('fullyRead', () => {
       await writeFile(join(candidates, 'Makefile'), 'all:\n\techo build\n')
       const scoped = (await createInspector(candidates, candidates)) as Inspector
       const names = ['GNUmakefile', 'makefile', 'Makefile']
-      expect(await scoped.fullyRead(names)).toBe(false)
+      expect(await scoped.readStatus(names)).toEqual({ kind: 'unread', path: 'Makefile' })
       await scoped.execute('read_file', JSON.stringify({ path: 'Makefile' }))
-      expect(await scoped.fullyRead(names)).toBe(true)
-      expect(await scoped.fullyRead([])).toBe(false)
+      expect(await scoped.readStatus(names)).toEqual({ kind: 'read' })
+      expect(await scoped.readStatus([])).toEqual({ kind: 'unavailable' })
     } finally {
       await rm(candidates, { recursive: true, force: true })
     }
@@ -811,8 +901,11 @@ describe('fullyRead', () => {
       await writeFile(join(shadowed, 'Makefile'), 'all:\n\techo right\n')
       const scoped = (await createInspector(shadowed, shadowed)) as Inspector
       await scoped.execute('read_file', JSON.stringify({ path: 'Makefile' }))
-      expect(await scoped.fullyRead(['Makefile'])).toBe(true)
-      expect(await scoped.fullyRead(['GNUmakefile', 'Makefile'])).toBe(false)
+      expect(await scoped.readStatus(['Makefile'])).toEqual({ kind: 'read' })
+      expect(await scoped.readStatus(['GNUmakefile', 'Makefile'])).toEqual({
+        kind: 'unread',
+        path: 'GNUmakefile',
+      })
     } finally {
       await rm(shadowed, { recursive: true, force: true })
     }
@@ -826,8 +919,8 @@ describe('fullyRead', () => {
       await mkdir(join(refused, 'makefile'))
       const scoped = (await createInspector(refused, refused)) as Inspector
       await scoped.execute('read_file', JSON.stringify({ path: 'Makefile' }))
-      expect(await scoped.fullyRead(['GNUmakefile', 'Makefile'])).toBe(false)
-      expect(await scoped.fullyRead(['makefile', 'Makefile'])).toBe(false)
+      expect(await scoped.readStatus(['GNUmakefile', 'Makefile'])).toEqual({ kind: 'unavailable' })
+      expect(await scoped.readStatus(['makefile', 'Makefile'])).toEqual({ kind: 'unavailable' })
     } finally {
       await rm(refused, { recursive: true, force: true })
     }
@@ -840,7 +933,7 @@ describe('fullyRead', () => {
       await symlink('GNUmakefile', join(looped, 'GNUmakefile'))
       const scoped = (await createInspector(looped, looped)) as Inspector
       await scoped.execute('read_file', JSON.stringify({ path: 'Makefile' }))
-      expect(await scoped.fullyRead(['GNUmakefile', 'Makefile'])).toBe(false)
+      expect(await scoped.readStatus(['GNUmakefile', 'Makefile'])).toEqual({ kind: 'unavailable' })
     } finally {
       await rm(looped, { recursive: true, force: true })
     }
@@ -854,7 +947,7 @@ describe('fullyRead', () => {
       await writeFile(join(rooted, 'build', 'Makefile'), 'all:\n\techo inner\n')
       const scoped = (await createInspector(rooted, join(rooted, 'build'))) as Inspector
       await scoped.execute('read_file', JSON.stringify({ path: 'Makefile' }))
-      expect(await scoped.fullyRead(['GNUmakefile', 'Makefile'])).toBe(true)
+      expect(await scoped.readStatus(['GNUmakefile', 'Makefile'])).toEqual({ kind: 'read' })
     } finally {
       await rm(rooted, { recursive: true, force: true })
     }
