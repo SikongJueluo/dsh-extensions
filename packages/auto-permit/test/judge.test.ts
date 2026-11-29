@@ -11,6 +11,7 @@ import { rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { format } from 'node:util'
 
 const prompt = SYSTEM_PROMPT
 
@@ -378,11 +379,12 @@ function judgeWith(
   evidence: Evidence,
   timeoutMs?: number,
   settings: Partial<AutoPermitSettings> = {},
+  info: (message: string, ...args: unknown[]) => void = () => {},
 ) {
   return judge(
     {
       llm,
-      logger: { info: () => {}, warn: () => {} },
+      logger: { info, warn: () => {} },
     } as unknown as Context,
     { enabled: true, provider: 'test-provider', model: 'test-model', ...settings },
     evidence,
@@ -761,7 +763,7 @@ describe('trusted wrapper evidence', () => {
       category: 'evidence-unavailable',
       steps: calls.length + 2,
     })
-    expect(result.reason).toContain(file)
+    expect(result.reason).toBe(`referenced script was not fully inspected: ${join(root, file)}`)
     expect(llm.calls()).toBe(calls.length + 2)
   })
 
@@ -813,6 +815,113 @@ describe('trusted wrapper evidence', () => {
         category: 'evidence-unavailable',
       })
     }
+  })
+
+  describe('compound Vivado working directories', () => {
+    const run = 'vivado-run vivado -mode batch -source build/s.tcl'
+    const script = 'project/build/s.tcl'
+    const settings = { trustedWrappers: wrappers }
+    let cd: string
+
+    beforeAll(async () => {
+      const project = join(root, 'project')
+      await mkdir(join(project, 'build'), { recursive: true })
+      await writeFile(join(root, script), 'puts reviewed\n')
+      await mkdir(join(root, 'build'), { recursive: true })
+      await writeFile(join(root, 'build', 's.tcl'), 'puts other\n')
+      cd = `cd ${project}`
+    })
+
+    it.each([
+      ['', '; echo "[exit=$?]"'],
+      ['', ' | tee synth.log'],
+      ['echo start; ', ''],
+      ['true || false; ', ''],
+    ])(
+      'accepts a first-step script read for %scd PROJECT && vivado …%s',
+      async (prefix, suffix) => {
+        const input = `${prefix}${cd} && ${run}${suffix}`
+        const result = await judgeWith(make(script), evidence(input), undefined, settings)
+        expect(result).toMatchObject({ verdict: 'allow', steps: 2, evidence: [`${script}:1`] })
+      },
+    )
+
+    it('logs tool-call counts and the one read reminder for the exit-status command', async () => {
+      const input = `${cd} && ${run}; echo "[exit=$?]"`
+      const path = join(root, script)
+      const llm = route([
+        allow,
+        ({ messages }) => {
+          const reminder = messages.at(-1)
+          expect(reminder?.role).toBe('user')
+          expect(reminder?.content[0]?.text).toContain(path)
+          return toolChunks('read_file', { path })
+        },
+        allow,
+      ])
+      const logs: string[] = []
+      const result = await judgeWith(
+        llm,
+        evidence(input),
+        undefined,
+        settings,
+        (message, ...args) => {
+          logs.push(format(message, ...args))
+        },
+      )
+      expect(result).toMatchObject({ verdict: 'allow', steps: 3 })
+      expect(logs.flatMap((line) => line.match(/toolCalls=\d+/gu) ?? [])).toEqual([
+        'toolCalls=0',
+        'toolCalls=1',
+        'toolCalls=0',
+      ])
+      const reminders = logs.filter((line) => line.includes('reminder'))
+      expect(reminders).toHaveLength(1)
+      expect(reminders[0]).toMatch(/\bstep[= ]1\b/u)
+      expect(reminders[0]).toMatch(/\breminders[= ]1\b/u)
+      expect(reminders[0]).toContain(path)
+    })
+
+    it.each([
+      ['', ';'],
+      ['', '\n'],
+      ['', '&'],
+      ['', '|'],
+      ['', ' ||'],
+      ['true | ', ' &&'],
+      ['true |& ', ' &&'],
+      ['true || ', ' &&'],
+      ['', ' && true;'],
+      ['', ' && false ||'],
+    ])(
+      'defers %scd PROJECT%s vivado … without requesting a guessed path',
+      async (prefix, operator) => {
+        const input = `${prefix}${cd}${operator} ${run}`
+        const result = await judgeWith(route([allow]), evidence(input), undefined, settings)
+        expect(result).toMatchObject({
+          verdict: 'defer',
+          category: 'evidence-unavailable',
+          reason: 'could not resolve referenced script path: build/s.tcl',
+          steps: 1,
+        })
+      },
+    )
+
+    it('does not treat a cd option as a directory operand', async () => {
+      await mkdir(join(root, '-P', 'build'), { recursive: true })
+      await writeFile(join(root, '-P', 'build', 's.tcl'), 'puts other\n')
+      const result = await judgeWith(
+        route([allow]),
+        evidence(`cd -P && ${run}`),
+        undefined,
+        settings,
+      )
+      expect(result).toMatchObject({
+        verdict: 'defer',
+        reason: 'could not resolve referenced script path: build/s.tcl',
+        steps: 1,
+      })
+    })
   })
 
   it('keeps filesystem path traversal when binding a script through a directory symlink', async () => {

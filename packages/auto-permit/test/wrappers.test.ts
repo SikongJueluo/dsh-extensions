@@ -319,6 +319,57 @@ const wordsOf = (command: string): string[][] =>
   commandSegments(command).tokens.map((segment) => segment.map((token) => token.value))
 
 describe('command segmentation', () => {
+  it('retains the operator between each pair of commands', () => {
+    const command = 'first && second || third; fourth | fifth & sixth\nlast'
+    expect(commandSegments(command).separators).toEqual(['&&', '||', ';', '|', '&', '\n'])
+  })
+
+  it('keeps the original operator across blank lines and shell comments', () => {
+    const command = [
+      '# leading ;',
+      'cd build && # not ||',
+      '',
+      'one ||',
+      '# not &',
+      'two |',
+      'three; # not |',
+      '',
+      'four # not &&',
+      'five &',
+      'last;',
+      '',
+    ].join('\n')
+    expect(commandSegments(command).separators).toEqual(['&&', '||', '|', ';', '\n', '&'])
+  })
+
+  it('keeps quoted operators, escapes, and redirections inside their command', () => {
+    const command = `echo 'a; b' "c && d | e" f\\&g >| out 2>&1 && echo done &> log`
+    expect(commandSegments(command).separators).toEqual(['&&'])
+  })
+
+  it('retains the Bash pipeline that also pipes standard error', () => {
+    const command = 'first |& cd build && vivado-run vivado -version'
+    expect(commandSegments(command).separators).toEqual(['|&', '&&'])
+    expect(matchTrustedWrappers(command, DECLARED)).toEqual(['vivado-run'])
+  })
+
+  it('retains a wordless redirect command between chain and list operators', () => {
+    const command = 'cd build && 2>&1; vivado-run vivado -source synth.tcl'
+    expect(wordsOf(command)).toEqual([
+      ['cd', 'build'],
+      [],
+      ['vivado-run', 'vivado', '-source', 'synth.tcl'],
+    ])
+    expect(commandSegments(command).separators).toEqual(['&&', ';'])
+    expect(matchTrustedWrappers(command, DECLARED)).toEqual(['vivado-run'])
+  })
+
+  it('declines consecutive control operators with no intervening command', () => {
+    for (const command of ['cd build && ; next', 'case x in x) cmd ;& esac', 'cmd ;; next']) {
+      expect(commandSegments(command).unsupported).toBe(true)
+    }
+  })
+
   it('splits on real operators only and unwraps quoted values', () => {
     expect(wordsOf('cd build && vivado-run vivado -source "my synth.tcl"; echo done')).toEqual([
       ['cd', 'build'],

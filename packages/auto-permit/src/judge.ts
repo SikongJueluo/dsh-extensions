@@ -353,20 +353,37 @@ async function unreadCommand(
   const parsed = commandSegments(command)
   if (parsed.unsupported || parsed.heredoc)
     return { kind: 'unresolved', value: 'unresolved shell command' }
-  for (const segment of parsed.tokens) {
+  let listSawCd = false
+  let listSawOr = false
+  for (const [index, segment] of parsed.tokens.entries()) {
+    const prevOp = parsed.separators[index - 1]
+    if (prevOp === ';' || prevOp === '\n' || prevOp === '&') {
+      if (listSawCd) cwd = undefined
+      listSawCd = false
+      listSawOr = false
+    } else if (prevOp === '||') {
+      if (listSawCd) cwd = undefined
+      listSawOr = true
+    }
     const at = segment.findIndex((token) => token.role === 'word')
     if (at === -1) continue
     const words = segment.slice(at).filter((token) => token.role !== 'redirect-target')
     const head = words[0]
     if (head?.value === 'cd') {
-      const operands = words.slice(words[1]?.value === '--' ? 2 : 1)
-      const chained = !/[;|&\n]/u.test(command.replaceAll('&&', ''))
+      listSawCd = true
+      const endOfOptions = words[1]?.value === '--'
+      const operands = words.slice(endOfOptions ? 2 : 1)
       const directory = operands[0]
       const staticCd =
-        chained &&
+        !listSawOr &&
+        prevOp !== '|' &&
+        prevOp !== '|&' &&
+        parsed.separators[index] === '&&' &&
         operands.length === 1 &&
-        directory?.value !== '-' &&
-        !directory?.value.split(sep).includes('..')
+        directory?.literal &&
+        directory.value !== '-' &&
+        (endOfOptions || !directory.value.startsWith('-')) &&
+        !directory.value.split(sep).includes('..')
       cwd = staticCd ? scriptPath(cwd, directory) : undefined
       continue
     }
@@ -590,12 +607,14 @@ export async function judge(
       if (afterStream !== undefined) return afterStream
 
       const blocks = assembler.blocks()
+      const calls = blocks.filter((block): block is ToolCallBlock => block.type === 'tool-call')
       const finish = assembler.finish
 
       ctx.logger.info(
-        'auto-permit: judge step %d finish=%s effort=%s usage=%o elapsed=%dms',
+        'auto-permit: judge step %d finish=%s toolCalls=%d effort=%s usage=%o elapsed=%dms',
         step,
         finish.kind,
+        calls.length,
         effortLabel,
         assembler.usage,
         Math.round(performance.now() - startedAt),
@@ -626,7 +645,6 @@ export async function judge(
         })
       }
       const text = textOf(blocks)
-      const calls = blocks.filter((block): block is ToolCallBlock => block.type === 'tool-call')
       const verdict = VERDICT_PATTERN.exec(text)
       if (verdict !== null && calls.length === 0) {
         if (verdict[1]?.toLowerCase() === 'defer') {
@@ -665,8 +683,21 @@ export async function judge(
             return defer('evidence-changed', inspector.problem()?.message, step)
           }
           if (unread !== undefined) {
-            if (reminders < MAX_READ_REMINDERS && unread.kind === 'path') {
+            if (unread.kind === 'unresolved') {
+              return defer(
+                'evidence-unavailable',
+                `could not resolve referenced script path: ${unread.value}`,
+                step,
+              )
+            }
+            if (reminders < MAX_READ_REMINDERS) {
               reminders += 1
+              ctx.logger.info(
+                'auto-permit: read reminder step=%d reminders=%d path=%s',
+                step,
+                reminders,
+                quote(unread.value),
+              )
               messages.push(
                 replayReply(),
                 createUserMessage({

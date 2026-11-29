@@ -24,12 +24,17 @@ export interface CommandToken {
   readonly literal: boolean
 }
 
+type CommandSeparator = '&&' | '||' | ';' | '|' | '|&' | '&' | '\n'
+
 /**
  * A shell input split into command segments by its real operators, not by raw punctuation.
+ * Separators connect adjacent token lists, excluding leading and trailing newlines or terminators.
  * A heredoc body or nested construct this lexer cannot split reliably is reported as such.
  */
 export interface CommandSegments {
   readonly tokens: readonly (readonly CommandToken[])[]
+
+  readonly separators: readonly CommandSeparator[]
 
   readonly heredoc: boolean
 
@@ -82,6 +87,8 @@ export const TrustedWrappersSchema = Schema.dict(
  */
 export function commandSegments(command: string): CommandSegments {
   const tokens: CommandToken[][] = []
+  const separators: CommandSeparator[] = []
+  let pendingSeparator: CommandSeparator | undefined
   let words: CommandToken[] = []
   let value = ''
   let raw = ''
@@ -89,6 +96,7 @@ export function commandSegments(command: string): CommandSegments {
   let quoted = false
   let open = false
   let redirect = false
+  let hasDescriptorRedirect = false
   let heredoc = false
   let unsupported = false
 
@@ -109,9 +117,16 @@ export function commandSegments(command: string): CommandSegments {
     open = false
   }
 
-  const breakSegment = (): void => {
+  const breakSegment = (separator?: CommandSeparator): void => {
     close()
-    if (words.length > 0) tokens.push(words)
+    if (words.length === 0 && !hasDescriptorRedirect) {
+      if (separator !== undefined && separator !== '\n') unsupported = true
+      return
+    }
+    if (pendingSeparator !== undefined) separators.push(pendingSeparator)
+    tokens.push(words)
+    pendingSeparator = separator
+    hasDescriptorRedirect = false
     words = []
   }
 
@@ -213,6 +228,7 @@ export function commandSegments(command: string): CommandSegments {
         index += 1
       }
       if (command[index] === '&') {
+        hasDescriptorRedirect = true
         index += 1
         if (command[index] === '-') index += 1
         else while (index < command.length && /\d/u.test(command[index] ?? '')) index += 1
@@ -242,19 +258,16 @@ export function commandSegments(command: string): CommandSegments {
     }
 
     if (char === '\n' || char === ';' || char === '&' || char === '|') {
-      breakSegment()
-      index += 1
+      let separator: CommandSeparator = char
+      if (char === '&' && command[index + 1] === '&') separator = '&&'
+      if (char === '|' && command[index + 1] === '|') separator = '||'
+      if (char === '|' && command[index + 1] === '&') separator = '|&'
+      breakSegment(separator)
+      index += separator.length
       continue
     }
 
-    if (char === '(' || char === ')') {
-      unsupported = true
-      if (!open) {
-        breakSegment()
-        index += 1
-        continue
-      }
-    }
+    if (char === '(' || char === ')') unsupported = true
 
     value += char
     raw += char
@@ -262,7 +275,7 @@ export function commandSegments(command: string): CommandSegments {
     index += 1
   }
   breakSegment()
-  return { tokens, heredoc, unsupported }
+  return { tokens, separators, heredoc, unsupported }
 }
 
 /**

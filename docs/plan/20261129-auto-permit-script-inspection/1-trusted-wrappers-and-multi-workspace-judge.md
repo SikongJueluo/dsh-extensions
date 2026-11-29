@@ -150,3 +150,27 @@ The quoted values above (except operator_trusted_wrappers and authorized_writabl
    - 补齐全部 11 类自动化测试并更新 README / 研究文档，运行 `pnpm -C packages/auto-permit test` 与 `pnpm check:quality` 全部通过。
 2. Independent review: once the implementation and the automated acceptance pass, start an independent sub-agent that took no part in writing it to review the code and tests against this contract; on blocking issues, fix them and review again until it passes, at most 3 rounds. If it has not converged after 3 rounds, stop immediately and report instead of forcing further changes.
 3. Hand off to the loop review: once the independent review passes and the manual acceptance items are handed to the user to confirm, proactively prompt moving into `loop-iterate`.
+
+## Review
+
+### Against expectations
+- Met:
+  - 全部 5 项 Endpoint 目标落地并验收通过：`trustedWrappers` volatile 配置与防冒充 shell 分词匹配（`src/wrappers.ts` / `src/settings.ts`）；只读调用 `ctx.get('sandboxPolicy')?.resolve({ session })` 对齐多工作区写入边界与 `read-only` / fail-closed 语义（`src/index.ts`）；保持严格只读不变量、放开跨目录只读并强化敏感路径黑名单与 `/proc/self/fd` + sha256 防篡改复核（`src/inspect.ts`）；判官升级至结构化 `dsh-auto-permit-v8` 提示词并具备程序级脚本完整读取门控、1 次补读提醒与按操作符顺序追踪 `cd` 目录（`src/judge.ts`）；命中包装器与 `.tcl` 禁用纯字符串 `exactRepeat`（`src/container.ts`）。
+  - 全部 6 项 Boundary 严格遵守：`packages/cmd-permit`、Web Settings UI、原有容器硬边界均未改动，未引入脚本哈希缓存或新容器执行工具，未改动 `~/.dsh` 或 NixOS 文件。
+  - 自动化验收全部通过：`pnpm -C packages/auto-permit test`（10 个测试文件、344 条 Vitest 用例 + `test/notice-order.mjs`）与 `pnpm check:quality`（13/13 全部门禁）均以 exit 0 通过。
+  - 人工真机验收通过：用户确认已在 NixOS 实机完成 Vivado 包装器与脚本审查端到端验证，表现正常。
+  - 实机调试过程中暴露并当轮收敛的 3 项事后发现（保留原契约正文不变，记录于此）：
+    1. 原固定步数/字节预算在真实 Vivado 脚本审查中过紧，简化为单一 `timeoutMs` 超时预算（v7）；
+    2. 扁平长段提示词下小模型容易跳过 `read_file` 直接抢答 `allow`，且单次普通 `ENOENT` 猜错路径会永久锁死 `state.problem`；改为结构化 `dsh-auto-permit-v8`（把必读脚本提至 `Step 1`）、增加 1 次补读提醒（不预读注入内容），并使普通 `ENOENT` 在后续成功 `read_file` 后可恢复（敏感路径与篡改仍永久封死）；
+    3. 复合命令 `cd <proj> && vivado-run ... -source <rel>.tcl; echo "[exit=$?]"` 曾因 `cd` 判定扫描整条命令中的 `;` 而丢弃 `cwd`，造成 0 提醒转人工且复用误导性文案；已通过保留段间操作符、按执行顺序追踪 `cwd`、拆分 `could not resolve referenced script path` 文案及补充 `toolCalls`/提醒日志修复（详见 `docs/research/auto-permit-v8-vivado-cwd.md`）。
+- Carried:
+  - 若后续频繁使用包装器自身直接带 `-c` 的形态（如 `vivado-shell -c 'vivado -source ...'` 而中间无 `sh`/`bash`），当前由 v8 prompt 规则 (4) 约束，尚未纳入 `unreadCommand` 的额外确定性门控；有需要时再补。
+  - `dsh-cmd-permit` 针对无脚本只读嵌套命令的确定性放行，以及基于脚本内容哈希的重复审批缓存，继续按原边界留作后续可选优化。
+
+### Environment and harness
+- 仓库内脚本、质量门禁与规范均正常，无需修改。
+- 本会话本机终端沙箱服务多次报 `connecting to sandbox server: read unix @->@: recvmsg: connection reset by peer`，属宿主运行环境问题，不在本仓修改范围内。
+
+### Input to the next loop
+- Big circle: 成立不变——`dsh-auto-permit` 以严格只读方式审查声明包装器及其引用的真实脚本内容，并与当前会话的多工作区写入授权对齐。
+- New starting point: `dsh-auto-permit-v8` 已在 NixOS Vivado 真机链路跑通（344 条单测 + 全仓 13 项质量门禁全绿）；若开启下一轮，可按实际使用体感切入 `vivado-shell -c` 硬门控补强、无脚本短命令的 `cmd-permit` 嵌套白名单，或其他需要容器封装的工具链场景。
