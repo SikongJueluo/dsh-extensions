@@ -331,7 +331,10 @@ export function containerRisk(command: string): string | undefined {
   return undefined
 }
 
-export function isMutableFileDependent(command: string): boolean {
-  if (ENGINE.test(command)) return true
+export function isMutableFileDependent(
+  command: string,
+  matchedWrappers: readonly string[] = [],
+): boolean {
+  if (matchedWrappers.length > 0 || ENGINE.test(command) || /\.tcl\b/iu.test(command)) return true
   return /(?:^|[\s;&|"'=])(?:\.{0,2}\/)?[\w.@+/-]+\.(?:sh|bash)\b/u.test(command)
 }

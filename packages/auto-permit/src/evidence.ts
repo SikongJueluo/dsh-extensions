@@ -16,6 +16,10 @@ export interface Evidence {
 
   workspace?: string
 
+  authorizedWritableRoots?: readonly string[]
+
+  matchedWrappers?: readonly string[]
+
   effectiveCwd?: string
 
   resolvedWorkdir?: string

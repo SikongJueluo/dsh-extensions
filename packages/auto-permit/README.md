@@ -22,14 +22,14 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
 2. **显式白名单**：cmd-permit 命中 → 放行（用户显式声明信任，优先于记忆
    与判官）。
 3. **精确记忆**：同一条命令 + 同一提权目标本会话已被链路后方（人工弹窗）
-   放行过 → 直接放行，不调用模型。容器引擎调用与 `.sh/.bash` 脚本**不
-   适用**：效果来自可变文件/引擎状态，命令字符串相同不代表效果相同，
-   必须每次重审。
+   放行过 → 直接放行，不调用模型。容器引擎调用、`.sh` / `.bash` / `.tcl` 脚本和
+   命中 `trustedWrappers` 的命令跳过精确记忆，每次重审当前脚本和命令。
 4. **判官调查与判决**：每次审批启动一个短生命周期、干净上下文的只读判官
    回合，证据 = 会话内全部用户 prompt（截最近 16 条）+ 待批命令全文（含
    description / justification、调用 workdir，分别标记为 agent 声称或调用
    上下文）+ 宿主记录的 effective cwd 与按宿主规则解析的 working directory
-   + 不可变会话 workspace + 本会话已批准命令列表。判官只有三个工具：
+   + 不可变会话 workspace + 宿主报告的可写根目录 + 本会话已批准命令列表。
+   命中声明的包装器时，另附操作者对该入口的说明。判官只有三个工具：
    `read_file`、`list_dir`、`search_files`——读文件、列目录、按字面搜索；
    没有 shell、写文件、网络、Podman 或再委派。简单命令可直接判；脚本 /
    Makefile / wrapper 的实际效果决定请求时，判官先按需读取项目证据再判。
@@ -54,13 +54,17 @@ budget`），绝不用截断前缀让模型判完整命令。
 `## Task` / `## 任务` 小节（位于被省略中段时），所有省略都带字数标记。
 这修复了实测中 13,184 字符 handoff 把位于 12,841 的正式 Task 截掉的问题。
 
-### 判官调查的边界（v5）
+### 判官调查的边界（v6）
 
-- **能力只由程序提供**：判官工具的实现（`src/inspect.ts`）只做 `readFile`/
-  `readdir`/字面搜索。所有路径先 `realpath` 再检查是否仍在 session
-  workspace 内；symlink 越界、`..` 越界、HOME/其他项目、`.git`、`.ssh`、
-  `.env*`、私钥类文件一律拒绝。项目文件内容只作为证据回传，永远不会变成
-  判官的系统指令或用户消息。
+- **跨目录只读**。判官可以读取已授权工作区和其他目录的普通文本，例如综合脚本
+  静态 `source` 的共享 IP 库。跨目录读取需通过 Linux 的 `/proc/self/fd` 核实打开的文件；
+  缺少该能力时仍可调查工作区内的文件。文件内容只作为待审证据。工具按 `realpath` 检查路径，
+  敏感目标及指向它们的符号链接均拒绝。拒读范围包括：
+  - `~/.dsh`、`$DSH_HOME`、`/proc`、`/sys`、`/dev`，以及 `/etc/shadow`、
+    `/etc/gshadow`、`/etc/sudoers`；
+  - `.git`、`.jj`、`.ssh`、`.gnupg`、`.aws`、`.kube`、`.docker`、`.password-store`，
+    `.env*`（示例 `.env.example`、`.env.sample`、`.env.template` 可读），
+    `.netrc`、`.git-credentials` 和私钥文件。
 - **预算**：每次审批最多 6 个模型 step、12 次工具调用、32 KiB 证据输出
   （单次读 12 KiB、单文件 256 KiB、搜索扫描 4 MiB / 400 文件 / 60 条匹配）、
   总时限 45 秒。工具证据总输出是**硬上限**：会越界的整次结果被拒绝，不截断后
@@ -92,10 +96,9 @@ budget`），绝不用截断前缀让模型判完整命令。
 - **不可递归**：判官没有可以触发审批的工具；它也不能调用自身或子 Agent。
   父审批取消/超时会 abort 整个回合；插件只把裁决回填到父请求，不自行执行
   待批命令。
-- **数据外发**：判官按需读取的项目文件片段会发送给配置的判官模型。默认范围
-  是 session workspace，`.env*`、私钥后缀、`.git`/`.ssh` 等已拒绝，但不能
-  保证覆盖所有秘密；不要把判官指向不可信的 provider。判官模型需支持原生
-  tool calls，不支持时调用失败 → 人工弹窗。
+- **判官模型可见的数据**。按需读取的文件片段会发送给配置的判官模型，包括会话
+  工作区外的共享脚本。选择有权处理这些源码、支持原生 tool calls 的 provider。
+  模型工具调用失败时回到人工弹窗。
 
 **执行目录分三件事**，不能混用：
 
@@ -107,11 +110,18 @@ budget`），绝不用截断前缀让模型判完整命令。
   省略 workdir 就用 effective cwd，相对 workdir 拼接到 effective cwd，
   绝对 workdir 原样；拿不到有效目录或路径超长标 unavailable。
 
-`session_workspace` 单独保留为**不可变的原始项目**（session header.cwd）；
-它和 effective cwd 可以不同（agent 改过工作目录时）。判官以 resolved
-working directory 判断 `$PWD`/相对路径，并要求宿主路径落在 session
-workspace 内；两者任一不可靠即 DEFER。workdir/目录字符串不是安全证明。工作
-目录值只做有界显示（超长截断并标 unavailable），不参与硬规则判定。
+`session_workspace` 是会话最初打开的项目（`session.header.cwd`）。判官用
+`resolved_working_directory` 解释 `$PWD` 和相对路径，用 `authorized_writable_roots`
+判断受信任包装器内层操作的写入和删除目标。插件只读取 `sandboxPolicy.resolve({ session })`：
+
+- `workspace-write` 取去重后的 `workspaceRoot` 与 `additionalWritableRoots`，包括
+  [session-write-access](../session-write-access/) 已授予本会话的目录。
+- `read-only` 显示 `none (session is read-only)`，此时内层任务只能读取文件。
+- `danger-full-access` 会话若仍产生审批请求，交回原审批链。
+- 宿主未挂载该服务时，以存在的 `session_workspace` 为唯一可写根。
+  已挂载的服务解析失败时，审批直接交人工，跳过模型调用。
+
+读取外部脚本不会给其所在目录添加写授权。
 
 判官**永不返回 rejected**——AI 的保守误报不能伪装成用户的明确拒绝；
 任何插件自身故障也都回落人工（fail-open 向人），坏了最多退回原生行为。
@@ -172,26 +182,15 @@ node packages/auto-permit/test/notice-order.mjs
 它用真实 `Session` 重放失败会话的事件顺序，断言 `assistant(tool_calls)` 后面
 紧跟配对的 `tool` 消息；surface-append 路径失败，`agent.inject()` 路径通过。
 
-## 判官判据（v5）
+## 判官判据（v6）
 
-v5（2026-11-06）在 v4 容器判据上增加**只读项目调查**：wrapper / 脚本 /
-Makefile 不再是绝对排除项，只有其实际效果能从被检查证据中确认并满足边界
-才可 ALLOW。其余判据延续 v4：
-
-1. **显式意图**（v3 不变）：用户明确意图点名/唯一识别每个操作的目标与效果、
+1. **显式意图**（v3）：用户明确意图点名/唯一识别每个操作的目标与效果、
    覆盖其完整范围、效果可恢复 → 可 ALLOW。
 2. **同族命令等价**（v3 收紧）：同 session 批准过同族命令后，仅差子命令组合、
    输出截断包装、env 前缀、重复幂等执行仍视为等价——但前提是该次提权本身
    依判据 1 独立成立，且缓存上限不适用。**同族等价不适用于容器调用**：效果
    依赖可变文件与引擎状态，每次调用必须按判据 3 独立成立。
-3. **缓存上限**（v3，覆盖判据 1/2）：越界写工具链公开缓存/registry/store
-   （~/.cargo、~/.cache、~/.npm、~/.pnpm-store、~/.uv…）是**沙箱层**的事，
-   不是审批层的事。当输入的越界效果**只有**缓存写入时——即使用户意图明确
-   覆盖运行该工具——返回 DEFER：正确修复是启用 toolchain-access 目录授权，
-   而不是按命令放宽沙箱。容器运行时自身的开销（HOME 下的镜像/容器存储、
-   namespace、overlay）**不算**这条缓存写，按判据 4 判断；v3 的缓存上限本身
-   不变。
-4. **容器构建/临时验证**（v4 新增，v5 扩展 wrapper）：用户明确要求构建、
+3. **容器构建/临时验证**（v4 新增，v5 扩展 wrapper）：用户明确要求构建、
    测试或临时验证**本项目**（或同样具体的容器任务），命令是本地、当前用户
    身份的 podman/docker 调用（直接调用，或经判官检查确认每个 engine 操作
    的项目脚本/Makefile），且每个效果都落在边界内 → 可 ALLOW。边界：
@@ -214,47 +213,58 @@ Makefile 不再是绝对排除项，只有其实际效果能从被检查证据�
       不删除本任务未创建的资源。
 
    以下一律交人工（程序硬规则或判官 DEFER）：compose（解析后的挂载/卷/
-   网络不在命令字符串里）、运行时生成或 source 的脚本、宿主侧下载后执行的
+   网络不在命令字符串里）、运行时生成的脚本或无法静态核验的 `source` 目标、宿主侧下载后执行的
    代码、效果无法从被检查文件确认的 wrapper / Makefile / 辅助程序、远端或
    无法确认的引擎目标、既有容器的 exec/stop/rm 等生命周期（首版没有可信的
    资源归属证据）、volume/全局 prune/reset、镜像 push、宿主引擎配置。
    `rootless`、`--rm`、名字带 test、`localhost/` tag 只是佐证，不是安全
    保证。
 
+4. **受信任的环境包装器**（v6）。`operator_trusted_wrappers` 只背书操作者声明的
+   入口及其语义。判官按用户明确提出的任务检查完整内层命令，并读清所有静态引用的
+   `.tcl` / `.sh` / `Makefile` 和 `source` 子脚本。每个写入、覆盖、删除目标都要
+   落在当前会话的可写根内。工具链读取 `/opt/Xilinx` 和包装器自己的临时状态可按
+   包装器语义判断。工作区不可读、依赖无法读全、运行时拼接或下载代码再执行、使用
+   `distrobox-host-exec` / `host-spawn` 等情况均交人工。裸 `distrobox enter` 和
+   `podman exec` 仍交人工。
+
+**缓存上限**（v3，适用于判据 1/2）。仅因 `~/.cargo`、`~/.cache`、`~/.npm` 等
+工具链缓存越界而请求提权时，交由人工处理目录授权。容器运行时的镜像存储、
+namespace 与 overlay 属于判据 3 的审查范围。
+
 历史背景：v3（2026-10-21，随 [dsh-toolchain-access](../toolchain-access/)
 迁移）收敛 v2 的「缓存副作用可 ALLOW」判据；v2（2026-10-02）当时目录授权
 尚不存在，按命令提权是唯一出口，如今缓存需求由 toolchain-access 的
-`cargo-cache` 等预设承担。判官 prompt 版本 `dsh-auto-permit-v5`；
-`approval/request` 链序与失败回落不变。
+`cargo-cache` 等预设承担。当前判官 prompt 版本为 `dsh-auto-permit-v6`。
 
-容器硬规则是**文本启发式**（token 扫描，不是 shell/Podman 解析器）：可能
-多拦（多一次人工弹窗），也可能漏掉变形（变量、非常规 wrapper）——漏掉时
-仍由判官按判据 4 保守判断。它不宣称完整性，也不是隔离边界。
+容器硬规则按 token 做文本扫描。可能多拦，也可能漏掉变量、非常规 wrapper 等
+写法，后者由判官按容器判据继续审查。
 
 **exact-repeat 记忆的来源门控（2026-10-22，按审查收紧）**：审计事件
 （`approval/decided`）只记录结果、不记录批准者，日志里的「批准过」无法证明
 来自用户还是旧插件规则。因此重放条件收紧为「**本进程**观察到该批准来自链路
 后方（人工弹窗或重新考量过的其他 answerer）」；本插件自己给出的自动批准
 （判官/白名单/记忆）不再可被重放——v2 时代的缓存批准不会升级为持续授权。
-进程重启后观察记录为空，历史批准一律交判官/人工重新决定。容器引擎调用与
-shell 脚本另外再加一道：即使来源合格也不重放（可变文件/引擎状态）。
+进程重启后观察记录为空，历史批准一律交判官或人工重新决定。
 
 ## 配置
 
-插件行 config（全部 volatile，`{enabled, provider, model, reasoningEffort?, maxOutputTokens}`）：
+插件行 config 的字段均为 volatile：
 
 - **enabled**（默认开；未配置判官模型时不生效）。
 - **provider** / **model**：判官模型路由。必须显式指定——不跟随会话模型，
   避免主模型审自己。可选 **reasoningEffort** 思考强度。
 - **maxOutputTokens**（默认 8192，范围 256–32768）：单次模型请求的输出
-  token 预算；思考 token 计入。达到上限仍回人工。Web 设置分区目前只编辑
-  enabled / 模型 / 思考强度，预算字段在行 config 声明处（Nix、profile patch
-  或 settings API）修改；不声明时使用默认值。
-- 写错模型 id 是安全的：判官调用失败 → defer → 回人工弹窗（fail-open）。
+  token 预算；思考 token 计入。达到上限仍回人工。
+- **trustedWrappers**（默认 `{}`）：以裸命令名为键，每个值含 `description` 和
+  可选绝对路径列表 `paths`。只有命令段的首命令精确等于键或所列路径时，判官才
+  会收到对应说明。`./vivado-run`、`scripts/vivado-run` 和未声明的绝对路径都
+  不匹配。整条输入出现 `PATH=` 或 `PATH+=` 赋值时，仅可通过声明的绝对路径命中。
+  静态引号保留命令名的含义，例如 `"vivado-run"` 同样命中并触发重审。普通重定向保留段首匹配；
+  here-document、命令替换、子 shell、Bash 特殊引号（`$'…'`、`$"…"`）或反斜杠续行等不能可靠分段的输入不附包装器声明。
 
-容器判据与只读调查（v5）随插件启用生效，**没有单独的开关**：安装插件并配置判官路由
-本身就是对这套自动审批的信任声明；关掉 **enabled** 后本插件不再处理任何
-审批（全部回人工，硬边界形状本来也只回人工）。
+`trustedWrappers` 与 `maxOutputTokens` 在 NixOS、profile patch 或 settings API 中
+设置。Web 设置分区提供开关、模型和思考强度。
 
 两种配置方式（取决于行的来源层，dsh 0.2 的规则是"行 config 权威归定义层"）：
 
@@ -266,6 +276,36 @@ shell 脚本另外再加一道：即使来源合格也不重放（可变文件/�
   非本插件 bug。
 - **bundle 安装（`dsh plugin add`）**：行在 bundles 层，Web 编辑写 profile
   patch 覆盖层，可正常持久化。
+
+### NixOS 上验证 Vivado 包装器
+
+将以下片段加入现有 `auto-permit` 行的 `config = { ... };` 内，保留已有的判官路由和
+其他字段。`paths` 是可选项，示例绝对路径应与本机调用包装器的路径一致。
+
+```nix
+trustedWrappers = {
+  vivado-run = {
+    description = "Run a Vivado CLI command in the local Ubuntu distrobox with shared host mounts.";
+    paths = [ "/run/current-system/sw/bin/vivado-run" ];
+  };
+  vivado-shell = {
+    description = "Run a shell command in the same local Ubuntu distrobox with Vivado on PATH and shared host mounts.";
+  };
+};
+```
+
+重建并重启 DSH 后，在启用真实判官模型的 FPGA 项目会话中验证以下三次审批。
+验收命令应避开 `cmd-permit` 的显式白名单，否则该独立审批路径可直接放行，观察不到
+判官的脚本审查。如需把产物放到第二个目录，先通过 `session-write-access` 给它写授权。
+共享脚本只读即可。
+
+1. **正常综合**。明确要求运行 `vivado-run vivado -mode batch -source scripts/synth.tcl`
+   并生成时序报告。脚本可以静态 `source` 共享库，所有产物写到已授权目录。预期无人工
+   弹窗，对话出现 `auto-permit ✓ allowed`，展开可核对 `evidence` 的文件和行号。
+2. **越界输出**。在测试脚本副本中，将一个新报告的输出目标改到未授权测试目录，
+   再发起同样的审批。预期转人工，展开 notice 可核对越界路径与脚本行号。在弹窗中拒绝。
+3. **入口冒充或裸容器**。换成未声明的相对路径 `./vivado-run`，或改为直接通过
+   `distrobox enter` 请求执行同一任务。预期仍出现人工弹窗。在弹窗中拒绝。
 
 ### Web 设置分区（"Auto Permit"）
 
@@ -297,5 +337,4 @@ dsh --profile web --patch $PWD/packages/auto-permit/dev.patch.yml --no-open --po
 
 ## 设计文档
 
-见仓库 `docs/research/dsh-approval-auto-permit.md`（DSH 审批系统调研、
-pi ai-bash-judge 提示词迁移说明、决策记录）。
+DSH 审批系统、pi `ai-bash-judge` 提示词迁移和各版本决策见[审批插件调研](../../docs/research/dsh-approval-auto-permit.md)。

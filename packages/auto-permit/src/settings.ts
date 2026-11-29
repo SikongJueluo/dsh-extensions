@@ -1,5 +1,7 @@
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
+import { TrustedWrappersSchema } from './wrappers.js'
+import type { TrustedWrappers } from './wrappers.js'
 
 export const JUDGE_OUTPUT_TOKENS = {
   default: 8192,
@@ -17,6 +19,8 @@ export interface AutoPermitSettings {
   reasoningEffort?: string
 
   maxOutputTokens?: number
+
+  trustedWrappers?: TrustedWrappers
 }
 
 export interface Config {
@@ -25,6 +29,7 @@ export interface Config {
   model: Volatile<string>
   reasoningEffort?: Volatile<string | undefined>
   maxOutputTokens: Volatile<number>
+  trustedWrappers: Volatile<TrustedWrappers>
 }
 
 export const Config = Schema.object({
@@ -53,6 +58,7 @@ export const Config = Schema.object({
     .description(
       'Output-token budget for each judge model request. Reasoning tokens count toward it.',
     ),
+  trustedWrappers: TrustedWrappersSchema,
 })
 
 export function registerSettings(_ctx: Context, config: Config): () => AutoPermitSettings {
@@ -62,6 +68,7 @@ export function registerSettings(_ctx: Context, config: Config): () => AutoPermi
     model: config.model.get(),
     reasoningEffort: config.reasoningEffort?.get(),
     maxOutputTokens: config.maxOutputTokens.get(),
+    trustedWrappers: config.trustedWrappers.get(),
   })
 }
 

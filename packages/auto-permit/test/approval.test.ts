@@ -1,19 +1,22 @@
-import { afterAll, describe, expect, it } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { afterAll, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Context, Volatile, VolatileSnapshot } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
-import { apply } from '../src/index.js'
+import { apply, Config } from '../src/index.js'
 import { MAX_COMMAND_CHARS } from '../src/evidence.js'
-import { JUDGE_OUTPUT_TOKENS } from '../src/settings.js'
 
-const vol = <T>(value: T): Volatile<T> => ({ get: () => value as VolatileSnapshot<T> })
+const WRAPPERS = { 'vivado-run': { description: 'Local Vivado toolchain entry' } }
 
-const WORKSPACE = mkdtempSync(join(tmpdir(), 'dsh-auto-permit-approval-'))
+const PROJECTS = mkdtempSync(join(tmpdir(), 'dsh-auto-permit-approval-'))
+const WORKSPACE = join(PROJECTS, 'projA')
+const EXTRA_ROOT = join(PROJECTS, 'projB')
+const LIBRARY = join(PROJECTS, 'projC')
+for (const directory of [WORKSPACE, EXTRA_ROOT, LIBRARY]) mkdirSync(directory)
 
 afterAll(() => {
-  rmSync(WORKSPACE, { recursive: true, force: true })
+  rmSync(PROJECTS, { recursive: true, force: true })
 })
 
 interface Fixture {
@@ -35,7 +38,14 @@ interface Fixture {
 
 function makeFixture(
   cmdPermit?: unknown,
-  options: { verdicts?: string[]; workspace?: string; workingDirectory?: string } = {},
+  options: {
+    verdicts?: string[]
+    readFiles?: string[]
+    trustedWrappers?: typeof WRAPPERS
+    workspace?: string
+    workingDirectory?: string
+    sandboxPolicy?: { resolve(request: { session: { id: string } }): unknown }
+  } = {},
 ): Fixture {
   const listeners: {
     type: string
@@ -60,6 +70,7 @@ function makeFixture(
     logger: { info: () => {}, warn: () => {} },
     get: (name: string) => {
       if (name === 'cmdPermit') return cmdPermit
+      if (name === 'sandboxPolicy') return options.sandboxPolicy
       if (name === 'workingDirectory' && options.workingDirectory !== undefined) {
         return { get: () => options.workingDirectory }
       }
@@ -72,19 +83,33 @@ function makeFixture(
     llm: {
       stream: (request: unknown) => {
         llmCalls.push(request)
-        const verdict = verdictQueue.shift()
+        const path = options.readFiles?.[llmCalls.length - 1]
         return (async function* () {
+          if (path !== undefined) {
+            yield {
+              type: 'tool-call-delta',
+              index: 0,
+              id: `read-${llmCalls.length}`,
+              name: 'read_file',
+              argumentsDelta: JSON.stringify({ path }),
+            }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          const verdict = verdictQueue.shift()
           if (verdict !== undefined) yield { type: 'text-delta', index: 0, text: verdict }
         })()
       },
     },
   }
-  apply(ctx as unknown as Context, {
-    enabled: vol(true),
-    provider: vol('test-provider'),
-    model: vol('test-model'),
-    maxOutputTokens: vol(JUDGE_OUTPUT_TOKENS.default),
-  })
+  apply(
+    ctx as unknown as Context,
+    Config({
+      provider: 'test-provider',
+      model: 'test-model',
+      trustedWrappers: options.trustedWrappers,
+    }),
+  )
   const answer = (
     callId: string,
     toolName = 'bash',
@@ -333,6 +358,8 @@ describe('auto-permit answerer over PTC evidence', () => {
     expect(text).toContain(`effective_cwd (recorded current working directory): "${WORKSPACE}"`)
     expect(text).toContain(`resolved_working_directory (host resolution): "${WORKSPACE}"`)
     expect(text).toContain(`session_workspace (immutable original project): "${WORKSPACE}"`)
+    expect(text).toMatch(/authorized_writable_roots[^\n]*:\n\s*- /u)
+    expect(text.split('authorized_writable_roots')[1]).toContain(JSON.stringify(WORKSPACE))
   })
 
   it('falls back without a notice on malformed PTC evidence', async () => {
@@ -350,6 +377,138 @@ describe('auto-permit answerer over PTC evidence', () => {
     const { fellThrough } = await fixture.answer('root:ptc:1', 'read')
     expect(fellThrough).toBe(true)
     expect(fixture.injected).toEqual([])
+    expect(fixture.llmCalls).toHaveLength(0)
+  })
+})
+
+describe('trusted wrapper approval', () => {
+  it.each([
+    'vivado-run vivado -version',
+    'vivado-run vivado -source synth.tcl',
+    'vivado -source synth.tcl',
+    'vivado -source "综合.tcl"',
+  ])('re-judges a human-approved repeat of %s', async (command) => {
+    const fixture = makeFixture(undefined, { workspace: WORKSPACE, trustedWrappers: WRAPPERS })
+    await chainApprove(fixture, 'first', command)
+    directBash(fixture, 'repeat', { command, sandbox_permissions: 'danger-full-access' })
+    expect(await fixture.answer('repeat')).toEqual({ outcome: 'rejected', fellThrough: true })
+    expect(fixture.llmCalls).toHaveLength(2)
+  })
+
+  it('defers a declared wrapper without a readable workspace before calling the model', async () => {
+    const fixture = makeFixture(undefined, {
+      workspace: join(WORKSPACE, 'missing'),
+      trustedWrappers: WRAPPERS,
+      verdicts: ['VERDICT: allow'],
+    })
+    directBash(fixture, 'no-workspace', { command: 'vivado-run vivado -version' })
+    expect(await fixture.answer('no-workspace')).toEqual({ outcome: 'rejected', fellThrough: true })
+    expect(fixture.llmCalls).toHaveLength(0)
+    expect(fixture.injected[0]?.content?.[0]?.text).toContain('evidence-unavailable')
+  })
+
+  it.each(['vivado-run rm -rf ~', 'vivado-run podman exec other bash'])(
+    'defers %s before consulting the judge or an allowlist',
+    async (command) => {
+      const claim = vi.fn(() => ({ via: 'vivado-run' }))
+      const fixture = makeFixture(
+        { isHighRisk: () => false, claim },
+        { workspace: WORKSPACE, trustedWrappers: WRAPPERS },
+      )
+      directBash(fixture, 'unsafe', { command })
+      expect(await fixture.answer('unsafe')).toEqual({ outcome: 'rejected', fellThrough: true })
+      expect(fixture.llmCalls).toHaveLength(0)
+      expect(claim).not.toHaveBeenCalled()
+    },
+  )
+})
+
+describe('session write grants', () => {
+  it.each(['workspace-write', 'read-only'])(
+    'sends the current %s grants to the judge and inspects the script',
+    async (mode) => {
+      const resolve = vi.fn((_request: { session: { id: string } }) => ({
+        mode,
+        workspaceRoot: WORKSPACE,
+        additionalWritableRoots: [WORKSPACE, EXTRA_ROOT],
+      }))
+      const common = join(EXTRA_ROOT, 'common.tcl')
+      const library = join(LIBRARY, 'readonly-lib.tcl')
+      writeFileSync(
+        join(WORKSPACE, 'synth.tcl'),
+        `source {${common}}\nsource {${library}}\nputs "synth complete"`,
+      )
+      writeFileSync(common, 'puts "common loaded"')
+      writeFileSync(library, 'puts "library loaded"')
+      const fixture = makeFixture(undefined, {
+        workspace: WORKSPACE,
+        trustedWrappers: WRAPPERS,
+        sandboxPolicy: { resolve },
+        readFiles: ['synth.tcl', common, library],
+        verdicts: ['VERDICT: allow\nREASON: read-only synthesis check\nEVIDENCE: synth.tcl:1-3'],
+      })
+      fixture.events.push({
+        type: 'user/message',
+        data: {
+          source: { kind: 'user' },
+          content: [
+            { type: 'text', text: 'Run the Vivado check in synth.tcl with its shared libraries.' },
+          ],
+        },
+      })
+      directBash(fixture, 'synth', { command: 'vivado-run vivado -source synth.tcl' })
+      expect(await fixture.answer('synth')).toEqual({ outcome: 'allowed-once', fellThrough: false })
+      expect(resolve.mock.calls[0]?.[0]).toMatchObject({ session: { id: 'sess-1' } })
+      expect(Object.keys(resolve.mock.calls[0]?.[0] ?? {})).toEqual(['session'])
+      const text = fixture.llmCalls[0]?.messages[0]?.content[0]?.text ?? ''
+      expect(text).toContain('operator_trusted_wrappers')
+      expect(text).toContain('Local Vivado toolchain entry')
+      const grants =
+        text
+          .split('authorized_writable_roots (host sandbox policy):')[1]
+          ?.split('evidence_tools:')[0] ?? ''
+      if (mode === 'workspace-write') {
+        expect(grants.split(JSON.stringify(WORKSPACE))).toHaveLength(2)
+        expect(grants).toContain(JSON.stringify(EXTRA_ROOT))
+      } else {
+        expect(grants).toContain('none (session is read-only)')
+        expect(grants).not.toContain(EXTRA_ROOT)
+      }
+      expect(grants).not.toContain(LIBRARY)
+      const toolOutput = fixture.llmCalls
+        .at(-1)
+        ?.messages.flatMap((message) => message.content.map((block) => block.text))
+        .join('\n')
+      expect(toolOutput).toContain('3: puts "synth complete"')
+      expect(toolOutput).toContain('1: puts "common loaded"')
+      expect(toolOutput).toContain('1: puts "library loaded"')
+      expect(fixture.injected[0]?.content?.[0]?.text).toContain('evidence: synth.tcl:1-3')
+    },
+  )
+
+  it('hands an approval in an unbounded session back to the chain', async () => {
+    const fixture = makeFixture(undefined, {
+      workspace: WORKSPACE,
+      sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: WORKSPACE }) },
+      verdicts: ['VERDICT: allow'],
+    })
+    directBash(fixture, 'unbounded', { command: 'vivado -version' })
+    expect(await fixture.answer('unbounded')).toEqual({ outcome: 'rejected', fellThrough: true })
+    expect(fixture.llmCalls).toHaveLength(0)
+  })
+
+  it('defers without consulting the model when the session policy cannot resolve', async () => {
+    const fixture = makeFixture(undefined, {
+      workspace: WORKSPACE,
+      sandboxPolicy: {
+        resolve: () => {
+          throw new Error('missing write-access group')
+        },
+      },
+      verdicts: ['VERDICT: allow'],
+    })
+    directBash(fixture, 'policy', { command: 'vivado -version' })
+    expect(await fixture.answer('policy')).toEqual({ outcome: 'rejected', fellThrough: true })
     expect(fixture.llmCalls).toHaveLength(0)
   })
 })
@@ -509,6 +668,9 @@ describe('container boundary', () => {
     )
     expect(text).toContain('resolved_working_directory (host resolution): "/home/u/other-project"')
     expect(text).toContain(`session_workspace (immutable original project): "${WORKSPACE}"`)
+    expect(text).toContain(
+      `authorized_writable_roots (session workspace):\n  - "${WORKSPACE}"\nevidence_tools:`,
+    )
   })
 
   it('joins a PTC relative workdir to the effective cwd like the host', async () => {

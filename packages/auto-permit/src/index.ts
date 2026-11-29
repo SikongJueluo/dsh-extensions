@@ -7,6 +7,7 @@ import { collectEvidence } from './evidence.js'
 import { containerRisk, isMutableFileDependent } from './container.js'
 import { errorTag, warnQuietly } from './diagnostics.js'
 import { isHighRisk } from './rules.js'
+import { matchTrustedWrappers } from './wrappers.js'
 import { judge } from './judge.js'
 import { buildNoticeMessage } from './notice.js'
 import type { NoticeDetail, NoticeOutcome } from './notice.js'
@@ -100,6 +101,33 @@ function workingDirectoryOf(value: unknown, session: Session): string | undefine
   return value.get(session)
 }
 
+interface SandboxPolicyLike {
+  resolve(request: { session: Session }): {
+    mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+    workspaceRoot: string
+    additionalWritableRoots?: readonly string[]
+  }
+}
+
+function isSandboxPolicyLike(value: unknown): value is SandboxPolicyLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'resolve' in value &&
+    typeof value.resolve === 'function'
+  )
+}
+
+function authorizedWritableRoots(value: unknown, session: Session): readonly string[] | undefined {
+  if (value === undefined || value === null) return undefined
+  if (!isSandboxPolicyLike(value)) throw new TypeError('sandboxPolicy.resolve is not a function')
+  const policy = value.resolve({ session })
+  if (policy.mode === 'read-only') return []
+  if (policy.mode !== 'workspace-write')
+    throw new Error(`sandbox policy has no bounded write scope: ${policy.mode}`)
+  return [...new Set([policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])])]
+}
+
 function notify(
   logger: Pick<Logger, 'warn'>,
   agent: NoticeAgent,
@@ -169,6 +197,11 @@ export function apply(ctx: Context, config: RowConfig): void {
           return await rest()
         }
 
+        evidence.authorizedWritableRoots = authorizedWritableRoots(
+          ctx.get('sandboxPolicy'),
+          session,
+        )
+
         const claim = cmdPermit?.claim(
           evidence.call.command,
           evidence.call.sandboxPermissions ?? '',
@@ -180,12 +213,17 @@ export function apply(ctx: Context, config: RowConfig): void {
           return 'allowed-once'
         }
 
+        evidence.matchedWrappers = matchTrustedWrappers(
+          evidence.call.command,
+          settings.trustedWrappers ?? {},
+        )
         const replayable = evidence.exactRepeatSources.some(
           (priorCallId) =>
             chainApproved.has(keyOf(session.id, priorCallId)) &&
             !selfAllowed.has(keyOf(session.id, priorCallId)),
         )
-        const mutableRepeat = replayable && isMutableFileDependent(evidence.call.command)
+        const mutableRepeat =
+          replayable && isMutableFileDependent(evidence.call.command, evidence.matchedWrappers)
         if (mutableRepeat) {
           ctx.logger.info('auto-permit: repeat re-judged (mutable-file dependent): %s', command)
         }

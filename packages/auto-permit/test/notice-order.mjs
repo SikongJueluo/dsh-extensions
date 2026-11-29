@@ -1,6 +1,6 @@
 import { createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 import { Session } from '@deepseek-ai/dsh-session'
-import { apply } from '../lib/index.js'
+import { apply, Config } from '../lib/index.js'
 
 const CALL_ID = 'call_00_demo'
 const SESSION_ID = 'session-notice-order'
@@ -82,18 +82,6 @@ function makeContext(sessions) {
   return { ctx, listeners }
 }
 
-const cell = (v) => ({ get: () => v })
-
-function makeConfig() {
-  return {
-    enabled: cell(true),
-    provider: cell('deepseek-official'),
-    model: cell('deepseek-flash'),
-    reasoningEffort: cell('high'),
-    maxOutputTokens: cell(8192),
-  }
-}
-
 async function fireApproval(listeners, session, agent) {
   const listener = listeners.get('approval/request')
   if (listener === undefined)
@@ -135,7 +123,7 @@ async function roundTrip({ deliver }) {
   const realGet = ctx.get
   ctx.get = (name) => (name === 'cmdPermit' ? allowed : realGet(name))
 
-  apply(ctx, makeConfig())
+  apply(ctx, Config({ provider: 'deepseek-official', model: 'deepseek-flash' }))
   const outcome = await fireApproval(listeners, session, agent)
   if (outcome !== 'allowed-once') throw new Error(`unexpected outcome: ${String(outcome)}`)
 

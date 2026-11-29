@@ -8,6 +8,9 @@
 > 拿到；审批 AI 的模型调用走 `ctx.llm.stream` 一次性调用（有 `dsh-session-title-llm`
 > 这个官方先例）。推荐做成新 bundle `dsh-auto-permit`。
 
+本文按版本保留早期调研与设计决策。当前 `dsh-auto-permit-v6` 的包装器信任边界、
+写入授权来源与跨目录读取见[第 11 节](#v6-wrapper-inspection)。
+
 - 调研对象：DSH `0.1.5-rc.2`（本机 nix store 安装）+ `pi-extensions` 旧实现
   （`packages/pi-permission-ai-judge`，内部名 `ai-bash-judge`）。
 - 源码基路径（下称 `$DSH`）：
@@ -234,7 +237,8 @@ pi 版没有的东西（本次要新增）：**记忆/去重**——pi 每条命
 ```
 packages/auto-permit/
   src/index.ts      apply：注册 settings + approval/request answerer（prepend）
-  src/settings.ts   auto-permit namespace（enabled/provider/model/reasoningEffort）
+  src/settings.ts   插件行 volatile 配置、判官路由及包装器声明
+  src/wrappers.ts   声明包装器匹配与证据格式化
   src/evidence.ts   session log fold：tool/call 反查、user/message、审批历史、精确记忆
   src/rules.ts      不可逆硬规则（命中交人工，不过模型）
   src/container.ts  容器边界扫描 + 可变文件依赖判断（与 cmd-permit 共享）
@@ -252,9 +256,9 @@ approval/request (req, next):
   3. 高风险形状命中（rm 删除边界 / git clean -xfd / reset --hard / push --force
      / sudo / curl|sh…）∪ 容器边界 → next()          （不过模型，交人工）
   4. cmd-permit 显式白名单命中 → 'allowed-once'（零模型调用）
-  5. 精确记忆命中（同命令 + 同提权目标已 allowed 且来源合格）→ 'allowed-once'
+  5. 精确记忆命中且来源合格、调用不依赖可变文件或引擎状态 → 'allowed-once'
   6. 只读判官回合（最多 6 step / 12 次工具调用 / 32 KiB 证据 / 45s）：
-     简单命令直接判；脚本等按需 read_file/list_dir/search_files 取证；
+     简单命令直接判；受信任包装器按当前写授权审查内层命令、引用脚本及静态依赖；
      ALLOW → 'allowed-once'
      policy defer / budget / timeout / canceled / provider-error /
      invalid-response / empty-response / evidence-unavailable /
@@ -563,3 +567,28 @@ v5 没有把"脚本内容"预先塞进一次请求，而是把判官升级成**�
 仍未做：compose 解析、持久卷/容器归属投影、USB 设备任务放行、宿主 Agent
 factory 集成、真实模型行为校准。真实模型测试会发送项目文件片段并产生费用，
 尚未执行；当前验证为 fixture/mock + 真实日志命令的离线分类。
+
+<a id="v6-wrapper-inspection"></a>
+
+## 11. 受信任的 NixOS 包装器与多工作区脚本审查（v6，2026-11-29）
+
+Vivado 在 NixOS 上可以由宿主包装器送入本地 Ubuntu distrobox 运行。综合是否会越界
+写文件取决于内层命令、Tcl 脚本及其加载的子脚本。即使两次命令字符串相同，这些文件
+也可能已经更改。v6 将环境入口的声明、文件证据和宿主写入授权分别交给其来源提供。
+
+- **操作者声明入口。** `trustedWrappers` 默认为 `{}`。命令段首精确命中裸名称或声明的
+  绝对路径时，`operator_trusted_wrappers` 才携带对应说明。相对路径、其他绝对路径以及
+  带 `PATH=` 赋值时的裸名称均无此证据。命中包装器及 `.tcl` 后缀命令禁用精确记忆。
+- **宿主提供写边界。** `sandboxPolicy.resolve({ session })` 给出本次策略。
+  `workspace-write` 传递去重后的主工作区和所有额外可写根，`read-only` 传递空集。
+  `danger-full-access` 会话的审批交回原链路。服务缺席时回退到会话初始工作区，
+  已挂载服务解析失败则直接转人工。
+- **判官读取实际依赖。** 判官可只读检查跨目录普通文本。凭据、VCS 与 DSH 私有目录、
+  `/proc`、`/sys`、`/dev` 及系统认证文件均受拒读规则保护，符号链接目标同样受检。
+  工作区外文件沿用 v5 预算及放行前的 `realpath` 与 SHA-256 复核。
+- **每次按现状裁决。** 判据 (4) 要求用户意图覆盖任务，内层命令与所有静态引用的脚本
+  可完整核验，写入和删除目标全部位于当前可写根内。只读模式下只能读取。容器逃逸、
+  动态生成或下载后执行的代码、不可核验的脚本均交人工。裸容器命令仍受原容器边界约束。
+
+[包装器 Nix 配置和真实模型手工验收](../../packages/auto-permit/README.md#nixos-上验证-vivado-包装器) ·
+[完整合约与自动验收用例](../plan/20261129-auto-permit-script-inspection/1-trusted-wrappers-and-multi-workspace-judge.md)
