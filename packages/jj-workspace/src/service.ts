@@ -17,12 +17,14 @@ import {
 import { FsError } from '@deepseek-ai/dsh-fs'
 import { workspaceWritableRoots, type SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import z from '@deepseek-ai/schemastery'
 import { join } from 'node:path'
 import { registerChannel, type JjStatus } from './channel.js'
+import { forgeRequestProjection, type ForgeRequestState } from './forge-request.js'
 import {
   createJjWorkspace,
   findVcsRoot,
@@ -35,6 +37,7 @@ import {
   serializeTaskRecord,
   TASK_RECORD_FILE,
   taskRecordPath,
+  validateWorkspaceName,
   type BookmarkInfo,
   type CreatedJjWorkspace,
   type JjTaskOrigin,
@@ -129,7 +132,15 @@ export type CreateWorkspaceRequest = CreateWorktreeRequest & { origin?: JjTaskOr
 
 /** The jj-workspace provider: one `worktrees` service with a Git delegate on an isolated realm. */
 export default class JjWorktreeService extends Service {
-  static inject = ['workingDirectory', 'fs', 'subprocess', 'sandbox', 'sandboxPolicy', 'sessions']
+  static inject = [
+    'workingDirectory',
+    'fs',
+    'subprocess',
+    'sandbox',
+    'sandboxPolicy',
+    'sessions',
+    'sessionProjections',
+  ]
   static Config = Config
 
   readonly config: Config
@@ -137,6 +148,7 @@ export default class JjWorktreeService extends Service {
   private readonly lifetime = new AbortController()
   private readonly pending = new Set<Promise<unknown>>()
   private readonly snapshots: WorkerSnapshotter
+  private forgeRequests!: ProjectionHandle<ForgeRequestState>
 
   constructor(ctx: Context, config: Config) {
     super(ctx, 'worktrees')
@@ -153,6 +165,10 @@ export default class JjWorktreeService extends Service {
     )
     if (config.statusChannel) registerChannel(ctx, this)
     this.watchWorkerWrites()
+  }
+
+  protected async [Service.init](): Promise<void> {
+    this.forgeRequests = await this.ctx.sessionProjections.register(forgeRequestProjection)
   }
 
   /** Create a workspace and enter it: a jj workspace plus a same-name task bookmark when the Session is in a jj repository, otherwise the stock Git worktree. Existing names or paths fail; a failed jj attempt retains what it already created and reports the paths. */
@@ -327,19 +343,45 @@ export default class JjWorktreeService extends Service {
     }
   }
 
-  private async readRecords(projectRoot: string): Promise<JjTaskRecord[]> {
+  private async readRecords(projectRoot: string, signal?: AbortSignal): Promise<JjTaskRecord[]> {
     const target = await this.ctx.fs.resolve(
       taskRecordPath(projectRoot, this.config.workspaceDirectory),
-      {
-        cwd: projectRoot,
-      },
+      { cwd: projectRoot, signal },
     )
     try {
-      return parseTaskRecords(await this.ctx.fs.readText(target))
+      return parseTaskRecords(await this.ctx.fs.readText(target, signal))
     } catch (error) {
       if (error instanceof FsError && error.code === 'FS_NOT_FOUND') return []
       throw error
     }
+  }
+
+  private async findForgeTask(
+    host: JjWorkspaceHost,
+    cwd: string,
+    sessionId: SessionId,
+    requestSeq: number,
+    signal: AbortSignal,
+  ): Promise<JjTaskRecord | undefined> {
+    const directory = this.ctx.fs.processPath(await this.ctx.fs.resolve(cwd, { signal }))
+    const projectRoot = await projectRootOf(host, directory, signal)
+    const records = await this.readRecords(projectRoot, signal)
+    const record = records.find(
+      (task) => task.sessionId === sessionId && task.forgeRequestSeq === requestSeq,
+    )
+    if (!record) return undefined
+    const workspaces = await listWorkspaces(host, projectRoot, signal)
+    if (
+      record.projectRoot !== projectRoot ||
+      validateWorkspaceName(record.workspace) !== undefined ||
+      record.path !== join(projectRoot, this.config.workspaceDirectory, record.workspace) ||
+      !(await this.workspaceMatches(record, workspaces, signal))
+    ) {
+      throw new Error(
+        `Recorded jj workspace ${record.workspace} is missing or no longer matches ${record.path}`,
+      )
+    }
+    return record
   }
 
   private async createJj(
@@ -349,9 +391,18 @@ export default class JjWorktreeService extends Service {
     signal: AbortSignal,
     onPhase?: (phase: CreateWorktreePhase) => void,
   ): Promise<CreatedWorktree & JjCreatedFields> {
-    const name = request.name ?? generatedWorktreeName(this.config.namePrefix, agent.session.id)
+    const pending =
+      request.origin === 'tool' ? null : this.forgeRequests.stateOf(agent.session).request
+    const seq =
+      pending !== null && pending.from === (request.from ?? null) ? pending.seq : undefined
     const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
-    const created = await createJjWorkspace(this.hostFor(policy), {
+    const host = this.hostFor(policy)
+    if (seq !== undefined) {
+      const existing = await this.findForgeTask(host, cwd, agent.session.id, seq, signal)
+      if (existing !== undefined) return this.enterTask(agent, existing, signal)
+    }
+    const name = request.name ?? generatedWorktreeName(this.config.namePrefix, agent.session.id)
+    const created = await createJjWorkspace(host, {
       cwd,
       name,
       ...(request.from === undefined ? {} : { from: request.from }),
@@ -359,38 +410,45 @@ export default class JjWorktreeService extends Service {
       signal,
       ...(onPhase === undefined ? {} : { onPhase }),
     })
+    const record = jjTaskRecord(created, agent.session.id, request.origin ?? 'ui', seq)
     try {
-      await this.appendRecord(
-        created,
-        jjTaskRecord(created, agent.session.id, request.origin ?? 'ui'),
-        policy,
-        signal,
-      )
+      await this.appendRecord(created, record, policy, signal)
     } catch (error) {
       throw new Error(
         `jj workspace ${created.workspace} and bookmark ${created.bookmark} were created at ${created.path}, but their task record could not be written. ${messageOf(error)}`,
         { cause: error },
       )
     }
-    let path: string
-    try {
-      path = await this.ctx.workingDirectory.set(agent, created.path, signal)
-    } catch (error) {
-      throw new Error(
-        `jj workspace ${created.workspace} and bookmark ${created.bookmark} were created at ${created.path}, but the session directory could not be changed. ${messageOf(error)}`,
-        { cause: error },
-      )
+    return this.enterTask(agent, record, signal)
+  }
+
+  private async enterTask(
+    agent: Agent,
+    record: JjTaskRecord,
+    signal: AbortSignal,
+  ): Promise<CreatedWorktree & JjCreatedFields> {
+    signal.throwIfAborted()
+    let path = this.ctx.workingDirectory.get(agent.session)
+    if (path !== record.path) {
+      try {
+        path = await this.ctx.workingDirectory.set(agent, record.path, signal)
+      } catch (error) {
+        throw new Error(
+          `jj workspace ${record.workspace} and bookmark ${record.bookmark} were created at ${record.path}, but the session directory could not be changed. ${messageOf(error)}`,
+          { cause: error },
+        )
+      }
     }
     return {
       path,
-      branch: created.bookmark,
-      baseCommit: created.baseCommit,
-      repositoryRoot: created.repositoryRoot,
+      branch: record.bookmark,
+      baseCommit: record.baseCommit,
+      repositoryRoot: record.projectRoot,
       vcs: 'jj',
-      workspace: created.workspace,
-      bookmark: created.bookmark,
-      baseChange: created.baseChange,
-      changeId: created.changeId,
+      workspace: record.workspace,
+      bookmark: record.bookmark,
+      baseChange: record.baseChange,
+      changeId: record.changeId,
     }
   }
 

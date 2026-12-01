@@ -12,8 +12,10 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { FsError } from '@deepseek-ai/dsh-fs'
-import { Config, default as JjWorktreeService } from './lib/index.js'
+import { checkForgeStartup } from './test/forge-startup.smoke.mjs'
+import JjWorktreeService from './lib/index.js'
 import { apply as applyTool } from './lib/tool.js'
 
 let failures = 0
@@ -154,16 +156,21 @@ const sandboxPolicy = {
 const session = Session.create(SessionId('session-1'))
 const sessions = { get: (id) => (id === 'session-1' ? session : undefined) }
 
-const ctx = new Context()
-ctx.provide('workingDirectory', workingDirectory)
-ctx.provide('fs', fsStub)
-ctx.provide('subprocess', subprocess)
-ctx.provide('sandbox', sandbox)
-ctx.provide('sandboxPolicy', sandboxPolicy)
-ctx.provide('sessions', sessions)
+async function mountService() {
+  const ctx = new Context()
+  ctx.provide('workingDirectory', workingDirectory)
+  ctx.provide('fs', fsStub)
+  ctx.provide('subprocess', subprocess)
+  ctx.provide('sandbox', sandbox)
+  ctx.provide('sandboxPolicy', sandboxPolicy)
+  ctx.provide('sessions', sessions)
+  await ctx.plugin(SessionProjectionRegistry)
+  await ctx.plugin(JjWorktreeService, {})
+  return ctx.get('worktrees')
+}
 
-const service = new JjWorktreeService(ctx, Config({}))
-check('provider registers the worktrees service', ctx.get('worktrees') instanceof JjWorktreeService)
+const service = await mountService()
+check('provider registers the worktrees service', service instanceof JjWorktreeService)
 const agent = { session }
 
 const jjRepo = join(root, 'jj-repo')
@@ -390,14 +397,7 @@ check(
   afterRemoval.find((task) => task.workspace === 'task')?.state === 'workspace-missing',
 )
 
-const ctx2 = new Context()
-ctx2.provide('workingDirectory', workingDirectory)
-ctx2.provide('fs', fsStub)
-ctx2.provide('subprocess', subprocess)
-ctx2.provide('sandbox', sandbox)
-ctx2.provide('sandboxPolicy', sandboxPolicy)
-ctx2.provide('sessions', sessions)
-const restarted = new JjWorktreeService(ctx2, Config({}))
+const restarted = await mountService()
 const restartedStates = await restarted.taskStates('session-1')
 check(
   'restart reads the same durable task states',
@@ -406,6 +406,8 @@ check(
     restartedStates.find((task) => task.workspace === 'ui-task')?.state === 'bookmark-missing' &&
     restartedStates.find((task) => task.workspace === 'task')?.state === 'workspace-missing',
 )
+
+await checkForgeStartup({ repo: jjRepo, service, mountService, workingDirectory, toolDefinition })
 
 const gitRepo = join(root, 'git-repo')
 await mkdir(gitRepo)

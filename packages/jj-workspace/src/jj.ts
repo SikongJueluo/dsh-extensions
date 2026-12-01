@@ -34,6 +34,7 @@ export interface JjTaskRecord {
   baseChange: string
   baseCommit: string
   origin: JjTaskOrigin
+  forgeRequestSeq?: number
   createdAt: string
 }
 
@@ -315,7 +316,12 @@ function isTaskRecord(value: unknown): value is JjTaskRecord {
     typeof value.baseChange === 'string' &&
     typeof value.baseCommit === 'string' &&
     typeof value.createdAt === 'string' &&
-    (value.origin === 'tool' || value.origin === 'ui')
+    (value.origin === 'tool' || value.origin === 'ui') &&
+    (value.forgeRequestSeq === undefined ||
+      (value.origin === 'ui' &&
+        typeof value.forgeRequestSeq === 'number' &&
+        Number.isSafeInteger(value.forgeRequestSeq) &&
+        value.forgeRequestSeq >= 0))
   )
 }
 
@@ -414,6 +420,7 @@ export function jjTaskRecord(
   created: CreatedJjWorkspace,
   sessionId: string,
   origin: JjTaskOrigin,
+  forgeRequestSeq?: number,
 ): JjTaskRecord {
   return {
     version: 1,
@@ -426,6 +433,7 @@ export function jjTaskRecord(
     baseChange: created.baseChange,
     baseCommit: created.baseCommit,
     origin,
+    ...(forgeRequestSeq === undefined ? {} : { forgeRequestSeq }),
     createdAt: new Date().toISOString(),
   }
 }

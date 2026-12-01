@@ -12,6 +12,7 @@
 - **不自动 rebase/push/清理/恢复**：PR 前是否线性化由用户或 agent 显式发布流程决定；workspace/bookmark 永远不自动删除；已删除 workspace 的恢复明确报「不支持」而不是误调 Git。
 - **默认池自我忽略**：池目录由本包独占创建时写入 `*` 的 `.gitignore`，避免被源 workspace 快照/跟踪；已存在的池不覆盖用户文件。
 - **统一任务状态**：每次成功创建（工具或 UI）追加一行 JSON 到 `<池>/.dsh-jj-workspace-records.jsonl`，记录 session、项目根、workspace、路径、bookmark、初始 change、固定 base change/commit、来源（tool/ui）与时间。宿主只读观测 workspace 目录身份（登记名 + 实际目录 + `.jj`）与精确名本地 bookmark 的现状（忽略 remote-tracking / absent 行，conflict 不读空 normal_target），再把 `ok` / `moved` / `bookmark-missing` / `workspace-missing` / `conflict` / `unavailable` 通过受支持的 `/dsh-jj-workspace/tasks` 通道送到 Session header 的紧凑状态 pill；工具创建、UI 创建、重启后都读同一份记录。不写任何新的 Session event type，不自动移动/恢复/猜 rename。
+- **首步复用入队时已登记的工作区**。首条消息入队和模型首步检查共用完整会话 ID 与 Forge 请求事件序号。插件重载后也按这两个值核对池内记录及 jj 登记的目录，返回首次创建时固定的基点。如果上次已经写入记录、只在切换目录时失败，重试会进入已有 workspace。修改基准或撤回后重新勾选会产生新的请求序号。手动调用 `create_worktree` 仍可另建任务。
 - **创建门控来自公开状态**：新会话控件使用 Forge 面板公开的 `editable`、`creation`、`request`、`blocker`，并叠加 jj 自己的只读/可写根检查；不可创建时 checkbox 禁用并显示原因，已选请求仍可取消撤回。创建中禁止反复 request/cancel。
 - **失败保守保留**：workspace 名、bookmark 名、目标目录任一已存在则在分配前失败；目录以独占 `mkdir` + jj 自身的 workspace 名检查兜底竞态。中途失败保留已创建的目录/workspace/bookmark 并报出具体路径，不自动回滚；cwd 只在整条流程成功后切换。
 - **worker 写后自动快照**：被派到独立 workspace 的子 agent 用 `edit` / `write` / `apply_patch` 改文件后，本包在工具结果返回前替它跑 `jj util snapshot`，所以 lead 在自己的 workspace 里 `jj diff -r '<workspace名>@'` 一定看得到增量，worker 自己不用碰 jj。
