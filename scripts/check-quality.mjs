@@ -2,10 +2,14 @@
 /** @module scripts/check-quality */
 
 import { spawn } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = join(import.meta.dirname, '..')
+const LOG_DIR = join(ROOT, '.tmp', 'check-quality')
 const STEP_TIMEOUT_MS = 15 * 60_000
+const EXCERPT_HEAD_LINES = 15
+const EXCERPT_TAIL_LINES = 25
 
 const STEPS = [
   { name: 'format', script: 'format:check', why: 'layout drift, no build needed' },
@@ -72,9 +76,22 @@ function run(step) {
   })
 }
 
-function tail(text, lines = 20) {
+function writeFailureLog(stepName, output) {
+  mkdirSync(LOG_DIR, { recursive: true })
+  const logPath = join(LOG_DIR, `${stepName}.log`)
+  writeFileSync(logPath, output, 'utf8')
+  return logPath
+}
+
+function excerpt(text) {
   const all = text.trimEnd().split('\n')
-  return all.slice(-lines).join('\n')
+  if (all.length <= EXCERPT_HEAD_LINES + EXCERPT_TAIL_LINES) return all.join('\n')
+  const omitted = all.length - EXCERPT_HEAD_LINES - EXCERPT_TAIL_LINES
+  return [
+    ...all.slice(0, EXCERPT_HEAD_LINES),
+    `... (${omitted} line(s) omitted; see full log) ...`,
+    ...all.slice(-EXCERPT_TAIL_LINES),
+  ].join('\n')
 }
 
 console.log(`check-quality: ${selected.length} step(s)${failFast ? ', fail-fast' : ''}\n`)
@@ -86,10 +103,12 @@ for (const step of selected) {
     console.log(`ok    ${step.name.padEnd(10)} ${String(result.elapsed).padStart(6)} ms`)
     continue
   }
+  const logPath = writeFailureLog(step.name, result.output)
   console.log(
     `FAIL  ${step.name.padEnd(10)} ${String(result.elapsed).padStart(6)} ms  (pnpm ${step.script})`,
   )
-  console.log(tail(result.output).replaceAll(/^/gmu, '      '))
+  console.log(`      full log: ${logPath}`)
+  console.log(excerpt(result.output).replaceAll(/^/gmu, '      '))
   if (failFast) break
 }
 

@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { PresetModelPolicyShim } from './shims.js'
 import { PACKAGE_NAME, RPC_CHANNEL } from './identity.js'
 import {
   coerceModelChoice,
@@ -32,12 +33,14 @@ export interface PresetWire {
   readonly name?: string
   readonly description?: string
   readonly broken?: string
+  readonly models?: PresetModelPolicyShim
 }
 
 /** The preset block of a pending pick; absent when the composition has no registry. */
 export interface PresetRequestWire {
   readonly inherited?: string
   readonly options: readonly PresetWire[]
+  readonly exclusiveProviders?: Readonly<Record<string, readonly string[]>>
   readonly default: PresetChoice
   readonly defaultIssue?: string
 }

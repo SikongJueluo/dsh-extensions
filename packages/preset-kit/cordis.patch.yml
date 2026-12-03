@@ -1,0 +1,9 @@
+- id: ui-model-selection
+  name: '@deepseek-ai/dsh-client-ui-model-selection'
+  disabled: true
+
+- insert:
+    - id: dsh-preset-kit
+      name: dsh-preset-kit
+      config:
+        policies: {}

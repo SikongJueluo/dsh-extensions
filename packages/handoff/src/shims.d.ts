@@ -31,6 +31,32 @@ export interface AgentDefaultModelShim {
   currentSelection(): { provider: string; model: string; reasoningEffort?: string }
 }
 
+export interface PresetModelPolicyShim {
+  readonly allowProviders?: readonly string[]
+  readonly exclusive?: boolean
+  readonly default?: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }
+}
+
+export interface PresetPolicyShim {
+  readonly models?: PresetModelPolicyShim
+  readonly features?: Record<string, boolean | string | number | undefined>
+}
+
+export interface PresetKitShim {
+  policyFor(id: string): PresetPolicyShim | undefined
+  snapshot?(): {
+    readonly exclusiveProviders: Readonly<Record<string, readonly string[]>>
+  }
+  checkModel(
+    id: string | undefined,
+    route: { readonly provider: string; readonly model: string },
+  ): { readonly allowed: boolean; readonly reason?: string }
+}
+
 /** Minimal `ctx.triggerBindings` surface (dsh-triggers). Present when that plugin is mounted; without it the auto-review option degrades to a plain handoff with a visible notice. */
 export interface TriggerBindingsShim {
   bindReviewLoop(request: {
@@ -47,6 +73,7 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     agentPresets?: AgentPresetsShim
     agentDefaultModel?: AgentDefaultModelShim
+    presetKit?: PresetKitShim
     triggerBindings?: TriggerBindingsShim
   }
 }

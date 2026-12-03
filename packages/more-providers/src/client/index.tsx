@@ -1,7 +1,14 @@
 import { ConfigStatusToast, type DshClientContext } from '@dsh-extensions/ui'
 import { registerProvidersSettings } from './providers'
 import { registerRecentModels } from './recent'
+import type { RecentModelDirectoryAccess } from './recent-services.js'
 import './styles.css'
+
+declare module '@dsh-extensions/ui' {
+  interface DshClientServices {
+    readonly modelDirectories?: RecentModelDirectoryAccess
+  }
+}
 
 function apply(ctx: DshClientContext) {
   const connection = ctx.get('connection')

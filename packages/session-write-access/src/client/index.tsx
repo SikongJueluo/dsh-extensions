@@ -6,8 +6,8 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
-import type { SessionEventWindow } from '@deepseek-ai/dsh-api-session-controller/client'
-import { Alert, Root, cn, type DshClientContext } from '@dsh-extensions/ui'
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import { Alert, Root, cn, type ClientLogger, type DshClientContext } from '@dsh-extensions/ui'
 import {
   IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
@@ -188,12 +188,7 @@ interface SnapshotSource<T> {
 }
 
 interface SessionSources {
-  binding(sessionId: string):
-    | {
-        session: { projections: { faceOf(key: string): SnapshotSource<unknown> } }
-        eventSource: SnapshotSource<SessionEventWindow>
-      }
-    | undefined
+  binding(sessionId: string): Pick<SessionBinding, 'session' | 'eventSource'> | undefined
 }
 
 declare module '@dsh-extensions/ui' {
@@ -209,6 +204,7 @@ interface WorkspaceMenuProps {
   sessionId: string
   sessions: SessionSources
   t: Translate
+  logger: ClientLogger
 }
 
 const controlClass = cn(
@@ -222,15 +218,128 @@ function isSandboxMode(value: unknown): value is SandboxMode {
   return value === 'read-only' || value === 'workspace-write' || value === 'danger-full-access'
 }
 
-function WorkspaceMenu({ sessionId, sessions, t }: WorkspaceMenuProps) {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+interface PresetKitSnapshot {
+  revision: number
+  presets: Record<string, { features?: Record<string, unknown> }>
+  exclusiveProviders: Record<string, string[]>
+}
+
+interface PresetModelSelection {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+function isModelSelection(value: unknown): value is PresetModelSelection {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.provider === 'string' &&
+    typeof value.model === 'string' &&
+    (value.reasoningEffort === undefined || typeof value.reasoningEffort === 'string')
+  )
+}
+
+function isPresetPolicy(value: unknown): value is { features?: Record<string, unknown> } {
+  if (!isRecord(value)) return false
+  if (value.features !== undefined) {
+    if (!isRecord(value.features)) return false
+    if (
+      Object.values(value.features).some(
+        (feature) =>
+          feature !== undefined &&
+          typeof feature !== 'boolean' &&
+          typeof feature !== 'string' &&
+          typeof feature !== 'number',
+      )
+    )
+      return false
+  }
+  const models = value.models
+  if (models === undefined) return true
+  if (!isRecord(models)) return false
+  if (models.exclusive !== undefined && typeof models.exclusive !== 'boolean') return false
+  if (
+    models.allowProviders !== undefined &&
+    (!Array.isArray(models.allowProviders) ||
+      models.allowProviders.some((provider) => typeof provider !== 'string'))
+  )
+    return false
+  if (models.default !== undefined && !isModelSelection(models.default)) return false
+  return true
+}
+
+function isPresetKitSnapshot(value: unknown): value is PresetKitSnapshot {
+  if (
+    !isRecord(value) ||
+    typeof value.revision !== 'number' ||
+    !isRecord(value.presets) ||
+    !isRecord(value.exclusiveProviders)
+  )
+    return false
+  for (const policy of Object.values(value.presets)) {
+    if (!isPresetPolicy(policy)) return false
+  }
+  return Object.values(value.exclusiveProviders).every(
+    (presets) => Array.isArray(presets) && presets.every((preset) => typeof preset === 'string'),
+  )
+}
+
+async function loadPresetKitSnapshot(): Promise<PresetKitSnapshot | undefined> {
+  let response: Response
+  try {
+    response = await fetch('/dsh-preset-kit/snapshot', { credentials: 'same-origin' })
+  } catch (error) {
+    if (error instanceof TypeError) return undefined
+    throw error
+  }
+  if (response.status === 404) return undefined
+  if (!response.ok) throw new Error(`preset-kit snapshot returned HTTP ${response.status}`)
+  const snapshot: unknown = await response.json()
+  if (!isPresetKitSnapshot(snapshot)) throw new Error('preset-kit snapshot response is invalid')
+  return snapshot
+}
+
+function writeAccessUiDisabled(snapshot: unknown, agentPreset: unknown): boolean {
+  if (typeof agentPreset !== 'string' || !isRecord(snapshot) || !isRecord(snapshot.presets))
+    return false
+  const policy = snapshot.presets[agentPreset]
+  return isRecord(policy) && isRecord(policy.features) && policy.features.writeAccessUi === false
+}
+
+function WorkspaceMenu({ sessionId, sessions, t, logger }: WorkspaceMenuProps) {
   const shared = useShared()
   const binding = sessions.binding(sessionId)
   const source = binding?.session.projections.faceOf('sandboxMode')
+  const presetSource = binding?.session.projections.faceOf('agentPreset')
   const mode = useSyncExternalStore(
     (listener) => source?.subscribe(listener) ?? (() => {}),
     () => source?.getSnapshot(),
     () => undefined,
   )
+  const agentPreset = useSyncExternalStore(
+    (listener) => presetSource?.subscribe(listener) ?? (() => {}),
+    () => presetSource?.getSnapshot(),
+    () => undefined,
+  )
+  const [presetKitSnapshot, setPresetKitSnapshot] = useState<unknown>()
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        const snapshot = await loadPresetKitSnapshot()
+        if (active) setPresetKitSnapshot(snapshot)
+      } catch (error) {
+        if (active) logger.warn('preset-kit snapshot failed', error)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [logger])
   useEffect(() => {
     refreshQueued = false
     const currentMode = sessions
@@ -277,7 +386,8 @@ function WorkspaceMenu({ sessionId, sessions, t }: WorkspaceMenuProps) {
     })
   }, [binding])
 
-  if (shared.sessionId !== sessionId) return null
+  if (shared.sessionId !== sessionId || writeAccessUiDisabled(presetKitSnapshot, agentPreset))
+    return null
   const view = shared.view
   if ((mode ?? view?.defaultMode) !== 'workspace-write') return null
   return (
@@ -538,7 +648,7 @@ function apply(ctx: DshClientContext) {
         id: 'dsh-session-write-access',
         order: 40,
         label: () => t('panel'),
-        inject: () => ({ t, sessions }),
+        inject: () => ({ t, sessions, logger: ctx.logger(NS) }),
       },
       WorkspaceMenu,
     )
@@ -569,3 +679,4 @@ function apply(ctx: DshClientContext) {
 
 export { apply }
 export const inject = ['slots', 'locale', 'workspaces', 'sessions']
+export const testHandles = { WorkspaceMenu }

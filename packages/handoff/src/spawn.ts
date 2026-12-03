@@ -239,6 +239,25 @@ export async function spawnHandoff(
   const sessionId = mintSessionId()
   const agentOptions = resolveAgentOptions(ctx, pending.agent, pending.choice)
   const preset = await mountedPreset(ctx, pending.agent, pending.preset)
+  const presetKit = ctx.get('presetKit')
+  if (preset.id !== undefined && presetKit !== undefined) {
+    const policy = presetKit.policyFor(preset.id)
+    const selectedRoute =
+      pending.choice.kind === 'model'
+        ? { provider: pending.choice.provider, model: pending.choice.model }
+        : pending.choice.kind === 'default'
+          ? defaultRoute(ctx)
+          : sessionRoute(pending.agent)
+    const route = selectedRoute ?? policy?.models?.default ?? defaultRoute(ctx)
+    if (route === undefined) {
+      if (policy?.models?.allowProviders !== undefined || policy?.models?.exclusive === true) {
+        throw new Error(`无法为预设 ${preset.id} 解析受限模型路由`)
+      }
+    } else {
+      const verdict = presetKit.checkModel(preset.id, route)
+      if (!verdict.allowed) throw new Error(verdict.reason ?? `模型路由不允许用于预设 ${preset.id}`)
+    }
+  }
 
   const handle: AgentHandle = await ctx.agents.create({
     sessionId,

@@ -20,8 +20,17 @@ interface RecentSessionRemote {
   }): unknown
 }
 
+export interface RecentModelDirectory {
+  load(): Promise<{ readonly groups: readonly { readonly id: string }[] }>
+  select(selection: { provider: string; model: string; reasoningEffort?: string }): Promise<unknown>
+}
+
+export interface RecentModelDirectoryAccess {
+  directoryFor(sessionId: string): RecentModelDirectory | undefined
+}
+
 export interface RecentServices {
-  load(signal: AbortSignal): Promise<RecentModelChoice[]>
+  load(sessionId: string, signal: AbortSignal): Promise<RecentModelChoice[]>
   select(
     sessionId: string,
     model: RecentModelChoice,
@@ -38,7 +47,10 @@ function isRecentSessionRemote(value: unknown): value is RecentSessionRemote {
   )
 }
 
-export function createRecentServices(remote: unknown): RecentServices {
+export function createRecentServices(
+  remote: unknown,
+  directoryForSession?: (sessionId: string) => RecentModelDirectory | undefined,
+): RecentServices {
   if (!isRecentSessionRemote(remote)) {
     throw new Error('session model selection is unavailable')
   }
@@ -50,20 +62,27 @@ export function createRecentServices(remote: unknown): RecentServices {
     signal.throwIfAborted()
     return parseRecentModelCatalog(response)
   }
+  const load = async (sessionId: string, signal: AbortSignal): Promise<RecentModelChoice[]> => {
+    const groups = await catalog(signal)
+    signal.throwIfAborted()
+    const response = await fetch(RECENT_URL, {
+      headers: { accept: 'application/json' },
+      cache: 'no-store',
+      signal,
+    })
+    if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+    const records: unknown = await response.json()
+    signal.throwIfAborted()
+    const recent = availableRecentModels(parseRecentModelRecords(records), groups)
+    const directory = directoryForSession?.(sessionId)
+    if (directory === undefined) return recent
+    const { groups: visibleGroups } = await directory.load()
+    signal.throwIfAborted()
+    const providers = new Set(visibleGroups.map((group) => group.id))
+    return recent.filter((model) => providers.has(model.provider))
+  }
   return {
-    async load(signal) {
-      const groups = await catalog(signal)
-      signal.throwIfAborted()
-      const response = await fetch(RECENT_URL, {
-        headers: { accept: 'application/json' },
-        cache: 'no-store',
-        signal,
-      })
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-      const records: unknown = await response.json()
-      signal.throwIfAborted()
-      return availableRecentModels(parseRecentModelRecords(records), groups)
-    },
+    load,
     async select(sessionId, model, unavailableMessage, signal) {
       const groups = await catalog(signal)
       signal.throwIfAborted()
@@ -72,12 +91,25 @@ export function createRecentServices(remote: unknown): RecentServices {
         groups,
       )[0]
       if (current === undefined) throw new Error(unavailableMessage)
-      const result = await remote.selectModel({
-        sessionId,
-        ...selectionForRecentModel(current),
-      })
+      const directory = directoryForSession?.(sessionId)
+      if (directory !== undefined) {
+        const { groups: visibleGroups } = await directory.load()
+        signal.throwIfAborted()
+        if (!visibleGroups.some((group) => group.id === current.provider)) {
+          throw new Error(unavailableMessage)
+        }
+        const result = await directory.select(selectionForRecentModel(current))
+        signal.throwIfAborted()
+        if (result !== undefined) assertRemoteSelectionSucceeded(result)
+      } else {
+        const result = await remote.selectModel({
+          sessionId,
+          ...selectionForRecentModel(current),
+        })
+        signal.throwIfAborted()
+        assertRemoteSelectionSucceeded(result)
+      }
       signal.throwIfAborted()
-      assertRemoteSelectionSucceeded(result)
     },
   }
 }

@@ -37,6 +37,7 @@ function requireLease(fixture: ReturnType<typeof recentAccessFixture>) {
 
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('Recent access lifecycle', () => {
@@ -108,7 +109,7 @@ describe('Recent access lifecycle', () => {
     fixture.connect(undefined)
     const remote = { modelCatalog: vi.fn(), selectModel: vi.fn() }
     const services = createRecentServices(remote)
-    await expect(services.load(lease.signal)).rejects.toThrow()
+    await expect(services.load('session-1', lease.signal)).rejects.toThrow()
     await expect(services.select('session-1', model, 'unavailable', lease.signal)).rejects.toThrow()
     expect(remote.modelCatalog).not.toHaveBeenCalled()
     expect(remote.selectModel).not.toHaveBeenCalled()
@@ -151,13 +152,69 @@ describe('Recent access lifecycle', () => {
     const pending = deferred<unknown>()
     const fetchHistory = vi.spyOn(globalThis, 'fetch')
     const remote = { modelCatalog: () => pending.promise, selectModel: vi.fn() }
-    const rejected = expect(createRecentServices(remote).load(lease.signal)).rejects.toThrow()
+    const rejected = expect(
+      createRecentServices(remote).load('session-1', lease.signal),
+    ).rejects.toThrow()
     fixture.connect(undefined)
     fixture.connect(2)
     pending.resolve(catalog)
     await rejected
     expect(fetchHistory).not.toHaveBeenCalled()
     fixture.access.dispose()
+  })
+
+  it('filters exclusive recent models and routes allowed selections through model directories', async () => {
+    const recentModel = { provider: model.provider, model: model.model, usedAt: model.usedAt }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => ({ models: [recentModel] }) })),
+    )
+    const remote = {
+      modelCatalog: vi.fn(async () => catalog),
+      selectModel: vi.fn(async () => ({ ok: true })),
+    }
+    const directory = {
+      load: vi.fn(async () => ({ groups: [] as readonly { id: string }[] })),
+      select: vi.fn(async () => {}),
+    }
+    const services = createRecentServices(remote, () => directory)
+    const signal = new AbortController().signal
+
+    expect(await services.load('session-1', signal)).toEqual([])
+    await expect(services.select('session-1', model, 'unavailable', signal)).rejects.toThrow(
+      'unavailable',
+    )
+    expect(remote.selectModel).not.toHaveBeenCalled()
+
+    directory.load.mockResolvedValue({ groups: [{ id: model.provider }] })
+    expect(await services.load('session-1', signal)).toHaveLength(1)
+    await services.select('session-1', model, 'unavailable', signal)
+    expect(directory.select).toHaveBeenCalledWith({
+      provider: model.provider,
+      model: model.model,
+      reasoningEffort: 'high',
+    })
+    expect(remote.selectModel).not.toHaveBeenCalled()
+  })
+
+  it('surfaces returned native directory selection failures when preset-kit is absent', async () => {
+    const remote = {
+      modelCatalog: vi.fn(async () => catalog),
+      selectModel: vi.fn(async () => ({ ok: true })),
+    }
+    const directory = {
+      load: vi.fn(async () => ({ groups: [{ id: model.provider }] })),
+      select: vi.fn(async () => ({
+        ok: false,
+        error: { code: 'session/writer-held', message: 'session writer is held' },
+      })),
+    }
+    const services = createRecentServices(remote, () => directory)
+
+    await expect(
+      services.select('session-1', model, 'unavailable', new AbortController().signal),
+    ).rejects.toThrow(/session\/writer-held/u)
+    expect(remote.selectModel).not.toHaveBeenCalled()
   })
 
   it('selects with the current catalog default effort instead of the previously displayed effort', async () => {

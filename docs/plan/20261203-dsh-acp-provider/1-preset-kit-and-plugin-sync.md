@@ -135,3 +135,31 @@ const verdict = ctx.presetKit.checkModel('acp', { provider: 'deepseek-official',
 1. 新建 `packages/preset-kit`（Host Service + `agent/created` / `agent/pre-step` 门禁 + `/dsh-preset-kit` 通道 + 替换 `ui-model-selection` 的浏览器半插件 + 完整单测与 smoke），并完成 `packages/session-write-access` 与 `packages/handoff` 的消费联动；自检跑通 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- **Met**：
+  - 交付 `packages/preset-kit`（`dsh-preset-kit` 双半插件）及 `packages/session-write-access`、`packages/handoff` 首批消费联动，严格遵守本轮边界（未触碰官方/Nix preset 树、未侵入 `PermissionSelect`、未含 `acp-provider`、未改 `~/.dsh` 或 Nix flake）。
+  - 自动化验收 6 条核心场景全部落地并经执行方实测 `pnpm check:quality` 13 项全过 + 第 3 轮独立审查无阻塞通过：
+    1. `definePreset` / `registerPolicy` / `snapshot` 与 fiber 回收（因 DSH `ctx.agentPresets.register` 为异步，实现为 `async definePreset()`）；
+    2. `config.policies[id]` 覆盖代码默认值（`features` 按 key 合并、`models` 按字段覆盖，校验有限 JSON 标量）；
+    3. `agent/created` 空白会话默认选模、`POST /dsh-preset-kit/select-model` 隔离不污染 `agentDefaultModel`、`agent/pre-step` 双向门禁（因 DSH 0.2.2 `PreStepDecision` 仅支持 `{ kind: 'reject' }` 不带原因字段，拒绝原因记入 Host warn 日志）；
+    4. 禁用官方 `ui-model-selection`，接管 `conversation.input.model` 与 `/model` popupSelect 按 `agentPreset` 双向过滤（且已修复 `RemoteResult` 失败传播）；
+    5. `session-write-access` 按 `features.writeAccessUi === false` 隐藏「写入范围」按钮并支持 404/网络异常优雅降级；
+    6. `handoff` 联动 `features.handoffDefaultPreset` 与目标 preset 模型过滤，未装 `preset-kit` 时保持原行为。
+- **Carried**：
+  - 4 条 Web / 移动端人工验收红线（零污染、普通会话零退化、移动端触控无 hover-only 死角、独立降级）尚未在真实隔离 Web 实例核验，带入下一轮接入 `acp-provider` 后一并真机联调确认。
+  - 过程信号：独立审查打满 3 轮上限，说明本轮同时纳入「全新双半插件 + 官方客户端 UI 替换 + 2 个消费方联动」切口偏大；后续循环应切得更小。
+
+### Environment and harness
+
+- 已修复 [scripts/check-quality.mjs](../../../scripts/check-quality.mjs)：步骤失败时将完整输出写入 `.tmp/check-quality/<step>.log` 并在终端打印日志路径 + 有界头尾摘要（前 15 行 + 后 25 行），避免仅截尾 20 行丢掉实际报错根因。（注：本复盘会话终端沙箱服务不可用，脚本格式/注释门禁待宿主复跑 `pnpm check:quality --only=format,comments,lint` 核验。）
+- `modelDirectories` Client API 契约暂不扩张全局检查器（已在 `preset-kit` 内部钉死类型与回归测试）；`pnpm install` 与全量 `check:quality` 避免并发及迭代期先跑 `--only=` 记为协作流程约定。
+
+### Input to the next loop
+
+- **Big circle**：大圈目标不变。
+- **New starting point**：`dsh-preset-kit` 底座与 `session-write-access` / `handoff` 联动已就绪；建议下一轮切小闭环，直接进入 **Loop 2：`packages/acp-provider` MVP**（`agy acp` 进程管理 + `definePreset('acp')` 注册 + 动态 `configOptions` 模型/思考强度目录 + `session/resume` + 流式输出与取消联动），把本地 HTTP MCP 桥与原生审批 / `auto-permit` 闭环放到 Loop 3。
+

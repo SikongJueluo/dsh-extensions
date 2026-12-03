@@ -30,7 +30,7 @@ afterEach(async () => {
   for (const dispose of disposers.splice(0)) dispose()
 })
 
-function setup(load = vi.fn(async (_signal: AbortSignal) => [choice])) {
+function setup(load = vi.fn(async (_sessionId: string, _signal: AbortSignal) => [choice])) {
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
@@ -72,7 +72,7 @@ describe('Recent model access', () => {
     async (permission) => {
       const opening = deferred<(typeof choice)[]>()
       const load = vi
-        .fn(async (_signal: AbortSignal) => [choice])
+        .fn(async (_sessionId: string, _signal: AbortSignal) => [choice])
         .mockImplementationOnce(async () => [choice])
         .mockImplementationOnce(() => opening.promise)
       const { fixture, props } = setup(load)
@@ -80,7 +80,7 @@ describe('Recent model access', () => {
       await act(async () => root.render(<MenuRecentModels {...props} />))
       act(() => entry().click())
       expect(entry().disabled).toBe(true)
-      const oldSignal = load.mock.calls[1]?.[0]
+      const oldSignal = load.mock.calls[1]?.[1]
       act(() => fixture[permission].set(false))
       expect(oldSignal?.aborted).toBe(true)
       expect(container.textContent).toBe('')
@@ -97,12 +97,12 @@ describe('Recent model access', () => {
   it('aborts an old generation load and repulls after reconnect without accepting its late result', async () => {
     const pending = deferred<(typeof choice)[]>()
     const load = vi
-      .fn(async (_signal: AbortSignal) => [choice])
+      .fn(async (_sessionId: string, _signal: AbortSignal) => [choice])
       .mockImplementationOnce(() => pending.promise)
     const { fixture, props } = setup(load)
     fixture.grant()
     await act(async () => root.render(<MenuRecentModels {...props} />))
-    const oldSignal = load.mock.calls[0]?.[0]
+    const oldSignal = load.mock.calls[0]?.[1]
     act(() => fixture.connect(undefined))
     expect(oldSignal?.aborted).toBe(true)
     await act(async () => fixture.connect(2))
@@ -116,7 +116,7 @@ describe('Recent model access', () => {
   it('does not accept an old Session response after the menu switches Sessions', async () => {
     const pending = deferred<(typeof choice)[]>()
     const load = vi
-      .fn(async (_signal: AbortSignal) => [choice])
+      .fn(async (_sessionId: string, _signal: AbortSignal) => [choice])
       .mockImplementationOnce(() => pending.promise)
     const { fixture, props } = setup(load)
     fixture.grant()

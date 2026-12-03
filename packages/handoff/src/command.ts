@@ -127,6 +127,55 @@ function modelRoutes(catalog: CatalogSnapshot | undefined): ModelRoute[] {
   }))
 }
 
+function modelRouteForChoice(ctx: Context, agent: Agent, choice: ModelChoice) {
+  return choice.kind === 'model'
+    ? choice
+    : choice.kind === 'default'
+      ? defaultRoute(ctx)
+      : sessionRoute(agent)
+}
+
+function modelPolicyIssue(
+  ctx: Context,
+  agent: Agent,
+  choice: ModelChoice,
+  preset: PresetChoice,
+): string | undefined {
+  const presetKit = ctx.get('presetKit')
+  if (presetKit === undefined) return undefined
+  const presetId =
+    preset.kind === 'preset' ? preset.id : ctx.get('agentPresets')?.composedPreset(agent.ctx)
+  const route = modelRouteForChoice(ctx, agent, choice)
+  if (route === undefined) {
+    const models = presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models
+    return models?.allowProviders === undefined
+      ? undefined
+      : `无法为预设 ${presetId} 解析受限模型路由`
+  }
+  const verdict = presetKit.checkModel(presetId, route)
+  return verdict.allowed ? undefined : (verdict.reason ?? '所选模型不适用于目标预设')
+}
+
+function choiceForPreset(
+  ctx: Context,
+  agent: Agent,
+  choice: ModelChoice,
+  preset: PresetChoice,
+): ModelChoice {
+  const presetKit = ctx.get('presetKit')
+  if (presetKit === undefined) return choice
+  const presetId =
+    preset.kind === 'preset' ? preset.id : ctx.get('agentPresets')?.composedPreset(agent.ctx)
+  const route = modelRouteForChoice(ctx, agent, choice)
+  if (route !== undefined && presetKit.checkModel(presetId, route).allowed) return choice
+  const fallback =
+    presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models?.default
+  if (fallback !== undefined && presetKit.checkModel(presetId, fallback).allowed) {
+    return { kind: 'model', ...fallback }
+  }
+  return choice
+}
+
 /** Dialog outcome: a resolved choice plus its workspace/preset verdicts, or a cancellation. `confirmedModel` is true only when a human explicitly answered the model question; a timeout or a missing answerer settles the default but must never be remembered as a preference. */
 type AskOutcome =
   | {
@@ -551,6 +600,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
               preset: {
                 ...(presets.inherited === undefined ? {} : { inherited: presets.inherited }),
                 options: presets.options,
+                exclusiveProviders: presets.exclusiveProviders,
                 default: defaults.preset,
                 ...(defaults.presetIssue === undefined
                   ? {}
@@ -837,20 +887,35 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ? undefined
           : { workspaceId: recovered.meta.target.workspaceId ?? 'origin' }
       const remembered = await rt.preferences?.read()
-      const defaultChoice: ModelChoice =
+      const preferredChoice: ModelChoice =
         flagChoice !== undefined
           ? { kind: 'inherit' }
           : (recovered?.meta.choice ?? remembered ?? { kind: 'inherit' })
-      const defaultPreset: PresetChoice = recovered?.meta.preset ?? { kind: 'inherit' }
+      const originPreset = ctx.get('agentPresets')?.composedPreset(agent.ctx)
+      const suggestedPreset =
+        originPreset === undefined
+          ? undefined
+          : ctx.get('presetKit')?.policyFor(originPreset)?.features?.handoffDefaultPreset
+      const defaultPreset: PresetChoice =
+        recovered?.meta.preset ??
+        (typeof suggestedPreset === 'string' && suggestedPreset.length > 0
+          ? { kind: 'preset', id: suggestedPreset }
+          : { kind: 'inherit' })
+      const defaultChoice =
+        flagChoice === undefined
+          ? choiceForPreset(ctx, agent, preferredChoice, defaultPreset)
+          : preferredChoice
       const presets = await snapshotPresets(ctx, agent)
       const browserAttached = rt.channel !== undefined && rt.channel.clientAttached()
       const wantsRoutes = !browserAttached && flagChoice === undefined && config.modelMenu !== false
       const wantsValidation = flagChoice === undefined && defaultChoice.kind === 'model'
       const catalog = wantsRoutes || wantsValidation ? await loadModelCatalog(ctx) : undefined
-      const choiceIssue =
+      const catalogChoiceIssue =
         flagChoice === undefined && catalog !== undefined
           ? modelChoiceIssue(catalog, defaultChoice)
           : undefined
+      const choiceIssue =
+        catalogChoiceIssue ?? modelPolicyIssue(ctx, agent, defaultChoice, defaultPreset)
       const presetIssue = presets === undefined ? undefined : presetProblem(presets, defaultPreset)
       const defaults: ChoiceDefaults = {
         choice: defaultChoice,
@@ -1006,6 +1071,10 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         const stale = presetProblem(presets, preset)
         if (stale !== undefined)
           return fail(`${stale}。请重新执行 /handoff 并在配置卡中重新选择预设。`)
+      }
+      const policyIssue = modelPolicyIssue(ctx, agent, choice, preset)
+      if (policyIssue !== undefined) {
+        return fail(`${policyIssue}。请重新执行 /handoff 并选择符合目标预设的模型。`)
       }
 
       const crossWorkspace = target.path !== roster.origin.path

@@ -87,6 +87,7 @@ function makeHost({ domains, presets, catalog = CATALOG, putFails = false } = {}
   const state = {
     commandDefs: new Map(),
     createdAgents: [],
+    modelSelections: new Map(),
     followups: new Map(),
     routes: [],
     domains,
@@ -118,7 +119,18 @@ function makeHost({ domains, presets, catalog = CATALOG, putFails = false } = {}
       state.createdAgents.push(options)
       const sid = String(options.sessionId)
       state.followups.set(sid, state.followups.get(sid) ?? [])
-      if (typeof options.setup === 'function') await options.setup({ fake: sid }, { id: sid })
+      let selection = options.agentOptions
+      const setupAgent = {
+        id: options.sessionId,
+        model: {
+          current: () => selection,
+          select(next) {
+            selection = next
+            state.modelSelections.set(sid, next)
+          },
+        },
+      }
+      if (typeof options.setup === 'function') await options.setup({ fake: sid }, setupAgent)
       return {
         agent: {
           id: options.sessionId,
@@ -964,6 +976,123 @@ test('an unanswered question card uses its default but never remembers it', asyn
     }
   }
   await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+})
+
+test('handoff defaults its target preset and blocks a disallowed route before spawning', async () => {
+  const domains = new Map()
+  const presets = makePresets()
+  const { root, host } = await boot({ domains, presets })
+  root.provide('presetKit', {
+    policyFor(id) {
+      if (id === 'preset-a') return { features: { handoffDefaultPreset: 'preset-b' } }
+      if (id === 'preset-b') return { models: { allowProviders: ['allowed-provider'] } }
+      return undefined
+    },
+    checkModel(id, route) {
+      return id === 'preset-b' && route.provider === 'allowed-provider'
+        ? { allowed: true }
+        : { allowed: false, reason: `Preset ${id} disallows ${route.provider}` }
+    },
+  })
+  try {
+    const origin = await originFixture(host, 'preset-policy-default')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'preset policy default')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'preset policy pick',
+    )
+    assert.deepEqual(pick.preset.default, { kind: 'preset', id: 'preset-b' })
+    await answerPick(host, {
+      kind: 'model',
+      provider: 'allowed-provider',
+      model: 'target-model',
+      preset: { kind: 'preset', id: 'preset-b' },
+    })
+    assert.equal((await pending).kind, 'success')
+    const { created } = await completeBrief(host, 'origin-preset-policy-default')
+    assert.equal(created.meta.agentPreset, 'preset-b')
+    assert.equal(created.agentOptions.provider, 'allowed-provider')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+
+  const denied = await boot({ confirm: false, domains: new Map(), presets })
+  denied.root.provide('presetKit', {
+    policyFor: () => ({ models: { allowProviders: ['allowed-provider'] } }),
+    checkModel: (id, route) => ({
+      allowed: route.provider === 'allowed-provider',
+      reason: `Preset ${id} disallows ${route.provider}`,
+    }),
+  })
+  const origin = await originFixture(denied.host, 'preset-policy-denied')
+  const { metaPath } = await writeSidecar(origin.cwd, {
+    task: 'preset policy deny',
+    originSession: 'origin-preset-policy-denied',
+    choice: { kind: 'model', provider: 'prov', model: 'reasoner' },
+    preset: { kind: 'preset', id: 'preset-b' },
+  })
+  const answer = await handoff(denied.host, origin.agent, '')
+  assert.equal(answer.kind, 'error', JSON.stringify(answer))
+  assert.match(answer.text, /disallows prov/u)
+  assert.equal(
+    denied.host.state.createdAgents.length,
+    0,
+    'policy rejection precedes Agent creation',
+  )
+  assert.equal(JSON.parse(await readFile(metaPath, 'utf8')).spawnedAt, undefined)
+  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+})
+
+test('exclusive source routes are rejected as handoff defaults for the target preset', async () => {
+  const domains = new Map()
+  const rows = [...PRESET_ROWS, { id: 'acp' }, { id: 'personal' }]
+  const presets = makePresets({ inherited: 'acp', rows })
+  const { root, host } = await boot({ domains, presets })
+  root.provide('presetKit', {
+    policyFor(id) {
+      if (id === 'acp') return { features: { handoffDefaultPreset: 'personal' } }
+      return undefined
+    },
+    snapshot: () => ({ exclusiveProviders: { 'acp-antigravity': ['acp'] } }),
+    checkModel: (id, route) =>
+      route.provider !== 'acp-antigravity' || id === 'acp'
+        ? { allowed: true }
+        : { allowed: false, reason: `Provider "${route.provider}" is exclusive to presets: acp` },
+  })
+  try {
+    const origin = await originFixture(host, 'exclusive-origin', 'acp', {
+      provider: 'acp-antigravity',
+      model: 'gemini-4-neon',
+    })
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'handoff from exclusive preset')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'exclusive handoff pick',
+    )
+    assert.deepEqual(pick.preset.default, { kind: 'preset', id: 'personal' })
+    assert.match(pick.defaultChoiceIssue, /exclusive to presets: acp/u)
+    assert.deepEqual(pick.preset.exclusiveProviders, { 'acp-antigravity': ['acp'] })
+    await answerPick(host, {
+      kind: 'model',
+      provider: 'prov',
+      model: 'reasoner',
+      preset: { kind: 'preset', id: 'personal' },
+    })
+    assert.equal((await pending).kind, 'success')
+    const { created } = await completeBrief(host, origin.agent.id)
+    assert.equal(created.meta.agentPreset, 'personal')
+    assert.equal(created.agentOptions.provider, 'prov')
+    assert.deepEqual(host.state.modelSelections.get(String(created.sessionId)), {
+      provider: 'prov',
+      model: 'reasoner',
+    })
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
 })
 
 test('an explicit sidecar preset fails visibly when the registry is missing or unreadable', async () => {

@@ -38,12 +38,12 @@ function request(overrides = {}) {
   }
 }
 
-function operations() {
+function operations(catalog = CATALOG) {
   return {
     pending: vi.fn(async () => ({ requests: [] })),
     choose: vi.fn(async () => ({ ok: true })),
     cancel: vi.fn(async () => ({ ok: true })),
-    modelCatalog: vi.fn(async () => ({ ok: true, value: CATALOG })),
+    modelCatalog: vi.fn(async () => ({ ok: true, value: catalog })),
   }
 }
 
@@ -214,5 +214,194 @@ describe('confirmation card', () => {
       await Promise.resolve()
     })
     expect(ops.cancel).toHaveBeenCalledWith('req-1')
+  })
+
+  it('filters models for the target preset and selects its default when the prior route is disallowed', async () => {
+    const catalog = {
+      groups: [
+        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
+        {
+          id: 'acp-antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+        },
+      ],
+    }
+    const ops = operations(catalog)
+    const req = request({
+      defaultChoice: { kind: 'model', provider: 'deepseek', model: 'chat' },
+      preset: {
+        inherited: 'personal',
+        options: [
+          { id: 'personal' },
+          {
+            id: 'acp',
+            models: {
+              allowProviders: ['acp-antigravity'],
+              default: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+            },
+          },
+        ],
+        default: { kind: 'inherit' },
+      },
+    })
+    await renderPicker(ops, req)
+    const presetChange = buttons().filter((button) => button.textContent.includes('更改'))[1]
+    await act(async () => {
+      presetChange.click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('acp').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('acp-antigravity/gemini-4-neon')
+    const modelChange = buttons().find((button) => button.textContent.includes('更改'))
+    await act(async () => {
+      modelChange.click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('Gemini Neon')
+    expect(textOf(container)).not.toContain('DeepSeek')
+  })
+
+  it('keeps the current model when the selected preset allows its provider', async () => {
+    const ops = operations({
+      groups: [
+        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
+        {
+          id: 'acp-antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+        },
+      ],
+    })
+    const req = request({
+      defaultChoice: { kind: 'model', provider: 'deepseek', model: 'chat' },
+      preset: {
+        inherited: 'personal',
+        options: [
+          { id: 'personal' },
+          {
+            id: 'acp',
+            models: {
+              allowProviders: ['deepseek', 'acp-antigravity'],
+              default: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+            },
+          },
+        ],
+        default: { kind: 'inherit' },
+      },
+    })
+    await renderPicker(ops, req)
+    await act(async () => {
+      buttons()
+        .filter((button) => button.textContent.includes('更改'))[1]
+        .click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('acp').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('deepseek/chat')
+    await act(async () => {
+      buttons()
+        .find((button) => button.textContent.includes('更改'))
+        .click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('DeepSeek')
+    expect(textOf(container)).toContain('Antigravity')
+  })
+
+  it('filters an exclusive source provider from an unconstrained handoff target', async () => {
+    const catalog = {
+      groups: [
+        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
+        {
+          id: 'acp-antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+        },
+      ],
+    }
+    const ops = operations(catalog)
+    const req = request({
+      inherited: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+      fallback: { provider: 'deepseek', model: 'chat' },
+      defaultChoice: { kind: 'inherit' },
+      preset: {
+        inherited: 'acp',
+        options: [{ id: 'acp' }, { id: 'personal' }],
+        exclusiveProviders: { 'acp-antigravity': ['acp'] },
+        default: { kind: 'preset', id: 'personal' },
+      },
+    })
+    await renderPicker(ops, req)
+    expect(buttonWith('开始交接').disabled).toBe(true)
+    expect(textOf(container)).toContain('不适用于目标预设')
+
+    await act(async () => {
+      buttons()
+        .find((button) => button.textContent.includes('更改'))
+        .click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('DeepSeek')
+    expect(textOf(container)).not.toContain('Gemini Neon')
+    await act(async () => {
+      buttonWith('全局默认').click()
+      await Promise.resolve()
+    })
+    expect(buttonWith('开始交接').disabled).toBe(false)
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith(
+      'req-1',
+      expect.objectContaining({ kind: 'default', preset: { kind: 'preset', id: 'personal' } }),
+    )
+  })
+
+  it('submits the selected target preset with the target policy default model', async () => {
+    const ops = operations({
+      groups: [
+        {
+          id: 'acp-antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+        },
+      ],
+    })
+    const req = request({
+      defaultChoice: { kind: 'model', provider: 'acp-antigravity', model: 'gemini-4-neon' },
+      preset: {
+        inherited: 'acp',
+        options: [
+          {
+            id: 'acp',
+            models: {
+              allowProviders: ['acp-antigravity'],
+              default: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+            },
+          },
+        ],
+        default: { kind: 'preset', id: 'acp' },
+      },
+    })
+    await renderPicker(ops, req)
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith('req-1', {
+      kind: 'model',
+      provider: 'acp-antigravity',
+      model: 'gemini-4-neon',
+      preset: { kind: 'preset', id: 'acp' },
+      review: { enabled: false, rounds: 5 },
+    })
   })
 })

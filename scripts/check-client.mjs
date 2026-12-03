@@ -112,10 +112,42 @@ const stubRemoteMethod = () => Promise.resolve({ ok: false })
 const stubRemoteNamespace = new Proxy({}, { get: () => stubRemoteMethod })
 
 function createRemote() {
-  return new Proxy({}, { get: () => stubRemoteNamespace })
+  return new Proxy(
+    {},
+    {
+      get(_target, key) {
+        return key === '$on' ? stubRemoteMethod : stubRemoteNamespace
+      },
+    },
+  )
+}
+
+function snapshotSource(value) {
+  return {
+    getSnapshot: () => value,
+    subscribe: () => () => {},
+  }
 }
 
 function createContext(registrations, cleanups) {
+  const binding = {
+    sessionId: 'session-check',
+    ctx: { effect: (effect) => context.effect(effect) },
+    session: {
+      projections: {
+        faceOf(key) {
+          return key === 'agentPreset'
+            ? snapshotSource(null)
+            : snapshotSource({ next: null, lastUsed: null })
+        },
+      },
+      getSnapshot: () => ({ blank: true }),
+    },
+  }
+  const sessions = {
+    binding: (sessionId) => (sessionId === binding.sessionId ? binding : undefined),
+    subagentAddress: () => undefined,
+  }
   const context = {
     effect(effect) {
       const cleanup = effect()
@@ -126,11 +158,26 @@ function createContext(registrations, cleanups) {
         const snapshot = { items: [] }
         return { list: { getSnapshot: () => snapshot, subscribe: () => () => {} } }
       }
-      if (name === 'sessions') return { binding: () => undefined }
+      if (name === 'sessions') return sessions
       if (name === 'connection') {
         return { generation: { getSnapshot: () => undefined, subscribe: () => () => {} } }
       }
+      if (name === 'commandUi') return context.commandUi
       return undefined
+    },
+    plugin(Plugin) {
+      return new Plugin(context)
+    },
+    on: () => () => {},
+    reflect: {
+      provide(name, service) {
+        context[name] = service
+        const cleanup = () => {
+          if (context[name] === service) delete context[name]
+        }
+        cleanups.push(cleanup)
+        return cleanup
+      },
     },
     logger: () => ({
       debug() {},
@@ -141,7 +188,12 @@ function createContext(registrations, cleanups) {
     locale: {
       register: () => () => {},
       bind: () => (key) => key,
+      resolveText: (text) => (typeof text === 'string' ? text : text.en),
     },
+    commandUi: {
+      register: () => () => {},
+    },
+    sessions,
     slots: {
       inject(_name, register) {
         register()
@@ -240,14 +292,13 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
         )
       }
       const registrations = []
+      const cleanups = []
       try {
         const exports = loaded.factory(checkRequire)
         if (typeof exports.apply !== 'function') problems.push('missing apply export')
         if (!Array.isArray(exports.inject)) problems.push('missing inject export')
         if (typeof exports.apply === 'function') {
-          const cleanups = []
           exports.apply(createContext(registrations, cleanups))
-          for (const cleanup of cleanups) cleanup()
         }
       } catch (error) {
         problems.push(`apply failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -255,7 +306,7 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
       if (registrations.length === 0) problems.push('apply registered no slot component')
       for (const { options, component } of registrations) {
         try {
-          const injected = options.inject ? options.inject() : {}
+          const injected = options.inject ? options.inject('session-check') : {}
 
           renderToStaticMarkup(
             React.createElement(component, {
@@ -277,6 +328,8 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
               useAccess: () => true,
               useWorkspaceAccess: () => true,
               useSessionAccess: () => true,
+              locked: false,
+              renderSlot: () => null,
               inputActions: {},
               ...injected,
             }),
@@ -289,6 +342,7 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
           )
         }
       }
+      for (const cleanup of cleanups.toReversed()) cleanup()
     }
   }
 

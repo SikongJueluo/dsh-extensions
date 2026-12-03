@@ -71,11 +71,17 @@ interface WorkspaceWire {
   missing?: boolean
 }
 
+interface PresetModelPolicyWire {
+  allowProviders?: string[]
+  default?: RouteWire
+}
+
 interface PresetWire {
   id: string
   name?: string
   description?: string
   broken?: string
+  models?: PresetModelPolicyWire
 }
 
 type PresetChoice = { kind: 'inherit' } | { kind: 'preset'; id: string }
@@ -83,6 +89,7 @@ type PresetChoice = { kind: 'inherit' } | { kind: 'preset'; id: string }
 interface PresetRequestWire {
   inherited?: string
   options: PresetWire[]
+  exclusiveProviders?: Record<string, string[]>
   default: PresetChoice
   defaultIssue?: string
 }
@@ -419,6 +426,49 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return null
   }
 
+  function presetModelPolicy(
+    preset: PresetChoice = effectivePreset,
+  ): PresetModelPolicyWire | undefined {
+    const id = preset.kind === 'preset' ? preset.id : presetBlock?.inherited
+    return id === undefined ? undefined : (presetOption(id)?.models ?? undefined)
+  }
+
+  function modelProviderAllowed(
+    provider: string | undefined,
+    preset: PresetChoice = effectivePreset,
+  ): boolean {
+    const policy = presetModelPolicy(preset)
+    if (provider === undefined) return policy?.allowProviders === undefined
+    if (policy?.allowProviders !== undefined && !policy.allowProviders.includes(provider))
+      return false
+    const exclusiveOwners = presetBlock?.exclusiveProviders?.[provider]
+    if (exclusiveOwners === undefined) return true
+    const presetId = preset.kind === 'preset' ? preset.id : presetBlock?.inherited
+    return presetId !== undefined && exclusiveOwners.includes(presetId)
+  }
+
+  function providerForChoice(modelChoice: ModelChoice): string | undefined {
+    if (modelChoice.kind === 'model') return modelChoice.provider
+    return modelChoice.kind === 'inherit' ? request.inherited?.provider : request.fallback?.provider
+  }
+
+  function selectPreset(preset: PresetChoice) {
+    setPresetPick(preset)
+    if (modelFixed) return
+    const currentProvider = providerForChoice(effectiveChoice)
+    if (modelProviderAllowed(currentProvider, preset)) return
+    const modelPolicy = presetModelPolicy(preset)
+    const defaultRoute = modelPolicy?.default
+    if (defaultRoute !== undefined && modelProviderAllowed(defaultRoute.provider, preset)) {
+      setChoice({ kind: 'model', ...defaultRoute })
+      return
+    }
+    const catalogRoute = (catalog?.groups ?? [])
+      .filter((group) => modelProviderAllowed(group.id, preset))
+      .flatMap((group) => group.models.map((model) => ({ provider: group.id, model: model.id })))[0]
+    if (catalogRoute !== undefined) setChoice({ kind: 'model', ...catalogRoute })
+  }
+
   function presetName(id: string): string {
     const row = presetOption(id)
     const name = row?.name
@@ -451,11 +501,16 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   const modelIssue =
     !modelFixed && choice === null && request.defaultChoiceIssue ? request.defaultChoiceIssue : null
+  const effectiveProvider = providerForChoice(effectiveChoice)
+  const targetModelIssue =
+    !modelFixed && !modelProviderAllowed(effectiveProvider)
+      ? '所选模型不适用于目标预设，请重新选择'
+      : null
   const selectedPresetRow =
     effectivePreset.kind === 'preset' ? presetOption(effectivePreset.id) : null
   const presetIssue =
     presetBlock && presetPick === null && presetBlock.defaultIssue ? presetBlock.defaultIssue : null
-  const issueText = [modelIssue, presetIssue].filter(Boolean).join('；') || null
+  const issueText = [modelIssue, targetModelIssue, presetIssue].filter(Boolean).join('；') || null
 
   /** Send the final verdict to the host: model choice, preset, workspace, review. */
   function finalize() {
@@ -660,6 +715,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     const needle = query.trim().toLowerCase()
     const groups: CatalogGroup[] = []
     for (const group of catalog?.groups ?? []) {
+      if (!modelProviderAllowed(group.id)) continue
       const kept = group.models.filter((model) => {
         const haystack =
           `${model.name} ${model.id} ${model.description ?? ''} ${group.name}`.toLowerCase()
@@ -668,6 +724,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       if (kept.length > 0) groups.push({ id: group.id, name: group.name, models: kept })
     }
     const failures = (catalog?.failures ?? []).filter((failure) => {
+      if (!modelProviderAllowed(failure.id)) return false
       if (needle.length === 0) return true
       return `${failure.name} ${failure.id} ${failure.message}`.toLowerCase().includes(needle)
     })
@@ -675,26 +732,30 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return (
       <div className="dshx:flex dshx:flex-col">
         {searchBox('搜索模型 / 厂商…')}
-        <Entry
-          label={INHERIT_LABEL}
-          description={routeText(request.inherited, '沿用本会话的模型与强度')}
-          badge={isCurrentModel(effectiveChoice, 'inherit') ? CURRENT_BADGE : undefined}
-          busy={busy}
-          onPick={() => {
-            setChoice({ kind: 'inherit' })
-            setSection(null)
-          }}
-        />
-        <Entry
-          label={DEFAULT_LABEL}
-          description={routeText(request.fallback, '部署默认模型')}
-          badge={isCurrentModel(effectiveChoice, 'default') ? CURRENT_BADGE : undefined}
-          busy={busy}
-          onPick={() => {
-            setChoice({ kind: 'default' })
-            setSection(null)
-          }}
-        />
+        {modelProviderAllowed(request.inherited?.provider) ? (
+          <Entry
+            label={INHERIT_LABEL}
+            description={routeText(request.inherited, '沿用本会话的模型与强度')}
+            badge={isCurrentModel(effectiveChoice, 'inherit') ? CURRENT_BADGE : undefined}
+            busy={busy}
+            onPick={() => {
+              setChoice({ kind: 'inherit' })
+              setSection(null)
+            }}
+          />
+        ) : null}
+        {modelProviderAllowed(request.fallback?.provider) ? (
+          <Entry
+            label={DEFAULT_LABEL}
+            description={routeText(request.fallback, '部署默认模型')}
+            badge={isCurrentModel(effectiveChoice, 'default') ? CURRENT_BADGE : undefined}
+            busy={busy}
+            onPick={() => {
+              setChoice({ kind: 'default' })
+              setSection(null)
+            }}
+          />
+        ) : null}
         <div className={DIVIDER_CLASS} />
         {catalog === null && error === null ? (
           <div className={EMPTY_CLASS}>正在加载模型目录…</div>
@@ -821,7 +882,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           muted={!inheritedUsable}
           busy={busy}
           onPick={() => {
-            setPresetPick({ kind: 'inherit' })
+            selectPreset({ kind: 'inherit' })
             setSection(null)
           }}
         />
@@ -849,7 +910,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
               busy={busy}
               onPick={() => {
                 if (option.broken === undefined) {
-                  setPresetPick({ kind: 'preset', id: option.id })
+                  selectPreset({ kind: 'preset', id: option.id })
                   setSection(null)
                 }
               }}

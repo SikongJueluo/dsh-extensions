@@ -118,7 +118,7 @@ function RecentMenuSession({
     const signal = AbortSignal.any([abort.signal, lease.signal])
     void (async () => {
       try {
-        const next = await services.load(signal)
+        const next = await services.load(sessionId, signal)
         if (!signal.aborted) setModels(next)
       } catch (error: unknown) {
         if (!signal.aborted) {
@@ -131,7 +131,7 @@ function RecentMenuSession({
       abort.abort()
       openAbort.current?.abort()
     }
-  }, [lease, services, t])
+  }, [lease, services, t, sessionId])
 
   const open = (): void => {
     if (opening || locked || lease.signal.aborted) return
@@ -141,7 +141,7 @@ function RecentMenuSession({
     const signal = AbortSignal.any([abort.signal, lease.signal])
     void (async () => {
       try {
-        const next = await services.load(signal)
+        const next = await services.load(sessionId, signal)
         if (signal.aborted) return
         setModels(next)
         if (next.length === 0) return
@@ -226,7 +226,7 @@ function RecentDialogSession({ controller, services, t, request }: RecentDialogS
     setRefreshing(true)
     void (async () => {
       try {
-        const models = await services.load(request.signal)
+        const models = await services.load(request.sessionId, request.signal)
         if (controller.getSnapshot() !== request) return
         if (models.length === 0) {
           controller.close()
@@ -358,7 +358,10 @@ export function registerRecentModels(ctx: DshClientContext): void {
     'more-providers: recent model locale',
   )
   const controller = createRecentDialogController()
-  const services = createRecentServices(ctx.remote.session)
+  const services = createRecentServices(ctx.remote.session, (sessionId) => {
+    const directories = ctx.get('modelDirectories')
+    return directories?.directoryFor(sessionId)
+  })
   const connection = ctx.get('connection')
   const globalAccess = ctx.get('remoteAccess')
   const sessionAccess = ctx.get('uiSession')

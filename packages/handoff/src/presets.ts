@@ -4,6 +4,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
+import type { PresetModelPolicyShim } from './shims.js'
 import type { PresetChoice } from './choice.js'
 import { PACKAGE_NAME } from './identity.js'
 
@@ -13,12 +14,14 @@ export interface PresetOption {
   readonly name?: string
   readonly description?: string
   readonly broken?: string
+  readonly models?: PresetModelPolicyShim
 }
 
 /** The preset roster relevant to one origin session. */
 export interface PresetRoster {
   readonly inherited?: string
   readonly options: readonly PresetOption[]
+  readonly exclusiveProviders: Readonly<Record<string, readonly string[]>>
 }
 
 /** What the spawn path mounts into the fresh session. */
@@ -42,6 +45,8 @@ export async function snapshotPresets(
   if (presets === undefined) return undefined
   try {
     const inherited = presets.composedPreset(agent.ctx)
+    const presetKit = ctx.get('presetKit')
+    const exclusiveProviders = presetKit?.snapshot?.().exclusiveProviders ?? {}
     const rows = (await presets.list()).toSorted(
       (left, right) =>
         (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER) ||
@@ -49,16 +54,19 @@ export async function snapshotPresets(
     )
     const options: PresetOption[] = []
     for (const row of rows) {
+      const models = presetKit?.policyFor(row.id)?.models
       options.push({
         id: row.id,
         ...(row.name === undefined ? {} : { name: row.name }),
         ...(row.description === undefined ? {} : { description: row.description }),
         ...(row.broken === undefined ? {} : { broken: row.broken }),
+        ...(models === undefined ? {} : { models }),
       })
     }
     return {
       ...(inherited === undefined ? {} : { inherited }),
       options,
+      exclusiveProviders,
     }
   } catch (error) {
     ctx
@@ -115,7 +123,12 @@ export async function mountedPreset(
   const id = resolved.id
   return {
     id,
-    setup: async (agentCtx: Parameters<NonNullable<CreateAgentOptions['setup']>>[0]) => {
+    setup: async (
+      agentCtx: Parameters<NonNullable<CreateAgentOptions['setup']>>[0],
+      setupAgent: Agent,
+    ) => {
+      const selection = setupAgent.model.current()
+      if (selection !== undefined) setupAgent.model.select(selection)
       await presets.mount(agentCtx, id)
     },
   }
