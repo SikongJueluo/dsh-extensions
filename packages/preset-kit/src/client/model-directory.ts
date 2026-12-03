@@ -193,7 +193,9 @@ export class ModelDirectory {
     error: null,
   })
 
-  private generation = 0
+  private catalogGeneration = 0
+  private selectionGeneration = 0
+  private selectionError: string | null = null
   private disposed = false
   private catalogDefault: ModelSelection | null = null
   private readonly stopPreset: () => void
@@ -217,21 +219,28 @@ export class ModelDirectory {
 
   async load(): Promise<ModelDirectoryState> {
     if (this.disposed) throw new Error('model directory is disposed')
-    const generation = ++this.generation
-    this.store.set({ ...this.store.getSnapshot(), status: 'loading', error: null })
+    const generation = ++this.catalogGeneration
+    const selectionGeneration = this.selectionGeneration
+    const selectionWasPending = this.store.getSnapshot().pending !== null
+    this.updateCatalog({ status: 'loading', error: null })
     try {
       const [catalog, snapshot] = await Promise.all([this.loadCatalog(), this.loadPresetKit()])
-      if (this.disposed || generation !== this.generation) return this.store.getSnapshot()
+      if (this.disposed || generation !== this.catalogGeneration) return this.store.getSnapshot()
       const presetValue = this.binding.session.projections.faceOf('agentPreset').getSnapshot()
       const presetId = typeof presetValue === 'string' ? presetValue : undefined
       const groups = this.visibleGroups(catalog.groups, snapshot, presetId)
       this.catalogDefault = catalog.default
-      this.store.set({
-        ...this.store.getSnapshot(),
-        current: this.selectionOf(
-          this.binding.session.projections.faceOf('modelSelection').getSnapshot(),
-          catalog,
-        ),
+      const canSyncSelection =
+        !selectionWasPending && selectionGeneration === this.selectionGeneration
+      this.updateCatalog({
+        ...(canSyncSelection
+          ? {
+              current: this.selectionOf(
+                this.binding.session.projections.faceOf('modelSelection').getSnapshot(),
+                catalog,
+              ),
+            }
+          : {}),
         groups,
         failures: catalog.failures.filter(
           (failure) =>
@@ -243,16 +252,27 @@ export class ModelDirectory {
       })
       return this.store.getSnapshot()
     } catch (error) {
-      if (!this.disposed && generation === this.generation) {
-        this.store.set({ ...this.store.getSnapshot(), status: 'error', error: errorMessage(error) })
+      if (!this.disposed && generation === this.catalogGeneration) {
+        this.updateCatalog({ status: 'error', error: errorMessage(error) })
       }
       throw error
     }
   }
 
+  private updateCatalog(update: Omit<Partial<ModelDirectoryState>, 'pending'>): void {
+    const state = this.store.getSnapshot()
+    this.store.set({
+      ...state,
+      ...update,
+      ...(state.pending !== null ? { status: 'selecting' } : {}),
+      ...(this.selectionError === null ? {} : { status: 'error', error: this.selectionError }),
+    })
+  }
+
   async select(selection: ModelSelection): Promise<void> {
     if (this.disposed) throw new Error('model directory is disposed')
-    const generation = ++this.generation
+    const generation = ++this.selectionGeneration
+    this.selectionError = null
     this.store.set({
       ...this.store.getSnapshot(),
       status: 'selecting',
@@ -300,7 +320,7 @@ export class ModelDirectory {
         if (!result.ok) throw result.error
         selected = result.value.selected
       }
-      if (this.disposed || generation !== this.generation) return
+      if (this.disposed || generation !== this.selectionGeneration) return
       this.store.set({
         ...this.store.getSnapshot(),
         current: selected,
@@ -309,12 +329,13 @@ export class ModelDirectory {
         error: null,
       })
     } catch (error) {
-      if (!this.disposed && generation === this.generation) {
+      if (!this.disposed && generation === this.selectionGeneration) {
+        this.selectionError = errorMessage(error)
         this.store.set({
           ...this.store.getSnapshot(),
           pending: null,
           status: 'error',
-          error: errorMessage(error),
+          error: this.selectionError,
         })
       }
       throw error
@@ -323,7 +344,9 @@ export class ModelDirectory {
 
   resetConnected(): void {
     if (this.disposed) return
-    this.generation += 1
+    this.catalogGeneration += 1
+    this.selectionGeneration += 1
+    this.selectionError = null
     this.catalogDefault = null
     this.store.set({
       ...this.store.getSnapshot(),
@@ -338,7 +361,6 @@ export class ModelDirectory {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.generation += 1
     this.stopPreset()
     this.stopSelection()
   }

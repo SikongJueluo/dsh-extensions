@@ -3,11 +3,19 @@ import * as React from 'react'
 import { act, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { Context } from '@deepseek-ai/cordis'
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ModelCatalog, ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { createRecentDialogController } from '../../more-providers/src/client/recent-models.js'
+import { createRecentServices } from '../../more-providers/src/client/recent-services.js'
+import { MenuRecentModels } from '../../more-providers/src/client/recent.js'
+import { deferred } from '../../more-providers/test/recent-fixtures.js'
 import { en } from '../src/client/locales.js'
 import { ModelSelect } from '../src/client/model-select.js'
-import type { ModelDirectoryState } from '../src/client/model-directory.js'
+import { ModelDirectory, type ModelDirectoryState } from '../src/client/model-directory.js'
 import { createOverlayTarget } from '../src/client/overlay-target.js'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, React })
@@ -47,21 +55,45 @@ afterEach(async () => {
   root = undefined
   container?.remove()
   container = undefined
+  vi.unstubAllGlobals()
 })
 
 type SelectProps = ComponentProps<typeof ModelSelect>
 type OptionsOwner = Pick<
   PropsRuntime<'conversation.input.model.options'>,
-  'dismiss' | 'reportFailure'
+  'locked' | 'dismiss' | 'reportFailure'
 >
 
-async function renderModelSelect(initial = ready, selectionError?: string) {
+const translateModel: SelectProps['t'] = (key, params) =>
+  en[key].replaceAll(/\{(\w+)\}/gu, (_match, name: string) => String(params?.[name]))
+const translateRecent = (key: string) => (key === 'entry' ? 'Recent models' : key)
+
+async function mountModelSelect(props: Omit<SelectProps, 'overlayTarget' | 't'>) {
   const host = document.createElement('div')
   document.body.append(host)
   container = host
   const overlay = createOverlayTarget()
   const mounted = createRoot(host)
   root = mounted
+  await act(async () =>
+    mounted.render(
+      <>
+        <div data-seat="toolbar">
+          <ModelSelect {...props} t={translateModel} overlayTarget={overlay.store} />
+        </div>
+        <div data-seat="overlay">
+          <overlay.OverlayTargetSlot />
+        </div>
+      </>,
+    ),
+  )
+  const toolbar = host.querySelector('[data-seat="toolbar"]')
+  const target = host.querySelector('[data-seat="overlay"]')
+  if (toolbar === null || target === null) throw new Error('Expected both slot seats')
+  return { toolbar, target }
+}
+
+async function renderModelSelect(initial = ready, selectionError?: string) {
   let state = initial
   const listeners = new Set<() => void>()
   const setState = (next: ModelDirectoryState) => {
@@ -77,10 +109,9 @@ async function renderModelSelect(initial = ready, selectionError?: string) {
   })
   const teamwork = vi.fn(() => {})
   const openRecent = vi.fn()
-  const props: SelectProps = {
+  const seats = await mountModelSelect({
     locked: false,
     available: true,
-    overlayTarget: overlay.store,
     directory: {
       getSnapshot: () => state,
       subscribe: (listener) => {
@@ -93,8 +124,6 @@ async function renderModelSelect(initial = ready, selectionError?: string) {
     load: () => {},
     select,
     resolveText: String,
-    t: (key, params) =>
-      en[key].replaceAll(/\{(\w+)\}/gu, (_match, name: string) => String(params?.[name])),
     renderSlot: (name, owner, options) => {
       if (name !== 'conversation.input.model.options') return options?.fallback ?? null
       const { dismiss, reportFailure } = owner as OptionsOwner
@@ -123,23 +152,8 @@ async function renderModelSelect(initial = ready, selectionError?: string) {
         </>
       )
     },
-  }
-  await act(async () =>
-    mounted.render(
-      <>
-        <div data-seat="toolbar">
-          <ModelSelect {...props} />
-        </div>
-        <div data-seat="overlay">
-          <overlay.OverlayTargetSlot />
-        </div>
-      </>,
-    ),
-  )
-  const toolbar = host.querySelector('[data-seat="toolbar"]')
-  const target = host.querySelector('[data-seat="overlay"]')
-  if (toolbar === null || target === null) throw new Error('Expected both slot seats')
-  return { toolbar, target, select, teamwork, openRecent, setState }
+  })
+  return { ...seats, select, teamwork, openRecent, setState }
 }
 
 function button(label: string, within: ParentNode = document) {
@@ -277,6 +291,122 @@ it('does not let an earlier selection close a newly opened menu', async () => {
   expect(trigger.getAttribute('aria-expanded')).toBe('true')
   expect(document.querySelector('[role="menu"]')?.textContent).toContain('Recent models')
 })
+
+it.each(['refresh first', 'selection first', 'refresh fails'])(
+  'keeps the selection locked and shows a writer-held error when Recent remounts (%s)',
+  async (order) => {
+    const sessionId = SessionId('session-1')
+    const catalog: ModelCatalog = {
+      default: { provider: group.id, model: 'flash' },
+      routableProviders: [group.id],
+      groups: [group],
+      failures: [],
+    }
+    const attempted = { provider: group.id, model: 'chat' }
+    const failure = {
+      ok: false as const,
+      error: new RemoteError('session/writer-held', 'Session is locked by another writer', {
+        sessionId,
+      }),
+    }
+    const selecting = deferred<typeof failure>()
+    const refreshing = deferred<ModelCatalog>()
+    const loadCatalog = vi.fn(async () => catalog)
+    const remote = {
+      modelCatalog: async () => ({ ok: true, value: catalog }),
+      selectModel: vi.fn(() => selecting.promise),
+    }
+    const binding = {
+      sessionId,
+      session: {
+        projections: {
+          faceOf: (name: string) => ({
+            getSnapshot: () =>
+              name === 'agentPreset' ? 'standard' : { next: null, lastUsed: null },
+            subscribe: () => () => {},
+          }),
+        },
+      },
+    } as SessionBinding
+    const directory = new ModelDirectory(
+      { remote: { session: remote } } as unknown as Context,
+      binding,
+      loadCatalog,
+      async () => ({ revision: 1, presets: {}, exclusiveProviders: {} }),
+    )
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ models: [{ provider: group.id, model: 'flash', usedAt: 1 }] }),
+    )
+    const services = createRecentServices(remote, () => directory)
+    const controller = createRecentDialogController()
+    const lease = { id: 1, signal: new AbortController().signal }
+    const access = { getSnapshot: () => lease, subscribe: () => () => {}, dispose: () => {} }
+    await directory.load()
+    try {
+      const { toolbar, target } = await mountModelSelect({
+        locked: false,
+        available: true,
+        directory: directory.store,
+        load: () => {},
+        select: (selection) => directory.select(selection),
+        resolveText: String,
+        renderSlot: (name, owner, options) =>
+          name === 'conversation.input.model.options' ? (
+            <MenuRecentModels
+              {...(owner as OptionsOwner)}
+              sessionId={sessionId}
+              services={services}
+              controller={controller}
+              access={access}
+              t={translateRecent}
+            />
+          ) : (
+            (options?.fallback ?? null)
+          ),
+      })
+      const trigger = button('DeepSeek-V4.1', toolbar)
+      await click(trigger)
+      expect(button('Recent models', target).disabled).toBe(false)
+      await click(button('Model', target))
+      await click(button('DeepSeek Chat', target))
+      expect(remote.selectModel).toHaveBeenCalledExactlyOnceWith({ sessionId, ...attempted })
+      await click(trigger)
+      loadCatalog.mockReturnValueOnce(refreshing.promise)
+      await click(trigger)
+      expect(loadCatalog).toHaveBeenCalledTimes(3)
+      expect(directory.store.getSnapshot()).toMatchObject({
+        status: 'selecting',
+        pending: attempted,
+      })
+      expect(trigger.getAttribute('aria-busy')).toBe('true')
+
+      if (order === 'refresh first') {
+        await act(async () => refreshing.resolve(catalog))
+        expect(button('Recent models', target).disabled).toBe(true)
+        expect(directory.store.getSnapshot()).toMatchObject({
+          status: 'selecting',
+          pending: attempted,
+        })
+      }
+      await act(async () => selecting.resolve(failure))
+      if (order === 'selection first') await act(async () => refreshing.resolve(catalog))
+      if (order === 'refresh fails') {
+        await act(async () => refreshing.reject(new Error('Catalog refresh failed')))
+      }
+      expect(directory.store.getSnapshot()).toMatchObject({
+        status: 'error',
+        pending: null,
+        error: failure.error.message,
+      })
+      expect(trigger.getAttribute('aria-busy')).toBe('false')
+      expect(trigger.getAttribute('aria-expanded')).toBe('true')
+      expect(target.querySelector('[role="alert"]')?.textContent).toContain(failure.error.message)
+      if (order !== 'refresh fails') expect(button('Recent models', target).disabled).toBe(false)
+    } finally {
+      directory.dispose()
+    }
+  },
+)
 
 it('returns to the root menu if the current model stops offering reasoning', async () => {
   const { toolbar, select, setState } = await renderModelSelect()

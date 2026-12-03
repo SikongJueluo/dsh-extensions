@@ -145,7 +145,7 @@ export function ModelSelect({
     selectedModel?.name ?? t(state.status === 'loading' ? 'trigger.loading' : 'trigger.fallback')
   const triggerLabel = effortLabel === undefined ? modelName : `${modelName} · ${effortLabel}`
   const busy = state.status === 'selecting'
-  const actionError = slotError ?? state.error
+  const actionError = state.error ?? slotError
   const catalogFailure = state.failures.length > 0
 
   function renderModelLabel(

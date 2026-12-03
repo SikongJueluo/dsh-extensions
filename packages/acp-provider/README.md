@@ -21,3 +21,5 @@ backends:
 **权限边界：**三个 DSH 权限档位分别请求 ACP `plan` / `default` / `auto`；每个收到的 ACP 审批请求一律拒绝，无拒绝选项则取消。模式是给后端的协议设置，不是操作系统沙箱；无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。这个版本没有 MCP 工具桥、原生审批桥、独立工具卡或图片透传。
 
 在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。
+
+**隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题。
