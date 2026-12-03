@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ACP conversation provider",
+    "description": "Use local ACP backends as isolated conversation presets. Each backend shares a process, resumes its sessions and denies incoming tool permission requests."
+  }
+}

@@ -27,12 +27,13 @@
 - **通用注册化架构（不绑死 Antigravity）**：
   - 核心引擎（`AcpRuntime` + `AcpLlmAdapter`）完全协议无关、零 vendor 硬编码；
   - 对外暴露 Cordis Service `ctx.acpProvider.registerBackend(spec)`，外部插件可注册任意 ACP harness（如未来 Claude Code / Codex ACP），随调用方 fiber 自动注销 `LlmAdapter`、`presetKit` preset 并关闭子进程；
+  - 外部后端按实报能力支持。缺少思考强度就不展示；后端若不能表示所需权限模式，仍可读取目录，但在提交用户文本前明确报不支持，不静默放宽权限。
   - 可选方言层 `AcpDialect` 仅抽象 Phase 0 已实测的两个真实厂商差异点：`sessionNewMeta(append)` 与 `parseCatalog(sessionNew)`（不预埋猜测钩子）。
 - **进程模型与两级内存回收**：
   - 每个已注册后端采用 **单长驻子进程按 `sessionId` 多路复用**（懒启动；异常退出后下次请求自动重拉并走 `session/resume`）；
   - **会话级 LRU 上限**（默认 `maxActiveSessions: 7`）：超限时对最久空闲（非运行中）会话调 `session/close` 释放进程内内存，但保留 `storageDomain` 映射，切回时自动 `session/resume`；
   - **进程级空闲关闭**（默认 `idleShutdownMs: 600_000`，10 分钟；`0` 表示不自动关）：所有会话空闲且无运行中 turn 超过阈值后优雅 `SIGTERM` 关闭子进程释放基础内存（~300MB），下次请求懒重启并恢复。
-- **持久化存储**：使用 `ctx.storageDomain`（独立域 `acp-provider`，键按 `(backendId, sessionId)` 隔离，值含 `{ backendId, acpSessionId, cwd, updatedAt }`），天然避免 DSH fork 子会话继承并污染父会话的 Antigravity 上下文。
+- **持久化存储**：使用 `ctx.storageDomain`（物理域 `acp_provider`；DSH 0.2.2-rc.5 的 `defineDomain` 不接受连字符，插件名仍为 `dsh-acp-provider`，键按 `(backendId, sessionId)` 隔离，值含 `{ backendId, acpSessionId, cwd, updatedAt }`），天然避免 DSH fork 子会话继承并污染父会话的 Antigravity 上下文。
 - **`session/resume` 失败策略**：**fail-closed**，直接抛出带明确原因的 `LlmError`（提示用户开启新会话），绝不静默 `session/new` 丢上下文。
 - **工具进度与未接审批兜底**：
   - ACP `tool_call` / `tool_call_update` 简短状态写入 `reasoning-delta`，保持 `text-delta` 纯净（不污染 `/handoff` 与 `dsh-triggers` 正文交付）；

@@ -1,0 +1,23 @@
+# dsh-acp-provider
+
+把实现 Agent Client Protocol 的本地可执行文件接入 DSH，作为独占 preset 的模型后端。只含 Host 插件；依赖 `dsh-preset-kit`、模型服务、会话投影和持久化 `storageDomain`。不安装、不登录或更新任何外部程序。
+
+`config: {}` 注册 `acp` preset 和 `acp-antigravity` provider。进程不会在插件挂载时启动；首次读取模型目录或调用模型才启动 `agy acp`。使用者自行在隔离环境配置可执行文件和登录态。首次空白会话使用账号目录公布的默认模型；已经选择的模型不会被覆盖。目录探测使用临时 ACP 会话，不写入 DSH 会话映射。
+
+```yaml
+backends:
+  antigravity:
+    maxActiveSessions: 7
+    idleShutdownMs: 600000
+    handoffDefaultPreset: personal
+```
+
+`backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的两个可选接口是 `sessionNewMeta(append)`（返回 `_meta` 的值）和 `parseCatalog(sessionNew)`。
+
+每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户文本；内部工具状态进入思考区，不进入回复正文。
+
+**通用后端按能力接入。** 只使用该会话实际公布的模型、强度和模式；没有对应的思考强度就不展示。能列出模型不等于能执行对话：后端若不能表示并确认会话要求的权限模式，会在发送用户文本前报不兼容，不会猜测参数或降级到无权限约束的执行。
+
+**权限边界：**三个 DSH 权限档位分别请求 ACP `plan` / `default` / `auto`；每个收到的 ACP 审批请求一律拒绝，无拒绝选项则取消。模式是给后端的协议设置，不是操作系统沙箱；无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。这个版本没有 MCP 工具桥、原生审批桥、独立工具卡或图片透传。
+
+在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。

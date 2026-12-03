@@ -1,0 +1,4 @@
+- insert:
+    - id: acp-provider
+      name: dsh-acp-provider
+      config: {}

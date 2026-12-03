@@ -1,0 +1,4 @@
+- insert:
+    - id: acp-provider
+      name: '/home/sikongjueluo/Projects/dsh-extensions/packages/acp-provider/lib/index.js'
+      config: {}
