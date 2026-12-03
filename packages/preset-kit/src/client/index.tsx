@@ -17,6 +17,7 @@ import type { ModelSelectInjected } from './model-select.js'
 import { ModelDirectoryResolver } from './model-directory.js'
 import type { ModelDirectoryState } from './model-directory.js'
 import { en, zh, type ModelKey } from './locales.js'
+import { createOverlayTarget } from './overlay-target.js'
 import './styles.css'
 
 const NS = 'model'
@@ -57,6 +58,13 @@ export function apply(ctx: Context & DshClientContext): void {
   }, 'dsh-preset-kit: model selection locale')
   const t = ctx.locale.bind(NS)
   ctx.plugin(ModelDirectoryResolver)
+  const overlay = createOverlayTarget()
+  ctx.slots.inject('shell.overlay', () =>
+    ctx.slots.register(
+      { name: 'shell.overlay', id: 'dsh-preset-kit.model-menu' },
+      overlay.OverlayTargetSlot,
+    ),
+  )
   ctx.inject(['commandUi', 'modelDirectories'], (scope) => {
     const commandUi = scope.commandUi
     const directories = scope.modelDirectories
@@ -134,6 +142,7 @@ export function apply(ctx: Context & DshClientContext): void {
         'conversation.input.model.options': { kind: 'list', scope: 'session' },
       },
       inject: (sessionId) => ({
+        overlayTarget: overlay.store,
         available: scope.sessions.subagentAddress(sessionId) === undefined,
         directory: scope.modelDirectories.directoryFor(sessionId).store,
         load: () => {

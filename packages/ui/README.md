@@ -62,9 +62,11 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
    popup is open: a top-layer box paints above every stacking context and
    ignores ancestor `transform` / `filter` / `contain` / `overflow`, so a host
    surface that is animated, blurred or scroll-clipped cannot cover or cut the
-   popup — the failure mode the fixed-position portal had before. Any new
-   component that portals a popup must use `useTopLayer` on its anchor, keep the
-   anchor zero-sized, and rely on `z-index` only as the pre-top-layer fallback.
+   popup — the failure mode the fixed-position portal had before. New in-subtree
+   popup portals use `useTopLayer` on a zero-sized anchor, with `z-index` only as
+   the pre-top-layer fallback. The preset-kit model menu instead mounts in its
+   own `shell.overlay` target: this escapes composer clipping without painting
+   over the team contribution's host-managed tooltip.
    Dialogs keep Base UI's focus trap, Escape handling, and focus return. `Select` defaults to an `align="start"` popup and offers
    `variant="ghost"` for DSH inline selectors; it stays the shared control for
    ordinary selects. Pass `align="end"` when the control sits at the right edge

@@ -58,6 +58,7 @@
     "@deepseek-ai/schemastery": "^3.19.0"
   },
   "devDependencies": {
+    "@base-ui/react": "catalog:",
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/dsh-agent": "catalog:",
     "@deepseek-ai/dsh-agent-preset-registry": "catalog:",
@@ -78,7 +79,11 @@
     "@dsh-extensions/ui": "workspace:*",
     "@tailwindcss/vite": "catalog:",
     "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "jsdom": "catalog:",
+    "lucide-react": "catalog:",
     "react": "catalog:",
+    "react-dom": "catalog:",
     "tailwindcss": "catalog:",
     "vite": "catalog:",
     "vitest": "^3.2.4"
