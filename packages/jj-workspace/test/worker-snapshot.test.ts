@@ -137,7 +137,10 @@ function agentOf(id: string, cwd: string, origin?: 'subagent'): Agent {
   const sessionId = SessionId(id)
   return {
     id: sessionId,
-    session: { header: { id: sessionId, cwd, ...(origin === undefined ? {} : { origin }) } },
+    session: {
+      id: sessionId,
+      header: { id: sessionId, cwd, ...(origin === undefined ? {} : { origin }) },
+    },
   } as unknown as Agent
 }
 
@@ -147,6 +150,20 @@ async function probeType(path: string): Promise<{ type: string } | undefined> {
     return { type: (await lstat(path)).isDirectory() ? 'directory' : 'file' }
   } catch {
     return undefined
+  }
+}
+
+/** A promise with its resolver, so a test can pause a host seam until it says so. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  const settlers: (() => void)[] = []
+  const promise = new Promise<void>((settle) => {
+    settlers.push(settle)
+  })
+  return {
+    promise,
+    resolve: () => {
+      settlers.shift()?.()
+    },
   }
 }
 
@@ -164,7 +181,7 @@ function trueHost(fixture: Fixture): [SnapshotHost, HostCalls] {
       calls.resolutions.push(cwd)
       return findJjWorkspaceRoot(probeType, cwd, signal)
     },
-    snapshot: async (_agent, root) => {
+    snapshot: async (_session, root) => {
       calls.snapshots.push(root)
       await run(fixture.env, root, ['util', 'snapshot'])
     },
@@ -173,6 +190,28 @@ function trueHost(fixture: Fixture): [SnapshotHost, HostCalls] {
     },
   }
   return [host, calls]
+}
+
+/** Wrap the real host with one replacement snapshot seam, keeping its other seams intact. */
+function withSnapshot(realHost: SnapshotHost, snapshot: SnapshotHost['snapshot']): SnapshotHost {
+  return {
+    logicalCwd: (agent) => realHost.logicalCwd(agent),
+    workspaceRoot: (cwd, signal) => realHost.workspaceRoot(cwd, signal),
+    snapshot,
+    warn: (error) => {
+      realHost.warn(error)
+    },
+  }
+}
+
+/** The snapshotter's private record map, read by tests that assert ownership release. */
+function recordsOf(snapshotter: WorkerSnapshotter): Map<string, unknown> {
+  return (snapshotter as unknown as { records: Map<string, unknown> }).records
+}
+
+/** The snapshotter the service owns, read by wiring tests that assert ownership release. */
+function snapshotsOf(service: JjWorktreeService): WorkerSnapshotter {
+  return (service as unknown as { snapshots: WorkerSnapshotter }).snapshots
 }
 
 /** Mount one post-execute listener on a real Cordis context. */
@@ -189,8 +228,9 @@ async function postExec(
   agent: Agent,
   body: () => Promise<void> = async () => {},
   isError = false,
+  signal: AbortSignal = new AbortController().signal,
 ): Promise<DecisionLike> {
-  const exec = { name, agent, arguments: {}, signal: new AbortController().signal }
+  const exec = { name, agent, arguments: {}, signal }
   const result = { isError, content: [{ type: 'text', text: 'native' }], value: {} }
   return ctx.waterfall('tools/post-execute', exec, result, async () => {
     await body()
@@ -433,6 +473,578 @@ describe('worker 自动快照（A4–A8）', () => {
     }
   })
 
+  it('B1：快照进行期间同 agent 再写，不会被这次快照的收尾清掉，下一次 flush 补上', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const gated = deferred()
+      const release = deferred()
+      let attempts = 0
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        attempts += 1
+        if (attempts === 2) {
+          gated.resolve()
+          await release.promise
+          return
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const ctx = withListener(new WorkerSnapshotter(host, new AbortController().signal))
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'first.txt'), '1\n')
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt'])
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'second.txt'), '2\n')
+      })
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+
+      const flushing = postExec(ctx, 'wait_agent', worker)
+      await gated.promise
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'third.txt'), '3\n')
+      })
+      release.resolve()
+      await flushing
+      expect(calls.warns).toStrictEqual([])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt'])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.snapshots).toStrictEqual([fixture.workspace, fixture.workspace])
+      expect(await summary(fixture, 'w1@')).toStrictEqual([
+        'A first.txt',
+        'A second.txt',
+        'A third.txt',
+      ])
+
+      const settled = attempts
+      await postExec(ctx, 'wait_agent', worker)
+      expect(attempts).toBe(settled)
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('B2：已取消的写静默跳过；进行中的快照被取消不 warn，dirty 留给下一次正常 flush', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const started = deferred()
+      const controller = new AbortController()
+      let hanging = false
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        if (!hanging) {
+          hanging = true
+          started.resolve()
+          await new Promise<never>((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('snapshot aborted')), {
+              once: true,
+            })
+          })
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const ctx = withListener(new WorkerSnapshotter(host, new AbortController().signal))
+
+      await postExec(ctx, 'edit', worker, async () => {}, false, AbortSignal.abort())
+      expect(calls.resolutions).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([])
+      expect(calls.warns).toStrictEqual([])
+
+      const writing = postExec(
+        ctx,
+        'edit',
+        worker,
+        async () => {
+          await writeFile(join(fixture.workspace, 'cancelled.txt'), 'c\n')
+        },
+        false,
+        controller.signal,
+      )
+      await started.promise
+      controller.abort()
+      await writing
+      expect(calls.warns).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([])
+      expect(await summary(fixture, 'w1@')).toStrictEqual([])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.warns).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A cancelled.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('两个 worker 共用同一 workspace：各写两个文件，flush 后全部进入 jj diff', async () => {
+    const fixture = await makeFixture()
+    try {
+      const firstWorker = agentOf('sess-worker-a', fixture.workspace, 'subagent')
+      const secondWorker = agentOf('sess-worker-b', fixture.workspace, 'subagent')
+      const lead = agentOf('sess-lead', fixture.repo)
+      const [host, calls] = trueHost(fixture)
+      const ctx = withListener(new WorkerSnapshotter(host, new AbortController().signal))
+
+      await postExec(ctx, 'edit', firstWorker, async () => {
+        await writeFile(join(fixture.workspace, 'a1.txt'), 'a1\n')
+      })
+      await postExec(ctx, 'edit', secondWorker, async () => {
+        await writeFile(join(fixture.workspace, 'b1.txt'), 'b1\n')
+      })
+      await postExec(ctx, 'edit', firstWorker, async () => {
+        await writeFile(join(fixture.workspace, 'a2.txt'), 'a2\n')
+      })
+      await postExec(ctx, 'edit', secondWorker, async () => {
+        await writeFile(join(fixture.workspace, 'b2.txt'), 'b2\n')
+      })
+      expect(calls.snapshots).toStrictEqual([fixture.workspace, fixture.workspace])
+
+      await postExec(ctx, 'wait_agent', lead)
+      expect(calls.warns).toStrictEqual([])
+      expect(await summary(fixture, 'w1@')).toStrictEqual([
+        'A a1.txt',
+        'A a2.txt',
+        'A b1.txt',
+        'A b2.txt',
+      ])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('失败后下一次 flush 走真实快照，文件真的进入 jj diff', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      let failFirst = true
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        if (failFirst) {
+          failFirst = false
+          calls.snapshots.push(root)
+          throw new Error('jj: working copy is locked')
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const ctx = withListener(new WorkerSnapshotter(host, new AbortController().signal))
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'retry.txt'), 'retry\n')
+      })
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+      expect(calls.warns).toHaveLength(1)
+      expect(await summary(fixture, 'w1@')).toStrictEqual([])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.snapshots).toStrictEqual([fixture.workspace, fixture.workspace])
+      expect(calls.warns).toHaveLength(1)
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A retry.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('在途快照失败不会被 reset 丢到已脱离 map 的旧记录上，下一次 flush 会重试', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const gated = deferred()
+      const release = deferred()
+      let attempts = 0
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        attempts += 1
+        if (attempts === 2) {
+          gated.resolve()
+          await release.promise
+          throw new Error('jj: working copy is locked')
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'first.txt'), '1\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'second.txt'), '2\n')
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt'])
+
+      const flushing = postExec(ctx, 'wait_agent', worker)
+      await gated.promise
+      snapshotter.resetTurn(worker.id)
+      release.resolve()
+      await flushing
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt'])
+      expect(calls.warns).toHaveLength(1)
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(attempts).toBe(3)
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt', 'A second.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('旧 flush 的收尾不会删掉同 agent 新 turn 的记录与待补', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const gated = deferred()
+      const release = deferred()
+      let attempts = 0
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        attempts += 1
+        if (attempts === 2) {
+          gated.resolve()
+          await release.promise
+          return
+        }
+        if (attempts === 3) return
+        await realHost.snapshot(session, root, signal)
+      })
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'first.txt'), '1\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'second.txt'), '2\n')
+      })
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+
+      const flushing = postExec(ctx, 'wait_agent', worker)
+      await gated.promise
+      snapshotter.resetTurn(worker.id)
+      const thirdWritten = deferred()
+      const third = postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'third.txt'), '3\n')
+        thirdWritten.resolve()
+      })
+      await thirdWritten.promise
+      expect(attempts).toBe(2)
+      release.resolve()
+      await flushing
+      await third
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'fourth.txt'), '4\n')
+      })
+      await postExec(ctx, 'wait_agent', worker)
+      expect(attempts).toBe(4)
+      expect(await summary(fixture, 'w1@')).toStrictEqual([
+        'A first.txt',
+        'A fourth.txt',
+        'A second.txt',
+        'A third.txt',
+      ])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('取消探根不丢已成功写的通知，随后一次正常 flush 把文件快照进 jj', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const calls: HostCalls = { snapshots: [], resolutions: [], warns: [] }
+      const started = deferred()
+      const controller = new AbortController()
+      let probes = 0
+      const host: SnapshotHost = {
+        logicalCwd: (agent) => agent.session.header.cwd ?? fixture.repo,
+        workspaceRoot: async (cwd, signal) => {
+          probes += 1
+          if (probes === 1) {
+            started.resolve()
+            await new Promise<never>((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(new Error('probe aborted')), {
+                once: true,
+              })
+            })
+          }
+          calls.resolutions.push(cwd)
+          return findJjWorkspaceRoot(probeType, cwd, signal)
+        },
+        snapshot: async (_session, root) => {
+          calls.snapshots.push(root)
+          await run(fixture.env, root, ['util', 'snapshot'])
+        },
+        warn: (error) => {
+          calls.warns.push(error)
+        },
+      }
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      const writing = postExec(
+        ctx,
+        'edit',
+        worker,
+        async () => {
+          await writeFile(join(fixture.workspace, 'late.txt'), 'late\n')
+        },
+        false,
+        controller.signal,
+      )
+      await started.promise
+      controller.abort()
+      await writing
+      expect(calls.warns).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([])
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+      expect(await summary(fixture, 'w1@')).toStrictEqual([])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.warns).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A late.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('并发 flush 门闩：后到的 flush 等前一个快照结束，放行后立刻看到全部写', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const gated = deferred()
+      const release = deferred()
+      let attempts = 0
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        attempts += 1
+        if (attempts === 2) {
+          gated.resolve()
+          await release.promise
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'first.txt'), '1\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'second.txt'), '2\n')
+      })
+
+      const first = snapshotter.flushDirty()
+      await gated.promise
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'third.txt'), '3\n')
+      })
+
+      let settled = false
+      const second = (async () => {
+        await snapshotter.flushDirty()
+        settled = true
+      })()
+      for (let tick = 0; tick < 8; tick += 1) await Promise.resolve()
+      expect(settled).toBe(false)
+      expect(attempts).toBe(2)
+
+      release.resolve()
+      await first
+      await second
+      expect(calls.warns).toStrictEqual([])
+      expect(await summary(fixture, 'w1@')).toStrictEqual([
+        'A first.txt',
+        'A second.txt',
+        'A third.txt',
+      ])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('pending 已空时 flush 仍等在途快照，lead 醒来即可见 worker 最后的写（A6）', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [realHost, calls] = trueHost(fixture)
+      const gated = deferred()
+      const release = deferred()
+      let attempts = 0
+      const host = withSnapshot(realHost, async (session, root, signal) => {
+        attempts += 1
+        if (attempts === 2) {
+          gated.resolve()
+          await release.promise
+        }
+        await realHost.snapshot(session, root, signal)
+      })
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'first.txt'), '1\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'last.txt'), '2\n')
+      })
+
+      const workerFlush = snapshotter.flushDirty()
+      await gated.promise
+
+      let settled = false
+      const leadFlush = (async () => {
+        await snapshotter.flushDirty()
+        settled = true
+      })()
+      for (let tick = 0; tick < 8; tick += 1) await Promise.resolve()
+      expect(settled).toBe(false)
+      expect(attempts).toBe(2)
+
+      release.resolve()
+      await workerFlush
+      await leadFlush
+      expect(attempts).toBe(2)
+      expect(calls.warns).toStrictEqual([])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A first.txt', 'A last.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('unresolved 探根遇暂时性错误不丢，下一次 flush 重试后落进 jj', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const calls: HostCalls = { snapshots: [], resolutions: [], warns: [] }
+      let probes = 0
+      const host: SnapshotHost = {
+        logicalCwd: (agent) => agent.session.header.cwd ?? fixture.repo,
+        workspaceRoot: async (cwd, signal) => {
+          probes += 1
+          if (probes === 1) throw new Error('lstat EIO')
+          calls.resolutions.push(cwd)
+          return findJjWorkspaceRoot(probeType, cwd, signal)
+        },
+        snapshot: async (_session, root) => {
+          calls.snapshots.push(root)
+          await run(fixture.env, root, ['util', 'snapshot'])
+        },
+        warn: (error) => {
+          calls.warns.push(error)
+        },
+      }
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(
+        ctx,
+        'edit',
+        worker,
+        async () => {
+          await writeFile(join(fixture.workspace, 'late.txt'), 'late\n')
+        },
+        false,
+        AbortSignal.abort(),
+      )
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+      expect(await summary(fixture, 'w1@')).toStrictEqual([])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(probes).toBe(1)
+      expect(calls.warns).toHaveLength(1)
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+      expect(calls.snapshots).toStrictEqual([])
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(probes).toBe(2)
+      expect(calls.warns).toHaveLength(1)
+      expect(calls.snapshots).toStrictEqual([fixture.workspace])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A late.txt'])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('lifetime 已取消时 noteWrite 不探根、不建记录、不告警', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const [host, calls] = trueHost(fixture)
+      const lifetime = new AbortController()
+      lifetime.abort()
+      const snapshotter = new WorkerSnapshotter(host, lifetime.signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'ignored.txt'), 'x\n')
+      })
+      expect(calls.resolutions).toStrictEqual([])
+      expect(calls.snapshots).toStrictEqual([])
+      expect(calls.warns).toStrictEqual([])
+      expect(recordsOf(snapshotter).size).toBe(0)
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.snapshots).toStrictEqual([])
+      expect(calls.warns).toStrictEqual([])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('retire 保留 dirty 直到 flush 成功，成功后才释放记录且不再调 host.snapshot', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const calls: HostCalls = { snapshots: [], resolutions: [], warns: [] }
+      const failures = { left: 1 }
+      const host: SnapshotHost = {
+        logicalCwd: () => fixture.workspace,
+        workspaceRoot: async (cwd, signal) => {
+          calls.resolutions.push(cwd)
+          return findJjWorkspaceRoot(probeType, cwd, signal)
+        },
+        snapshot: async () => {
+          calls.snapshots.push('attempt')
+          if (failures.left > 0) {
+            failures.left -= 1
+            throw new Error('jj: working copy is locked')
+          }
+        },
+        warn: (error) => {
+          calls.warns.push(error)
+        },
+      }
+      const snapshotter = new WorkerSnapshotter(host, new AbortController().signal)
+      const ctx = withListener(snapshotter)
+
+      await postExec(ctx, 'edit', worker)
+      expect(calls.snapshots).toHaveLength(1)
+      expect(calls.warns).toHaveLength(1)
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+
+      snapshotter.retire(worker.id)
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(true)
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.snapshots).toHaveLength(2)
+      expect(recordsOf(snapshotter).has(worker.id)).toBe(false)
+
+      await postExec(ctx, 'wait_agent', worker)
+      expect(calls.snapshots).toHaveLength(2)
+      expect(calls.warns).toHaveLength(1)
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
   it('root/lead 自己的写与失败的写都不触发快照', async () => {
     const fixture = await makeFixture()
     try {
@@ -550,7 +1162,7 @@ describe('JjWorktreeService 接线（tools/post-execute + agent/status）', () =
     }
   })
 
-  it('turn 边界：agent/turn-stopping 在 turn 关闭前 flush，连续两个 turn 没有 idle 也能重新快照', async () => {
+  it('steering 语义：turn-stopping 只 flush 不清标记，同 turn 的后续写不会重复快照', async () => {
     const fixture = await makeFixture()
     try {
       const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
@@ -576,18 +1188,91 @@ describe('JjWorktreeService 接线（tools/post-execute + agent/status）', () =
       await postExec(ctx, 'edit', worker, async () => {
         await writeFile(join(fixture.workspace, 'turn-c.txt'), 'c\n')
       })
-      expect(await summary(fixture, 'w1@')).toStrictEqual([
-        'A turn-a.txt',
-        'A turn-b.txt',
-        'A turn-c.txt',
-      ])
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A turn-a.txt', 'A turn-b.txt'])
 
-      await stopTurn(2)
+      await stopTurn(1)
       expect(await summary(fixture, 'w1@')).toStrictEqual([
         'A turn-a.txt',
         'A turn-b.txt',
         'A turn-c.txt',
       ])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('turn-stopping 的取消信号中止 flush；agent/disposed 干净后释放记录', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const { ctx, service } = bootService(fixture)
+      const snapshotter = snapshotsOf(service)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'turn-a.txt'), 'a\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'turn-b.txt'), 'b\n')
+      })
+      await ctx.serial('agent/turn-stopping', {
+        agent: worker,
+        turn: 1,
+        signal: AbortSignal.abort(),
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A turn-a.txt'])
+
+      await ctx.serial('agent/turn-stopping', {
+        agent: worker,
+        turn: 2,
+        signal: new AbortController().signal,
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A turn-a.txt', 'A turn-b.txt'])
+
+      ctx.emit('agent/disposed', { agent: worker })
+      await vi.waitFor(() => {
+        expect(recordsOf(snapshotter).has(worker.id)).toBe(false)
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'turn-c.txt'), 'c\n')
+      })
+      ctx.emit('agent/disposed', { agent: worker })
+      await vi.waitFor(() => {
+        expect(recordsOf(snapshotter).has(worker.id)).toBe(false)
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'turn-d.txt'), 'd\n')
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual([
+        'A turn-a.txt',
+        'A turn-b.txt',
+        'A turn-c.txt',
+        'A turn-d.txt',
+      ])
+    } finally {
+      await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('agent/disposed 带 dirty 时不丢改动：退休后 flush 落盘，干净后释放记录', async () => {
+    const fixture = await makeFixture()
+    try {
+      const worker = agentOf('sess-worker', fixture.workspace, 'subagent')
+      const { ctx, service } = bootService(fixture)
+      const snapshotter = snapshotsOf(service)
+
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'disposed-a.txt'), 'a\n')
+      })
+      await postExec(ctx, 'edit', worker, async () => {
+        await writeFile(join(fixture.workspace, 'disposed-b.txt'), 'b\n')
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A disposed-a.txt'])
+
+      ctx.emit('agent/disposed', { agent: worker })
+      await vi.waitFor(() => {
+        expect(recordsOf(snapshotter).has(worker.id)).toBe(false)
+      })
+      expect(await summary(fixture, 'w1@')).toStrictEqual(['A disposed-a.txt', 'A disposed-b.txt'])
     } finally {
       await rm(fixture.root, { recursive: true, force: true })
     }
@@ -681,6 +1366,27 @@ describe('findJjWorkspaceRoot', () => {
       expect(await findJjWorkspaceRoot(probeType, fixture.root, signal)).toBeUndefined()
     } finally {
       await rm(fixture.root, { recursive: true, force: true })
+    }
+  })
+
+  it('nested Git worktree 不穿透到外层 jj；同层 .jj 与 .git 并存仍认出 jj', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'jj-snapshot-vcs-'))
+    try {
+      const lead = join(root, 'lead')
+      const gitWorker = join(lead, '.agents', 'worktrees', 'git-worker')
+      const fromWorker = join(gitWorker, 'src')
+      await mkdir(join(lead, '.jj'), { recursive: true })
+      await mkdir(fromWorker, { recursive: true })
+      await writeFile(join(gitWorker, '.git'), 'gitdir: /elsewhere\n')
+      const signal = new AbortController().signal
+      expect(await findJjWorkspaceRoot(probeType, fromWorker, signal)).toBeUndefined()
+
+      const colocated = join(root, 'colocated')
+      await mkdir(join(colocated, '.jj'), { recursive: true })
+      await mkdir(join(colocated, '.git'), { recursive: true })
+      expect(await findJjWorkspaceRoot(probeType, colocated, signal)).toBe(colocated)
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

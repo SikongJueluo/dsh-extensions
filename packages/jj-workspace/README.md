@@ -15,7 +15,7 @@
 - **首步复用入队时已登记的工作区**。首条消息入队和模型首步检查共用完整会话 ID 与 Forge 请求事件序号。插件重载后也按这两个值核对池内记录及 jj 登记的目录，返回首次创建时固定的基点。如果上次已经写入记录、只在切换目录时失败，重试会进入已有 workspace。修改基准或撤回后重新勾选会产生新的请求序号。手动调用 `create_worktree` 仍可另建任务。
 - **创建门控来自公开状态**：新会话控件使用 Forge 面板公开的 `editable`、`creation`、`request`、`blocker`，并叠加 jj 自己的只读/可写根检查；不可创建时 checkbox 禁用并显示原因，已选请求仍可取消撤回。创建中禁止反复 request/cancel。
 - **失败保守保留**：workspace 名、bookmark 名、目标目录任一已存在则在分配前失败；目录以独占 `mkdir` + jj 自身的 workspace 名检查兜底竞态。中途失败保留已创建的目录/workspace/bookmark 并报出具体路径，不自动回滚；cwd 只在整条流程成功后切换。
-- **worker 写后自动快照**：被派到独立 workspace 的子 agent 用 `edit` / `write` / `apply_patch` 改文件后，本包在工具结果返回前替它跑 `jj util snapshot`，所以 lead 在自己的 workspace 里 `jj diff -r '<workspace名>@'` 一定看得到增量，worker 自己不用碰 jj。
+- **worker 写后自动快照**：被派到独立 workspace 的子 agent 用 `edit` / `write` / `apply_patch` 改文件后，本包在工具结果返回前替它跑 `jj util snapshot`，所以 lead 在自己的 workspace 里 `jj diff -r '<workspace名>@'` 能看到已快照的部分（同 turn 的后续写要等下一次 flush；`bash` 改文件不单独触发），worker 自己不用碰 jj。
 
 ## 宿主契约
 
@@ -66,11 +66,11 @@ Git 实现不是复制：本提供者在 `ctx.isolate('worktrees')` 的私有 re
 
 lead 用 `jj workspace add` 给 worker 建隔离 workspace，并让 worker 的会话目录落在那儿（crew 的 `subagent` / `create_agent` 的 `cwd`）。之后不需要任何约定或额外工具：本包在 `tools/post-execute` 上替 worker 快照它自己的 workspace working copy。
 
-- **触发 A（turn 首次写）**：非 root agent 的 `edit` / `write` / `apply_patch` 成功后，若本 turn 还没快照过**这个 workspace**，就 `await` 跑一次 `jj util snapshot`（jj 子进程 cwd = 该 agent 逻辑目录所在的 workspace 根）。`tools/post-execute` 是 waterfall，宿主会等 listener 的 Promise，因此**工具结果返回时快照已经落盘**。同 turn 对同一 workspace 的后续写只置 dirty 标记，不再起进程。
-- **触发 B（确定性兜底）**：`wait_agent` / `send_message` 返回前，把所有 dirty 的 workspace 逐个补一次快照（每个约 10–30ms）。这是「lead 一醒来就能审查」的保证。记录按 **workspace 根**去重：同一 workspace 下的子目录切换不算换 workspace；一个 worker 同 turn 里跨 workspace（例如换了会话目录）时，离开前那个 workspace 的改动仍留在待补队列里，不会丢。
-- **turn 边界**：宿主真正的 turn 关闭点是 `agent/turn-stopping`（`serial` + await；连续 turn 之间不经过 `idle`）。本包在这里先 flush 待补队列、再清该 agent 的 turn 标记，因此**每个 turn 收尾时 worker 的改动都已经在 jj 里**。`agent/status === 'idle'` 只作为 abort/error 这类不走 turn-stopping 的路径的兜底，仅清标记、不快照。
-- **只覆盖写工具**：`bash` 里改文件不触发快照（实现不了确定性边界），需要时由 agent 显式 `jj util snapshot`。
-- **失败隔离**：只有「目录里找不到 `.jj`」被永久缓存（同一目录后续连命令都不起）；`jj util snapshot` 本身失败（锁冲突、权限瞬断等）只 `ctx.logger.warn`，并留在待补队列里等下次 flush / 下一个 turn 重试，不会被永久跳过。两种情况都不改工具结果、content 与 `kind`。root/lead 自己的写不触发。没有配置键。
+- **触发 A（turn 标记内首次写）**：非 root agent 的 `edit` / `write` / `apply_patch` 成功后，若自上次 `agent/status === 'idle'` 清空 turn 标记以来还没快照过**这个 workspace**，就 `await` 跑一次 `jj util snapshot`（jj 子进程 cwd = 该 agent 逻辑目录所在的 workspace 根）。`tools/post-execute` 是 waterfall，宿主会等 listener 的 Promise，因此**快照成功时它已经落盘，工具结果也在这之后返回**。同一标记期内对同一 workspace 的后续写只置 dirty 标记，不再起进程，由触发 B 或 turn 收尾的 flush 补齐。
+- **触发 B（确定性兜底）**：`wait_agent` / `send_message` 返回前，把所有 dirty 的 workspace 逐个补一次快照（每个约 10–30ms），并等待已在途的同 workspace 快照结束，因此调用者返回时这些补拍已经落盘或已确认失败。这是「lead 一醒来就有东西可审」的兜底：快照成功的可见，失败的留在队列里等下次。记录在**每个 agent 内部**按 workspace 根去重：同一 workspace 下的子目录切换不算换 workspace；一个 worker 同 turn 里跨 workspace（例如换了会话目录）时，离开前那个 workspace 的改动仍留在待补队列里，不会丢。
+- **turn 边界**：`agent/turn-stopping` 是 turn 关闭前的可撤回检查点（`serial` + await；listener 返回后宿主还会检查 steering，同一 turn 可以继续），连续 turn 之间不经过 `idle`。本包在这里 flush 待补队列，因此**turn 正常收尾时，成功快照过的改动都已经在 jj 里**；快照失败、turn 被取消或在同一 turn 里被 steering 续写时，改动留在待补队列由下一次 flush 重试。turn 标记只在 `agent/status === 'idle'`（真正的静止点）清，不在 turn-stopping 清，避免同一 turn 被重复快照。
+- **只覆盖写工具**：`bash` 里改文件**不单独触发**快照（实现不了确定性边界）；它仍会被同 workspace 后续的写工具快照或已有的待补 flush 顺带收进去，需要立即确定性可见时由 agent 显式 `jj util snapshot`。
+- **失败隔离**：只有「最近的 VCS 根不是 jj」或「向上找不到 VCS 根」被永久缓存（同一目录后续连命令都不起；更近的纯 Git checkout 会截断上行，不会穿透到外层 jj 仓库）；`jj util snapshot` 本身失败（锁冲突、权限瞬断等）只 `ctx.logger.warn`，并留在待补队列里等下次 flush / 下一个 turn 重试，不会被永久跳过。取消（abort）工具调用时快照随调用者的取消信号中止，保留待补队列且不告警；在根探测阶段就被取消、或探根遇到暂时性 I/O/权限错误的那次写，也会留下待解析记录，由下一次 flush 重新探根补快照。收到 agent 注销（`agent/disposed`）通知后异步尝试补一次快照，这次尝试不构成完成屏障；仍有未完成项就保留记录等下一次有效 flush，不丢待补改动。以上都不改工具结果、content 与 `kind`。root/lead 自己的写不触发。没有配置键。
 
 ### 推荐流程
 
@@ -82,7 +82,7 @@ jj diff -r 'w1@' --summary                          # lead 在自己工作区审
 ```
 
 - `jj workspace add` 只创建目标目录本身：父目录（如 `.agents/workspaces`）不存在时第一条命令就失败，先 `mkdir -p`。
-- 清理用 `jj workspace remove w1` 一步完成；**不要裸跑 `jj workspace forget`**——不带名字会连 default workspace 一起忘掉（jj 会警告，但已经忘掉了）。
+- 清理用 `jj workspace remove w1` 一步完成；`jj workspace forget` 不给名字时按当前 jj 版本只 forget 当前 workspace（`--help` 原文「By default, forgets only the current workspace」），不同版本行为有差异，清理一律带名字。
 - 池目录落在父仓库工作区内且没有 ignore 规则时，`w1/` 会作为未跟踪文件出现在父 workspace 的 `jj status` 里；本包不替你改 `.gitignore`。
 
 ## 安装 / 启用
@@ -111,7 +111,7 @@ bundle 层必须排在 `@deepseek-ai/dsh-experimental-forge-bundle` **之后**�
 
 ```fish
 pnpm --filter dsh-jj-workspace typecheck
-pnpm --filter dsh-jj-workspace test      # 53 个 vitest：真实 jj 临时仓库 + 真实 React 渲染 + 真实 Cordis 依赖契约
+pnpm --filter dsh-jj-workspace test      # 真实 jj 临时仓库 + 真实 React 渲染 + 真实 Cordis 依赖契约
 pnpm --filter dsh-jj-workspace smoke     # 真实 Cordis Context + 本地进程 stub：jj/Git 两臂、记录、任务状态、blocker、restart
 pnpm check                                # 全仓 typecheck + build + client syntax
 ```

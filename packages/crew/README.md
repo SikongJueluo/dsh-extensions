@@ -88,8 +88,9 @@ YAML 不展开环境变量、不写密钥；密钥仍在原有凭据机制里。
   `startActivation` 请求——插件不解析路径，绝对路径原样、相对路径按父 agent
   当前目录解析，目录必须已存在（否则宿主报 `WORKING_DIRECTORY_NOT_FOUND`，
   crew 不吞错也不创建 agent）。不传则继承父目录。配合 `jj workspace add`
-  可让 worker 在隔离工作区里改文件；`create_agent` 的目录在创建时固定，
-  `send_message` 只是给该 agent 投递消息，没有也不需要有 `cwd`。
+  可让 worker 在隔离工作区里改文件；目录只能在 `subagent` / `create_agent`
+  创建时指定；`send_message` 不改目录，worker 之后仍可自行切换会话目录
+  （宿主 `workingDirectory.set`）。
 - **backend 能力**：provider（默认 `spawn`）需要 `agentOptions` +
   `prepareContinuable`，缺则挂载即报错；provider 后注册也行
   （`subagent/provider-added` 后补挂）。

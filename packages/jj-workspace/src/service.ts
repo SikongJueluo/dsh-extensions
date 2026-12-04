@@ -472,12 +472,15 @@ export default class JjWorktreeService extends Service {
   /** Watch tool results and turn ends so delegated workers' writes reach their own workspace. */
   private watchWorkerWrites(): void {
     this.ctx.on('tools/post-execute', createPostExecute(this.snapshots))
-    this.ctx.on('agent/turn-stopping', async ({ agent }) => {
-      await this.snapshots.flushDirty()
-      this.snapshots.resetTurn(agent.id)
+    this.ctx.on('agent/turn-stopping', async ({ signal }) => {
+      await this.snapshots.flushDirty(signal)
     })
     this.ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle') this.snapshots.resetTurn(agent.id)
+    })
+    this.ctx.on('agent/disposed', ({ agent }) => {
+      this.snapshots.retire(agent.id)
+      void this.snapshots.flushDirty()
     })
   }
 
@@ -491,8 +494,8 @@ export default class JjWorktreeService extends Service {
           cwd,
           signal,
         ),
-      snapshot: async (agent, root, signal) => {
-        const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
+      snapshot: async (session, root, signal) => {
+        const policy = this.ctx.sandboxPolicy.resolve({ session })
         await runJj(this.ctx, this.config, policy, root, ['util', 'snapshot'], signal)
       },
       warn: (error) => {
