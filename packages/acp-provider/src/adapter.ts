@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { LlmAdapter, LlmError, ReasoningEffortId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
@@ -7,6 +8,7 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import { z } from 'zod'
 import type { AcpRuntime } from './runtime.js'
 import type { AcpBackendSpec, AcpCatalogModel, AcpMode } from './types.js'
@@ -126,10 +128,15 @@ export class AcpLlmAdapter extends LlmAdapter {
   constructor(
     private readonly spec: AcpBackendSpec,
     private readonly runtime: AcpRuntime,
-    private readonly sessionFor: (id: NonNullable<GenerateOptions['sessionId']>) => {
+    private readonly sessionFor: (
+      id: NonNullable<GenerateOptions['sessionId']>,
+      signal?: AbortSignal,
+    ) => {
+      agent: Agent
       cwd: string
       mode: AcpMode
       admitted: ReadonlySet<string> | undefined
+      toolSet?: ResolvedToolSet
     },
   ) {
     super()
@@ -185,15 +192,17 @@ export class AcpLlmAdapter extends LlmAdapter {
       )
     const sessionId = options.sessionId
     const readSession = this.sessionFor
-    const { cwd, admitted } = readSession(sessionId)
+    const { agent, cwd, admitted, toolSet } = readSession(sessionId, options.signal)
     const text = promptText(options.messages, admitted)
     const stop = new AbortController()
     const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal
     const turn = {
+      agent,
       cwd,
       sessionId,
+      toolSet,
       get mode() {
-        return readSession(sessionId).mode
+        return readSession(sessionId, options.signal).mode
       },
       model: options.model,
       effort: options.reasoningEffort,
@@ -201,14 +210,18 @@ export class AcpLlmAdapter extends LlmAdapter {
       signal,
     }
     let result: unknown
+    let promptSettled!: Promise<void>
     const reader = new ReadableStream<unknown>({
-      start: async (controller) => {
-        try {
-          result = await this.runtime.prompt(turn, (update) => controller.enqueue(update))
-          controller.close()
-        } catch (error) {
-          controller.error(error)
-        }
+      start: (controller) => {
+        promptSettled = this.runtime
+          .prompt(turn, (update) => controller.enqueue(update))
+          .then(
+            (value) => {
+              result = value
+              return controller.close()
+            },
+            (error: unknown) => controller.error(error),
+          )
       },
     }).getReader()
     let block: Segment | undefined
@@ -216,7 +229,8 @@ export class AcpLlmAdapter extends LlmAdapter {
     try {
       for (;;) {
         const item = await reader.read()
-        if (item.done || signal.aborted) break
+        if (item.done) break
+        if (signal.aborted) continue
         const wire = updateWire.parse(item.value)
         if (wire.sessionUpdate === 'usage_update') {
           this.windows.set(options.model, windowWire.parse(wire).size)
@@ -265,6 +279,7 @@ export class AcpLlmAdapter extends LlmAdapter {
       yield aborted()
     } finally {
       stop.abort()
+      await promptSettled
       reader.releaseLock()
     }
   }

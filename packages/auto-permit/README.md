@@ -44,6 +44,15 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
 硬规则、白名单和判官都使用完整命令，包括末尾的操作。判官按时间顺序收到人类消息和
 已批准命令的全文，因此长交接中的正式任务与后续补充都可用于判断用户意图。
 
+### ACP 外部命令审批
+
+可选探测 `ctx.get('acpProvider')?.approvalEvidence(req)`，不新增 ACP provider 包依赖。
+仅对 `kind: 'command'` 复用高危检查、cmd-permit 白名单与判官；判官仍收到会话人类
+消息、当前工作目录、外部命令描述和宿主授权可写根。不使用 Bash 调用 id 的精确记忆。
+非命令、无证据或宿主 `danger-full-access` 无界写范围直接交回审批链。外部证据要求
+`suppressNotice: true`，无论放行、退回或失败都不注入通知，避免产生额外 ACP prompt；
+原有 Bash 证据、记忆与通知路径不变。
+
 ### 判官调查的边界
 
 - **跨目录只读**。判官可以读取已授权工作区和其他目录的普通文本，例如综合脚本

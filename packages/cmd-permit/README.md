@@ -36,6 +36,13 @@ answerer**——配置内命令族的 sandbox 提权不再弹窗，也不消耗 
    不可见）、mode 超上限、证据不可恢复 → `next()`，原样交给链路后面
    （auto-permit 判官 → 人工弹窗）。
 
+### ACP 外部命令审批
+
+可选探测 `ctx.get('acpProvider')?.approvalEvidence(req)`，仅消费 `kind: 'command'`
+的结构化证据，复用同一套高危检查、白名单与 `maxMode`。非命令或无证据时交回审批链。
+外部证据要求 `suppressNotice: true`：放行和退回都只记日志，不注入会话消息，避免多触发
+一轮 ACP prompt。不新增 ACP provider 包依赖；原有 Bash 证据与通知路径不变。
+
 与 auto-permit 同原则：**永不返回 `rejected`**，插件不能冒充用户的「否」；
 自身故障一律向人降级。切分是刻意保守的：引号里的运算符只会**多切**（切出的
 段必须各自命中才放行），fail-closed。

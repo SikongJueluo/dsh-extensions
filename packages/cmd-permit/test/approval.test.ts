@@ -12,12 +12,15 @@ interface Fixture {
   injected: { source?: { kind?: string; summary?: string } }[]
   service: CmdPermit
   answer(
-    callId: string,
+    callId: string | undefined,
     toolName?: string,
   ): Promise<{ outcome: ApprovalOutcome; fellThrough: boolean }>
 }
 
-function makeFixture(overrides: Partial<Record<keyof Config, unknown>> = {}): Fixture {
+function makeFixture(
+  overrides: Partial<Record<keyof Config, unknown>> = {},
+  acpProvider?: unknown,
+): Fixture {
   const listeners: {
     type: string
     fn: (...args: unknown[]) => Promise<ApprovalOutcome>
@@ -36,7 +39,7 @@ function makeFixture(overrides: Partial<Record<keyof Config, unknown>> = {}): Fi
   const ctx = {
     reflect: { provide: () => {} },
     logger: { info: () => {}, warn: () => {} },
-    get: () => undefined,
+    get: (name: string) => (name === 'acpProvider' ? acpProvider : undefined),
     on: (type: string, fn: (...args: unknown[]) => Promise<ApprovalOutcome>, prepend = false) => {
       listeners.push({ type, fn, prepend })
       return () => {}
@@ -51,7 +54,7 @@ function makeFixture(overrides: Partial<Record<keyof Config, unknown>> = {}): Fi
     ...overrides,
   }
   const service = new CmdPermit(ctx as never, config as never)
-  const answer = (callId: string, toolName = 'bash') => {
+  const answer = (callId: string | undefined, toolName = 'bash') => {
     const entry = listeners.find((item) => item.type === 'approval/request')
     if (entry === undefined) throw new Error('no approval/request listener registered')
     let fellThrough = false
@@ -181,5 +184,86 @@ describe('cmd-permit answerer over PTC evidence', () => {
     const { fellThrough } = await fixture.answer('root:ptc:9')
     expect(fellThrough).toBe(true)
     expect(fixture.injected).toEqual([])
+  })
+})
+
+const externalCommand = (command: string) => ({
+  kind: 'command',
+  command,
+  sandboxPermissions: 'workspace-write',
+  suppressNotice: true,
+})
+
+describe('cmd-permit answerer over ACP evidence', () => {
+  it('allowlists an external command without a tool call or injected notice', async () => {
+    const fixture = makeFixture({}, { approvalEvidence: () => externalCommand('cargo build') })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(fixture.events).toEqual([])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it.each(['sudo cargo build', 'uv sync'])(
+    'defers the external command %s without a notice',
+    async (command) => {
+      const fixture = makeFixture({}, { approvalEvidence: () => externalCommand(command) })
+      expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+        outcome: 'rejected',
+        fellThrough: true,
+      })
+      expect(fixture.injected).toEqual([])
+    },
+  )
+
+  it('honors configured high-risk shapes for external commands', async () => {
+    const fixture = makeFixture(
+      { denyShape: vol(['cargo build']) },
+      { approvalEvidence: () => externalCommand('cargo build') },
+    )
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('honors maxMode for external commands', async () => {
+    const fixture = makeFixture(
+      { maxMode: vol('read-only') },
+      { approvalEvidence: () => externalCommand('cargo build') },
+    )
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.injected).toEqual([])
+  })
+
+  it.each([undefined, { kind: 'file', command: 'cargo build' }])(
+    'defers missing or non-command evidence: %j',
+    async (evidence) => {
+      const fixture = makeFixture({}, { approvalEvidence: () => evidence })
+      expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+      expect(fixture.injected).toEqual([])
+    },
+  )
+
+  it('defers ACP requests on hosts without the provider', async () => {
+    const fixture = makeFixture()
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('keeps native Bash evidence and notices independent of an ACP provider', async () => {
+    let queries = 0
+    const fixture = makeFixture(
+      {},
+      {
+        approvalEvidence: () => {
+          queries += 1
+          return externalCommand('sudo rm -rf /tmp/x')
+        },
+      },
+    )
+    ptcBash(fixture, 'native', { command: 'cargo build', sandbox_permissions: 'workspace-write' })
+    expect((await fixture.answer('native')).outcome).toBe('allowed-once')
+    expect(queries).toBe(0)
+    expect(fixture.injected).toHaveLength(1)
   })
 })

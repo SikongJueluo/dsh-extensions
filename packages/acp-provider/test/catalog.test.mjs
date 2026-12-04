@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
 import { antigravityDialect, parseCatalog } from '../src/dialect.ts'
 import { AcpLlmAdapter } from '../src/adapter.ts'
@@ -115,17 +116,17 @@ describe('ACP adapter boundary', () => {
     )
     await Array.fromAsync(adapter.stream(options))
   })
-  it('delivers a live delta before completion and cancels when the consumer leaves', async () => {
-    let signal
+  it('delivers live deltas and waits for prompt cleanup when the consumer leaves', async () => {
+    const cancelled = Promise.withResolvers()
+    const cleanup = Promise.withResolvers()
     const adapter = new AcpLlmAdapter(
       {},
       {
         async prompt(turn, update) {
-          signal = turn.signal
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'live' } })
-          await new Promise((resolve) => {
-            signal.addEventListener('abort', resolve, { once: true })
-          })
+          turn.signal.addEventListener('abort', cancelled.resolve, { once: true })
+          await cancelled.promise
+          await cleanup.promise
           return { stopReason: 'cancelled' }
         },
       },
@@ -134,9 +135,15 @@ describe('ACP adapter boundary', () => {
     const stream = adapter.stream(options)
     expect((await stream.next()).value.type).toBe('block-start')
     expect((await stream.next()).value).toMatchObject({ type: 'text-delta', text: 'live' })
-    expect(signal.aborted).toBe(false)
-    await stream.return()
-    expect(signal.aborted).toBe(true)
+    const returned = stream.return()
+    try {
+      await cancelled.promise
+      const state = await Promise.race([returned.then(() => 'returned'), setImmediate('pending')])
+      expect(state).toBe('pending')
+    } finally {
+      cleanup.resolve()
+      await returned
+    }
   })
   it('does not send title, missing-session, mixed-media or stale prompts to ACP', async () => {
     const adapter = new AcpLlmAdapter(

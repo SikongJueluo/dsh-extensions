@@ -4,6 +4,9 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from 'dsh-preset-kit'
 import { AcpLlmAdapter } from './adapter.js'
@@ -11,7 +14,12 @@ import { Config, configuredBackends } from './config.js'
 import { bindDefaultModel } from './default-model.js'
 import { AcpRuntime } from './runtime.js'
 import { openMappings } from './storage.js'
-import type { AcpBackendSpec, AcpMode, MappingStore } from './types.js'
+import type {
+  AcpBackendSpec,
+  AcpMode,
+  ExternalCommandApprovalEvidence,
+  MappingStore,
+} from './types.js'
 
 function modeFor(preset?: string): AcpMode {
   if (preset === 'danger-full-access') return 'auto'
@@ -23,6 +31,7 @@ export class AcpProviderService extends Service {
   static Config = Config
   static inject = ['llm', 'presetKit', 'agents', 'sessionProjections', 'storageDomain']
   private mappings?: MappingStore
+  private readonly evidence = new WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>()
 
   constructor(
     ctx: Context,
@@ -34,6 +43,10 @@ export class AcpProviderService extends Service {
   protected async [Service.init](): Promise<void> {
     this.mappings = await openMappings(this.ctx)
     for (const spec of configuredBackends(this.config)) await this.registerBackend(spec)
+  }
+
+  approvalEvidence(req: ApprovalRequest): ExternalCommandApprovalEvidence | undefined {
+    return this.evidence.get(req)
   }
 
   async registerBackend(spec: AcpBackendSpec): Promise<() => Promise<void>> {
@@ -56,20 +69,29 @@ export class AcpProviderService extends Service {
     if (!mappings) throw new Error('ACP session storage is not ready')
     const provider = `acp-${spec.id}`
     const presetId = spec.presetId ?? provider
-    const runtime = new AcpRuntime(spec, mappings)
+    const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence)
     const stepInputs = new WeakMap<Agent['session'], Set<string>>()
+    const stepTools = new WeakMap<Agent['session'], { signal: AbortSignal; set: ResolvedToolSet }>()
     const readMode = (session: Agent['session']) =>
       modeFor(
         ctx.sessionProjections.snapshot(session, ['permissions']).values.permissions?.currentValue,
       )
-    const adapter = new AcpLlmAdapter(spec, runtime, (id) => {
+    const adapter = new AcpLlmAdapter(spec, runtime, (id, signal) => {
       const agent = ctx.agents.get(id)
       if (!agent) throw new LlmError(`No live DSH session ${id}`, 'INVALID_REQUEST')
       if (ctx.presetKit.presetForAgent(agent) !== presetId)
         throw new LlmError(`Provider ${provider} requires preset ${presetId}`, 'INVALID_REQUEST')
-      const cwd = ctx.get('workingDirectory')?.get(agent.session) ?? agent.session.header.cwd
+      const { session } = agent
+      const cwd = ctx.get('workingDirectory')?.get(session) ?? session.header.cwd
       if (!cwd) throw new LlmError('ACP requires a session working directory', 'INVALID_REQUEST')
-      return { cwd, mode: readMode(agent.session), admitted: stepInputs.get(agent.session) }
+      const step = stepTools.get(session)
+      return {
+        agent,
+        cwd,
+        mode: readMode(session),
+        admitted: stepInputs.get(session),
+        toolSet: step && step.signal === signal ? step.set : undefined,
+      }
     })
     return ctx.effect(async function* () {
       yield () => runtime.dispose()
@@ -86,13 +108,21 @@ export class AcpProviderService extends Service {
         },
       })
       yield ctx.llm.registerAdapter([provider], adapter)
+      yield ctx.on('system-prompt/assemble', (_assembly, context, next) => {
+        const { agent, modelSelection, signal, toolSet } = context
+        if (agent && modelSelection?.provider === provider && signal && toolSet) {
+          stepTools.set(agent.session, { signal, set: toolSet })
+        }
+        return next()
+      })
       yield ctx.on('session/event', (session, event) => {
         if (event.type === 'step/start') {
           const agent = ctx.agents.get(session.id)
           if (agent?.session === session && ctx.presetKit.presetForAgent(agent) === presetId)
             stepInputs.set(session, new Set())
-        } else if (event.type === 'step/end') {
+        } else if (event.type === 'step/end' || event.type === 'turn/end') {
           stepInputs.delete(session)
+          stepTools.delete(session)
         } else if (event.type === 'user/message' && event.surfaceOp === 'append') {
           stepInputs.get(session)?.add(event.data.id)
         } else if (

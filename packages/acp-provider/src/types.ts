@@ -1,3 +1,6 @@
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+
 export interface AcpCatalogModel {
   readonly id: string
   readonly name: string
@@ -12,9 +15,27 @@ export interface AcpCatalog {
   readonly contextWindow?: number
 }
 
+export interface AcpToolsConfig {
+  readonly enabled?: boolean
+  readonly allow?: readonly string[]
+  readonly deny?: readonly string[]
+  readonly serverName?: string
+  readonly warnTokenThreshold?: number
+}
+
+export interface ExternalCommandApprovalEvidence {
+  readonly kind: 'command'
+  readonly command: string
+  readonly workdir?: string
+  readonly description?: string
+  readonly sandboxPermissions: 'read-only' | 'workspace-write' | 'danger-full-access'
+  readonly suppressNotice: true
+}
+
 export interface AcpDialect {
   readonly sessionNewMeta?: (systemPromptAppend: string) => Record<string, unknown> | undefined
   readonly parseCatalog?: (sessionNewResult: unknown) => AcpCatalog
+  readonly extractApproval?: (params: unknown) => ExternalCommandApprovalEvidence | undefined
 }
 
 export interface AcpBackendSpec {
@@ -28,6 +49,7 @@ export interface AcpBackendSpec {
   readonly maxActiveSessions?: number
   readonly idleShutdownMs?: number
   readonly dialect?: AcpDialect
+  readonly tools?: AcpToolsConfig
 }
 
 export interface SessionMapping {
@@ -51,5 +73,14 @@ export interface AcpTurn {
   model: string
   effort?: string
   text: string
-  signal?: AbortSignal
+  agent: Agent
+  signal: AbortSignal
+  toolSet?: ResolvedToolSet
+}
+
+export interface ActivePrompt {
+  turn: AcpTurn
+  update(update: unknown): void
+  abort: AbortController
+  toolsSettled: Promise<void>
 }

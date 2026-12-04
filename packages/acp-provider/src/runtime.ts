@@ -1,25 +1,45 @@
+import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-sandbox-policy'
+import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
+import { requestPermission } from './approval.js'
 import { AcpClient, isRecord } from './client.js'
 import { SessionControls } from './config-options.js'
 import { parseCatalog } from './dialect.js'
-import type { AcpBackendSpec, AcpCatalog, AcpMode, AcpTurn, MappingStore } from './types.js'
+import { AcpMcpBridge } from './mcp.js'
+import type {
+  AcpBackendSpec,
+  AcpCatalog,
+  AcpMode,
+  ActivePrompt,
+  AcpTurn,
+  ExternalCommandApprovalEvidence,
+  MappingStore,
+} from './types.js'
+
+type McpGeneration = ReturnType<AcpMcpBridge['generation']>
+type McpSession = Awaited<ReturnType<McpGeneration['open']>>
 
 interface Session {
   id: string
+  cwd: string
   lastUsed: number
   busy?: Promise<void>
   controls: SessionControls
+  mcp: McpSession
 }
 
 interface Generation {
   client: AcpClient
   sessions: Map<string, Session>
-  updates: Map<string, (update: unknown) => void>
+  prompts: Map<string, ActivePrompt>
+  mcp: McpGeneration
   catalog?: AcpCatalog
 }
 
 interface Lease {
   client: AcpClient
+  prompts: Generation['prompts']
   id: string
   release(): void
 }
@@ -31,13 +51,12 @@ function sessionId(response: unknown): string {
   return response.sessionId
 }
 
-function aborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new LlmError('ACP prompt aborted', 'ABORTED', { cause: signal.reason })
+function aborted(signal: AbortSignal): void {
+  if (signal.aborted) throw new LlmError('ACP prompt aborted', 'ABORTED', { cause: signal.reason })
 }
 
-async function waitForSession(available: Promise<void>, signal?: AbortSignal): Promise<void> {
+async function waitForSession(available: Promise<void>, signal: AbortSignal): Promise<void> {
   aborted(signal)
-  if (!signal) return available
   let cancel!: () => void
   const cancelled = new Promise<never>((_resolve, reject) => {
     cancel = () => reject(new LlmError('ACP prompt aborted while waiting for a session', 'ABORTED'))
@@ -57,11 +76,17 @@ export class AcpRuntime {
   private working = 0
   private clock = 0
   private idle?: NodeJS.Timeout
+  private readonly pendingPrompts = new Set<ActivePrompt>()
+  private readonly mcp: AcpMcpBridge
 
   constructor(
     private readonly spec: AcpBackendSpec,
     private readonly mappings: MappingStore,
-  ) {}
+    private readonly ctx: Context,
+    private readonly evidence: WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>,
+  ) {
+    this.mcp = new AcpMcpBridge(ctx, spec.tools)
+  }
 
   async catalog(): Promise<AcpCatalog> {
     return this.work(() =>
@@ -86,16 +111,29 @@ export class AcpRuntime {
       let lease: Lease
       for (;;) {
         aborted(turn.signal)
-        const next = await this.serial(() => this.acquire(turn, update))
+        const next = await this.serial(() => this.acquire(turn))
         if (!('waiting' in next)) {
           lease = next
           break
         }
         await waitForSession(next.waiting, turn.signal)
       }
+      const { prompts, id } = lease
+      const abort = new AbortController()
+      const prompt: ActivePrompt = {
+        turn: { ...turn, signal: abort.signal },
+        update,
+        abort,
+        toolsSettled: Promise.resolve(),
+      }
       let cancelTimer: NodeJS.Timeout | undefined
+      const finish = (): void => {
+        prompts.delete(id)
+        abort.abort()
+      }
       const cancel = (): void => {
-        lease.client.notify('session/cancel', { sessionId: lease.id })
+        abort.abort(turn.signal.reason)
+        lease.client.notify('session/cancel', { sessionId: id })
         cancelTimer = setTimeout(
           () => lease.client.stop(new LlmError('ACP cancellation timed out', 'TIMEOUT')),
           1_000,
@@ -103,15 +141,23 @@ export class AcpRuntime {
       }
       try {
         aborted(turn.signal)
-        const result = lease.client.request('session/prompt', {
-          sessionId: lease.id,
-          prompt: [{ type: 'text', text: turn.text }],
-        })
-        turn.signal?.addEventListener('abort', cancel, { once: true })
-        return await result
+        prompts.set(id, prompt)
+        this.pendingPrompts.add(prompt)
+        turn.signal.addEventListener('abort', cancel, { once: true })
+        return await lease.client.request(
+          'session/prompt',
+          {
+            sessionId: id,
+            prompt: [{ type: 'text', text: turn.text }],
+          },
+          finish,
+        )
       } finally {
-        turn.signal?.removeEventListener('abort', cancel)
+        finish()
+        turn.signal.removeEventListener('abort', cancel)
         clearTimeout(cancelTimer)
+        await prompt.toolsSettled
+        this.pendingPrompts.delete(prompt)
         lease.release()
         aborted(turn.signal)
       }
@@ -146,17 +192,22 @@ export class AcpRuntime {
     clearTimeout(this.idle)
     const client = this.generation?.client
     client?.stop()
-    await client?.closed
+    await Promise.all([
+      client?.closed,
+      this.mcp.dispose(),
+      ...Array.from(this.pendingPrompts, (prompt) => prompt.toolsSettled),
+    ])
   }
 
-  private async acquire(
-    turn: AcpTurn,
-    update: (update: unknown) => void,
-  ): Promise<Lease | { waiting: Promise<void> }> {
+  private async acquire(turn: AcpTurn): Promise<Lease | { waiting: Promise<void> }> {
     aborted(turn.signal)
     const gen = await this.connect()
     let session = gen.sessions.get(turn.sessionId)
     if (session?.busy) return { waiting: session.busy }
+    if (session && session.mcp.servers.length === 0) {
+      session = await this.attachMcp(gen, turn, session)
+      gen.sessions.set(turn.sessionId, session)
+    }
     if (!session) {
       if (gen.sessions.size >= (this.spec.maxActiveSessions ?? 7)) {
         const busy: Promise<void>[] = []
@@ -166,7 +217,7 @@ export class AcpRuntime {
           else if (!oldest || entry[1].lastUsed < oldest[1].lastUsed) oldest = entry
         }
         if (!oldest) return { waiting: Promise.race(busy) }
-        await this.closeSession(gen.client, oldest[1].id)
+        await this.closeSession(gen.client, oldest[1].id, oldest[1].mcp)
         gen.sessions.delete(oldest[0])
       }
       session = await this.openSession(gen, turn)
@@ -182,12 +233,11 @@ export class AcpRuntime {
     session.busy = new Promise((resolve) => {
       release = resolve
     })
-    gen.updates.set(session.id, update)
     return {
       client: gen.client,
+      prompts: gen.prompts,
       id: session.id,
       release: () => {
-        gen.updates.delete(session.id)
         session.lastUsed = ++this.clock
         session.busy = undefined
         release()
@@ -195,57 +245,85 @@ export class AcpRuntime {
     }
   }
 
-  private async openSession(gen: Generation, turn: AcpTurn): Promise<Session> {
-    const mapping = await this.mappings.get(this.spec.id, turn.sessionId)
-    if (mapping) {
-      try {
-        const response = await gen.client.request('session/resume', {
-          sessionId: mapping.acpSessionId,
-          cwd: mapping.cwd,
-          mcpServers: [],
-        })
-        return {
-          id: mapping.acpSessionId,
-          lastUsed: ++this.clock,
-          controls: new SessionControls(response),
-        }
-      } catch (cause) {
-        throw new LlmError(
-          `ACP session/resume failed for ${mapping.acpSessionId}: ${String(cause)}. Start a new DSH session.`,
-          'INVALID_REQUEST',
-          { cause },
-        )
-      }
-    }
-    const response = await this.newSession(gen.client, turn.cwd)
-    const id = sessionId(response)
+  private async attachMcp(gen: Generation, turn: AcpTurn, session: Session): Promise<Session> {
+    const mcp = await gen.mcp.open(turn, () => gen.prompts.get(session.id))
+    if (mcp.servers.length === 0) return session
     try {
-      const controls = new SessionControls(response)
-      gen.catalog ??= this.catalogOf(response)
-      await this.mappings.put(turn.sessionId, {
-        backendId: this.spec.id,
-        acpSessionId: id,
-        cwd: turn.cwd,
-        updatedAt: Date.now(),
-      })
-      return { id, lastUsed: ++this.clock, controls }
+      gen.sessions.delete(turn.sessionId)
+      await this.closeSession(gen.client, session.id, session.mcp)
+      return await this.resumeSession(gen, session.id, session.cwd, mcp)
     } catch (error) {
-      await this.closeSession(gen.client, id)
+      mcp.revoke()
       throw error
     }
   }
 
-  private newSession(client: AcpClient, cwd: string): Promise<unknown> {
+  private async resumeSession(
+    gen: Generation,
+    id: string,
+    cwd: string,
+    mcp: McpSession,
+  ): Promise<Session> {
+    try {
+      const response = await gen.client.request('session/resume', {
+        sessionId: id,
+        cwd,
+        mcpServers: mcp.servers,
+      })
+      return { id, cwd, lastUsed: ++this.clock, controls: new SessionControls(response), mcp }
+    } catch (cause) {
+      throw new LlmError(
+        `ACP session/resume failed for ${id}: ${String(cause)}. Start a new DSH session.`,
+        'INVALID_REQUEST',
+        { cause },
+      )
+    }
+  }
+
+  private async openSession(gen: Generation, turn: AcpTurn): Promise<Session> {
+    const mapping = await this.mappings.get(this.spec.id, turn.sessionId)
+    let id = mapping?.acpSessionId
+    const mcp = await gen.mcp.open(turn, () => (id === undefined ? undefined : gen.prompts.get(id)))
+    try {
+      if (mapping) return await this.resumeSession(gen, mapping.acpSessionId, mapping.cwd, mcp)
+      const response = await this.newSession(gen.client, turn.cwd, mcp.servers)
+      id = sessionId(response)
+      try {
+        const controls = new SessionControls(response)
+        gen.catalog ??= this.catalogOf(response)
+        await this.mappings.put(turn.sessionId, {
+          backendId: this.spec.id,
+          acpSessionId: id,
+          cwd: turn.cwd,
+          updatedAt: Date.now(),
+        })
+        return { id, cwd: turn.cwd, lastUsed: ++this.clock, controls, mcp }
+      } catch (error) {
+        await this.closeSession(gen.client, id, mcp)
+        throw error
+      }
+    } catch (error) {
+      mcp.revoke()
+      throw error
+    }
+  }
+
+  private newSession(
+    client: AcpClient,
+    cwd: string,
+    mcpServers: McpSession['servers'] = [],
+  ): Promise<unknown> {
     const append = this.spec.systemPromptAppend
     const meta = append && this.spec.dialect?.sessionNewMeta?.(append)
-    return client.request('session/new', { cwd, mcpServers: [], ...(meta ? { _meta: meta } : {}) })
+    return client.request('session/new', { cwd, mcpServers, ...(meta ? { _meta: meta } : {}) })
   }
 
   private catalogOf(response: unknown): AcpCatalog {
     return (this.spec.dialect?.parseCatalog ?? parseCatalog)(response)
   }
 
-  private async closeSession(client: AcpClient, id: string): Promise<void> {
+  private async closeSession(client: AcpClient, id: string, mcp?: McpSession): Promise<void> {
+    mcp?.revoke()
     try {
       await client.request('session/close', { sessionId: id })
     } catch (cause) {
@@ -273,10 +351,34 @@ export class AcpRuntime {
     if (this.disposed) throw new LlmError('ACP backend disposed', 'REGISTRATION_DISPOSED')
     const gen: Generation = {
       sessions: new Map(),
-      updates: new Map(),
-      client: new AcpClient(this.spec.command, this.spec.args, (id, update) => {
-        gen.updates.get(id)?.(update)
-      }),
+      prompts: new Map(),
+      mcp: this.mcp.generation(),
+      client: new AcpClient(
+        this.spec.command,
+        this.spec.args,
+        (id, update) => gen.prompts.get(id)?.update(update),
+        (id, params) => {
+          const turn = gen.prompts.get(id)?.turn
+          const approval = this.ctx.get('approval')
+          if (!turn || !approval) return 'unavailable'
+          if (turn.signal.aborted) return 'cancelled'
+          return requestPermission(params, {
+            agent: turn.agent,
+            signal: turn.signal,
+            sandboxPermissions: this.ctx
+              .get('sandboxPolicy')
+              ?.resolve({ session: turn.agent.session }).mode,
+            extractApproval: this.spec.dialect?.extractApproval,
+            approval,
+            evidence: this.evidence,
+          })
+        },
+        () => {
+          gen.mcp.revokeAll()
+          for (const prompt of gen.prompts.values()) prompt.abort.abort()
+          gen.prompts.clear()
+        },
+      ),
     }
     this.generation = gen
     try {

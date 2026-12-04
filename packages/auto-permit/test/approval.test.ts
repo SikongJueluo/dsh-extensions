@@ -27,7 +27,7 @@ interface Fixture {
   appended: unknown[]
   llmCalls: { messages: { content: { type: string; text?: string }[] }[] }[]
   answer(
-    callId: string,
+    callId: string | undefined,
     toolName?: string,
     chainOutcome?: ApprovalOutcome,
   ): Promise<{ outcome: ApprovalOutcome; fellThrough: boolean }>
@@ -44,6 +44,7 @@ function makeFixture(
     workspace?: string
     workingDirectory?: string
     timeoutMs?: number
+    acpProvider?: unknown
     sandboxPolicy?: { resolve(request: { session: { id: string } }): unknown }
   } = {},
 ): Fixture {
@@ -70,6 +71,7 @@ function makeFixture(
     logger: { info: () => {}, warn: () => {} },
     get: (name: string) => {
       if (name === 'cmdPermit') return cmdPermit
+      if (name === 'acpProvider') return options.acpProvider
       if (name === 'sandboxPolicy') return options.sandboxPolicy
       if (name === 'workingDirectory' && options.workingDirectory !== undefined) {
         return { get: () => options.workingDirectory }
@@ -112,7 +114,7 @@ function makeFixture(
     }),
   )
   const answer = (
-    callId: string,
+    callId: string | undefined,
     toolName = 'bash',
     chainOutcome: ApprovalOutcome = 'rejected',
   ) => {
@@ -729,5 +731,182 @@ describe('container boundary', () => {
       'effective_cwd (recorded current working directory): "/home/u/other-project"',
     )
     expect(text).toContain('resolved_working_directory (host resolution): "/home/u/other-project"')
+  })
+})
+
+const externalCommand = (command: string) => ({
+  kind: 'command',
+  command,
+  sandboxPermissions: 'workspace-write',
+  suppressNotice: true,
+})
+
+describe('auto-permit answerer over ACP evidence', () => {
+  it('consults the command allowlist without a notice or judge call', async () => {
+    const claim = vi.fn(() => ({ via: 'cargo' }))
+    const fixture = makeFixture(
+      { isHighRisk: () => false, claim },
+      {
+        acpProvider: { approvalEvidence: () => externalCommand('cargo build') },
+      },
+    )
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(claim).toHaveBeenCalledWith('cargo build', 'workspace-write')
+    expect(fixture.llmCalls).toEqual([])
+    expect(fixture.injected).toEqual([])
+    expect(fixture.appended).toEqual([])
+  })
+
+  it.each(['allow', 'defer'])(
+    'uses the judge %s verdict without injecting a notice',
+    async (verdict) => {
+      const fixture = makeFixture(undefined, {
+        verdicts: [`VERDICT: ${verdict}\nREASON: grounded in user request`],
+        workspace: WORKSPACE,
+        workingDirectory: EXTRA_ROOT,
+        acpProvider: {
+          approvalEvidence: () => ({
+            ...externalCommand('echo approved'),
+            workdir: 'src',
+            description: 'Print the requested message',
+          }),
+        },
+        sandboxPolicy: {
+          resolve: () => ({
+            mode: 'workspace-write',
+            workspaceRoot: WORKSPACE,
+            additionalWritableRoots: [EXTRA_ROOT],
+          }),
+        },
+      })
+      fixture.events.push({
+        type: 'user/message',
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'please print approved' }],
+        },
+      })
+      expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+        outcome: verdict === 'allow' ? 'allowed-once' : 'rejected',
+        fellThrough: verdict !== 'allow',
+      })
+      expect(fixture.llmCalls).toHaveLength(1)
+      const text = fixture.llmCalls[0]?.messages[0]?.content[0]?.text ?? ''
+      expect(text).toContain('complete_bash_input: "echo approved"')
+      expect(text).toContain('call_workdir: "src"')
+      expect(text).toContain('Print the requested message')
+      expect(text).toContain(`effective_cwd (recorded current working directory): "${EXTRA_ROOT}"`)
+      expect(text).toContain(`resolved_working_directory (host resolution): "${EXTRA_ROOT}/src"`)
+      expect(text).toContain(
+        `authorized_writable_roots (host sandbox policy):\n  - "${WORKSPACE}"\n  - "${EXTRA_ROOT}"`,
+      )
+      expect(text).toContain('please print approved')
+      expect(fixture.injected).toEqual([])
+      expect(fixture.appended).toEqual([])
+    },
+  )
+
+  it.each(['sudo cargo build', 'podman run --privileged alpine true'])(
+    'defers high-risk command %s before the allowlist or judge',
+    async (command) => {
+      const claim = vi.fn(() => ({ via: 'all' }))
+      const fixture = makeFixture(
+        { isHighRisk: () => false, claim },
+        {
+          acpProvider: { approvalEvidence: () => externalCommand(command) },
+          verdicts: ['VERDICT: allow'],
+        },
+      )
+      expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+      expect(claim).not.toHaveBeenCalled()
+      expect(fixture.llmCalls).toEqual([])
+      expect(fixture.injected).toEqual([])
+      expect(fixture.appended).toEqual([])
+    },
+  )
+
+  it('honors the configured command high-risk oracle for external commands', async () => {
+    const claim = vi.fn(() => ({ via: 'cargo' }))
+    const fixture = makeFixture(
+      { isHighRisk: () => true, claim },
+      {
+        acpProvider: { approvalEvidence: () => externalCommand('cargo build') },
+      },
+    )
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(claim).not.toHaveBeenCalled()
+    expect(fixture.llmCalls).toEqual([])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('defers unbounded ACP scope before consulting the allowlist or judge', async () => {
+    const claim = vi.fn(() => ({ via: 'cargo' }))
+    const fixture = makeFixture(
+      { isHighRisk: () => false, claim },
+      {
+        acpProvider: { approvalEvidence: () => externalCommand('cargo build') },
+        sandboxPolicy: {
+          resolve: () => ({ mode: 'danger-full-access', workspaceRoot: WORKSPACE }),
+        },
+        verdicts: ['VERDICT: allow'],
+      },
+    )
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'rejected',
+      fellThrough: true,
+    })
+    expect(claim).not.toHaveBeenCalled()
+    expect(fixture.llmCalls).toEqual([])
+    expect(fixture.injected).toEqual([])
+    expect(fixture.appended).toEqual([])
+  })
+
+  it('retains a read-only sandbox boundary in external evidence', async () => {
+    const fixture = makeFixture(undefined, {
+      acpProvider: { approvalEvidence: () => externalCommand('echo hello') },
+      sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: WORKSPACE }) },
+      verdicts: ['VERDICT: defer'],
+    })
+    await fixture.answer(undefined, 'acp:agy')
+    expect(fixture.llmCalls[0]?.messages[0]?.content[0]?.text).toContain(
+      'authorized_writable_roots (host sandbox policy): none (session is read-only)',
+    )
+    expect(fixture.injected).toEqual([])
+  })
+
+  it.each([undefined, { kind: 'file', command: 'echo hello' }])(
+    'defers missing or non-command evidence: %j',
+    async (evidence) => {
+      const fixture = makeFixture(undefined, {
+        acpProvider: { approvalEvidence: () => evidence },
+        verdicts: ['VERDICT: allow'],
+      })
+      expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+      expect(fixture.llmCalls).toEqual([])
+      expect(fixture.injected).toEqual([])
+      expect(fixture.appended).toEqual([])
+    },
+  )
+
+  it('defers ACP requests on hosts without the provider', async () => {
+    const fixture = makeFixture()
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.llmCalls).toEqual([])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('keeps native Bash evidence and notices independent of an ACP provider', async () => {
+    const approvalEvidence = vi.fn(() => externalCommand('sudo cargo build'))
+    const fixture = makeFixture(undefined, {
+      acpProvider: { approvalEvidence },
+      verdicts: ['VERDICT: allow'],
+    })
+    directBash(fixture, 'native', { command: 'echo hello' })
+    expect((await fixture.answer('native')).outcome).toBe('allowed-once')
+    expect(approvalEvidence).not.toHaveBeenCalled()
+    expect(fixture.injected).toHaveLength(1)
   })
 })

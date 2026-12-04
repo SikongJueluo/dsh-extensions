@@ -91,7 +91,10 @@ function workspaceOf(session: Session): string | undefined {
   return typeof cwd === 'string' && cwd !== '' ? cwd : undefined
 }
 
-function resolveWorkdir(workdir: string | undefined, cwd: string | undefined): string | undefined {
+export function resolveWorkdir(
+  workdir: string | undefined,
+  cwd: string | undefined,
+): string | undefined {
   if (cwd === undefined) return undefined
   if (workdir === undefined) return cwd
   return isAbsolute(workdir) ? workdir : `${cwd}${sep}${workdir}`

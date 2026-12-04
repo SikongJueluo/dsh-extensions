@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 
 const CONTROL_TIMEOUT_MS = 60_000
 
@@ -12,16 +13,33 @@ interface Pending {
   resolve(value: unknown): void
   reject(error: Error): void
   timer?: NodeJS.Timeout
+  onSettle?: () => void
 }
 
-function rejectPermission(params: unknown) {
+type PermissionHandler = (
+  sessionId: string,
+  params: Record<string, unknown>,
+) => ApprovalOutcome | Promise<ApprovalOutcome>
+
+function permissionResult(params: unknown, outcome: ApprovalOutcome) {
+  if (outcome === 'cancelled') return { outcome: { outcome: 'cancelled' } }
   const options: unknown[] = isRecord(params) && Array.isArray(params.options) ? params.options : []
-  for (const option of options) {
-    if (isRecord(option) && option.kind === 'reject_once' && typeof option.optionId === 'string') {
-      return { outcome: { outcome: 'selected', optionId: option.optionId } }
+  const optionId = (kind: 'allow_once' | 'reject_once') => {
+    for (const option of options) {
+      if (isRecord(option) && option.kind === kind && typeof option.optionId === 'string') {
+        return option.optionId
+      }
     }
+    return undefined
   }
-  return { outcome: { outcome: 'cancelled' } }
+  const allowed = outcome === 'allowed-once' ? optionId('allow_once') : undefined
+  const selected = allowed ?? optionId('reject_once')
+  return {
+    outcome:
+      selected === undefined
+        ? { outcome: 'cancelled' }
+        : { outcome: 'selected', optionId: selected },
+  }
 }
 
 export class AcpClient {
@@ -35,6 +53,8 @@ export class AcpClient {
     command: string,
     args: readonly string[],
     onUpdate: (id: string, update: unknown) => void,
+    private readonly onPermission?: PermissionHandler,
+    private readonly onStop?: () => void,
   ) {
     this.child = spawn(command, [...args], { stdio: ['pipe', 'pipe', 'ignore'] })
     this.closed = new Promise((resolve) => {
@@ -71,7 +91,11 @@ export class AcpClient {
     return this.failure !== undefined
   }
 
-  request(method: string, params: Record<string, unknown>): Promise<unknown> {
+  request(
+    method: string,
+    params: Record<string, unknown>,
+    onSettle?: () => void,
+  ): Promise<unknown> {
     if (this.failure !== undefined) return Promise.reject(this.failure)
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
@@ -81,7 +105,7 @@ export class AcpClient {
           : setTimeout(() => {
               this.stop(new LlmError(`ACP ${method} timed out`, 'TIMEOUT'))
             }, CONTROL_TIMEOUT_MS)
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { resolve, reject, timer, onSettle })
       this.send({ id, method, params })
     })
   }
@@ -106,23 +130,39 @@ export class AcpClient {
   }
 
   private invalidate(error: Error): void {
-    this.failure ??= error
+    if (this.stopped) return
+    this.failure = error
     for (const item of this.pending.values()) {
       clearTimeout(item.timer)
-      item.reject(this.failure)
+      item.reject(error)
     }
     this.pending.clear()
+    this.onStop?.()
+  }
+
+  private async replyToPermission(id: string | number, params: unknown): Promise<void> {
+    const outcome =
+      isRecord(params) && typeof params.sessionId === 'string'
+        ? ((await this.onPermission?.(params.sessionId, params)) ?? 'unavailable')
+        : 'unavailable'
+    if (!this.stopped) this.send({ id, result: permissionResult(params, outcome) })
   }
 
   private receive(message: unknown, onUpdate: (id: string, update: unknown) => void): void {
     if (!isRecord(message) || message.jsonrpc !== '2.0') throw new Error('Expected JSON-RPC 2.0')
     if (typeof message.method === 'string') {
       if (typeof message.id === 'string' || typeof message.id === 'number') {
-        const reply =
-          message.method === 'session/request_permission'
-            ? { result: rejectPermission(message.params) }
-            : { error: { code: -32601, message: 'Method not supported' } }
-        this.send({ id: message.id, ...reply })
+        if (message.method === 'session/request_permission') {
+          void this.replyToPermission(message.id, message.params).catch((cause: unknown) => {
+            this.stop(
+              new LlmError(`ACP permission request failed: ${String(cause)}`, 'INVALID_REQUEST', {
+                cause,
+              }),
+            )
+          })
+        } else {
+          this.send({ id: message.id, error: { code: -32601, message: 'Method not supported' } })
+        }
       } else if (
         message.method === 'session/update' &&
         isRecord(message.params) &&
@@ -143,6 +183,7 @@ export class AcpClient {
     }
     this.pending.delete(message.id)
     clearTimeout(pending.timer)
+    pending.onSettle?.()
     if (isRecord(message.error)) {
       pending.reject(
         new LlmError(`ACP request failed: ${String(message.error.message)}`, 'INVALID_REQUEST'),

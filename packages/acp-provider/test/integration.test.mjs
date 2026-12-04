@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { afterEach, it } from 'vitest'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, LlmError } from '@deepseek-ai/dsh-llm'
 import plugin from '../src/index.js'
 import { makeHost } from './fixtures/host.mjs'
 
@@ -264,9 +264,26 @@ it('discovers model-specific efforts and the reported window without inventing a
 it('sends just the new user input, separates internal progress, maps usage, and denies both permission variants', async () => {
   await open()
   const { agent } = host.addSession('stream')
-  agent.session.history.push(
-    { role: 'user', content: [{ type: 'text', text: 'old question' }] },
-    { role: 'assistant', content: [{ type: 'text', text: 'old answer' }] },
+  agent.session.append(
+    'user/message',
+    createUserMessage({
+      content: [{ type: 'text', text: 'old question' }],
+      source: { kind: 'user' },
+    }),
+    { surfaceOp: 'append' },
+  )
+  agent.session.append(
+    'assistant/message',
+    {
+      turn: 0,
+      step: 0,
+      stream: [],
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'old answer' }],
+        source: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+      }),
+    },
+    { surfaceOp: 'append' },
   )
   const chunks = await host.turn('stream', 'permission', { system: 'private host instructions' })
   assert.equal(deltas(chunks, 'text-delta'), 'reply:permission')

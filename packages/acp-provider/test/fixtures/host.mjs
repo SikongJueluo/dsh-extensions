@@ -1,15 +1,36 @@
 import assert from 'node:assert/strict'
+import { appendFileSync } from 'node:fs'
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Context } from '@deepseek-ai/cordis'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import { SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import { ToolsService } from '@deepseek-ai/dsh-tools'
+import { ApprovalService } from '@deepseek-ai/dsh-user-approval'
 import { checkModelPolicy, exclusiveProviderIndex } from 'dsh-preset-kit'
+import { z } from 'zod'
 
 const fake = fileURLToPath(new URL('./fake-acp.mjs', import.meta.url))
 const route = 'acp-antigravity'
+
+async function readJournal(path) {
+  let contents
+  try {
+    contents = await readFile(path, 'utf8')
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
+  }
+  return contents
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+}
 
 export async function makeHost(plugin, options = {}) {
   const base = await realpath(tmpdir())
@@ -61,15 +82,14 @@ export async function makeHost(plugin, options = {}) {
   })
   root.provide('agents', {
     get: (id) => agents.get(id),
-    turnBoundaryOf: (session) => ({ openTurnStartSeq: null, lastTurn: session.turn }),
-  })
-  root.provide('sessionProjections', {
-    snapshot: (session) => ({
-      values: {
-        permissions: { currentValue: session.permission },
-        modelSelection: { next: session.selections.at(-1) ?? null, lastUsed: null },
-      },
-    }),
+    turnBoundaryOf(session) {
+      const start = session.snapshotEvents().findLast(({ type }) => type === 'turn/start')
+      const end = session.snapshotEvents().findLast(({ type }) => type === 'turn/end')
+      return {
+        openTurnStartSeq: start && (!end || start.seq > end.seq) ? start.seq : null,
+        lastTurn: start?.data.turn ?? 0,
+      }
+    },
   })
   root.provide('storageDomain', {
     open: async (spec) => {
@@ -88,6 +108,12 @@ export async function makeHost(plugin, options = {}) {
       }
     },
   })
+  const auditJournal = join(directory, 'audit.ndjson')
+  root.on('session/event', (session, event) => {
+    if (event.type === 'approval/asked' || event.type === 'approval/decided') {
+      appendFileSync(auditJournal, `${JSON.stringify({ sessionId: session.id, ...event })}\n`)
+    }
+  })
   let fiber
   const mount = async () => {
     fiber = await root.plugin(plugin, { backends: { antigravity: backend } })
@@ -96,6 +122,7 @@ export async function makeHost(plugin, options = {}) {
   const cleanup = async () => {
     try {
       await fiber?.dispose()
+      await root.fiber.dispose()
     } finally {
       const target = await realpath(directory)
       assert.equal(dirname(target), base)
@@ -104,24 +131,38 @@ export async function makeHost(plugin, options = {}) {
     }
   }
   try {
+    await root.plugin(SessionStore)
+    await root.plugin(SessionProjectionRegistry)
+    await root.sessionProjections.register({
+      key: 'permissions',
+      stateVersion: 1,
+      stateSchema: z.string().nullable(),
+      init: () => null,
+      apply: (state, event) => (event.type === 'permission/preset' ? event.data.preset : state),
+      wire: {
+        viewSchema: z.object({ currentValue: z.string().nullable() }),
+        view: (currentValue) => ({ currentValue }),
+      },
+    })
+    if (options.tools || options.approval) {
+      root.provide('systemPrompt', { tools() {}, context() {}, getContextOrder: () => 0 })
+    }
+    if (options.tools) await root.plugin(ToolsService)
+    if (options.approval && options.sandboxPolicy !== false) {
+      root.provide('sandboxPolicy', {
+        resolve: ({ session }) => ({
+          mode: root.sessionProjections.snapshot(session, ['permissions']).values.permissions
+            .currentValue,
+        }),
+      })
+    }
+    if (options.approval) await root.plugin(ApprovalService, { policy: 'ask' })
     await mount()
   } catch (error) {
     await cleanup()
     throw error
   }
-  const trace = async () => {
-    let contents
-    try {
-      contents = await readFile(journal, 'utf8')
-    } catch (error) {
-      if (error.code === 'ENOENT') return []
-      throw error
-    }
-    return contents
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
-  }
+  const trace = () => readJournal(journal)
   return {
     root,
     adapters,
@@ -129,6 +170,7 @@ export async function makeHost(plugin, options = {}) {
     directory,
     backend,
     trace,
+    audit: () => readJournal(auditJournal),
     cleanup,
     async remount() {
       await fiber.dispose()
@@ -144,22 +186,13 @@ export async function makeHost(plugin, options = {}) {
       throw new Error(`Missing wire event; observed ${JSON.stringify(await trace())}`)
     },
     addSession(id, permission = 'workspace-write', preset = 'acp', agentOptions = {}) {
-      const history = []
       const selections = []
-      const session = {
-        id,
-        header: { cwd: directory, agentPreset: preset },
-        permission,
-        history,
-        selections,
-        turn: 0,
-        deriveMessages: () => [...history],
-      }
+      const session = root.sessions.create(id, { meta: { cwd: directory, agentPreset: preset } })
+      session.append('permission/preset', { preset: permission })
       const agent = {
         id,
         session,
         options: agentOptions,
-        ctx: root,
         model: {
           select: (selection) => selections.push(selection),
           current: () =>
@@ -167,53 +200,74 @@ export async function makeHost(plugin, options = {}) {
             (agentOptions.model && agentOptions.provider ? agentOptions : undefined),
         },
       }
+      agent.ctx = createScope(root, agent).ctx
       agents.set(id, agent)
       return { agent, selections }
     },
     async changePermission(id, permission) {
       const session = agents.get(id).session
-      session.permission = permission
-      await root.parallel('session/event', session, {
-        type: 'permission/preset',
-        data: { preset: permission },
-      })
+      session.append('permission/preset', { preset: permission })
     },
     get adapter() {
       return adapters.get(route)
     },
     async turn(sessionId, text, overrides = {}) {
-      const session = agents.get(sessionId).session
-      const position = { turn: ++session.turn, step: 1 }
-      const append = (type, data, intent = {}) =>
-        root.parallel('session/event', session, { type, data, ...intent })
-      await append('step/start', position)
+      const agent = agents.get(sessionId)
+      const { session } = agent
+      const position = { turn: root.agents.turnBoundaryOf(session).lastTurn + 1, step: 1 }
+      session.append('turn/start', { turn: position.turn })
+      session.append('step/start', position)
+      const selected = {
+        provider: route,
+        model: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        ...overrides,
+      }
+      const signal = selected.signal ?? new AbortController().signal
+      let toolSet
+      let reason = { kind: 'interrupted' }
       try {
         for (const part of Array.isArray(text) ? text : [text]) {
           const message = createUserMessage({
             content: [{ type: 'text', text: part }],
             source: { kind: 'user' },
           })
-          session.history.push(message)
-          await append('user/message', message, { surfaceOp: 'append' })
+          session.append('user/message', message, { surfaceOp: 'append' })
+        }
+        if (options.tools) {
+          toolSet = await root.tools.resolve({ agent, signal, modelSelection: selected })
+          await root.waterfall(
+            'system-prompt/assemble',
+            {},
+            { agent, modelSelection: selected, signal, toolSet },
+            () => ({}),
+          )
         }
         const chunks = []
-        for await (const chunk of adapters.get(overrides.provider ?? route).stream({
-          provider: route,
-          model: 'gemini-4-neon',
-          reasoningEffort: 'high',
+        for await (const chunk of adapters.get(selected.provider).stream({
+          ...selected,
+          signal,
           sessionId,
           messages: session.deriveMessages(),
-          ...overrides,
         }))
           chunks.push(chunk)
-        if (chunks.at(-1)?.reason.kind === 'stop')
-          session.history.push({
-            role: 'assistant',
+        reason = chunks.at(-1)?.reason ?? reason
+        if (reason.kind === 'stop') {
+          const message = createAssistantMessage({
             content: chunks.filter(({ type }) => type === 'block-end').map(({ block }) => block),
+            source: { provider: selected.provider, model: selected.model },
           })
+          session.append(
+            'assistant/message',
+            { ...position, message, stream: chunks },
+            { surfaceOp: 'append' },
+          )
+        }
         return chunks
       } finally {
-        await append('step/end', position)
+        toolSet?.dispose()
+        session.append('step/end', position)
+        session.append('turn/end', { turn: position.turn, reason })
       }
     },
   }

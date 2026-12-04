@@ -1,6 +1,6 @@
 import Schema from '@deepseek-ai/schemastery'
 import { antigravityDialect } from './dialect.js'
-import type { AcpBackendSpec } from './types.js'
+import type { AcpBackendSpec, AcpToolsConfig } from './types.js'
 
 export interface BackendConfig {
   enabled?: boolean
@@ -12,6 +12,7 @@ export interface BackendConfig {
   systemPromptAppend?: string
   maxActiveSessions?: number
   idleShutdownMs?: number
+  tools?: AcpToolsConfig
 }
 
 export interface Config {
@@ -30,6 +31,13 @@ export const Config = Schema.object({
       systemPromptAppend: Schema.string(),
       maxActiveSessions: Schema.natural().min(1).default(7),
       idleShutdownMs: Schema.natural().max(2147483647).default(600_000),
+      tools: Schema.object({
+        enabled: Schema.boolean().default(true),
+        allow: Schema.union([Schema.never(), Schema.array(Schema.string())]),
+        deny: Schema.array(Schema.string()),
+        serverName: Schema.string().default('dsh'),
+        warnTokenThreshold: Schema.natural().default(16_000),
+      }),
     }),
   ).default({}),
 })

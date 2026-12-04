@@ -12,13 +12,15 @@ backends:
     handoffDefaultPreset: personal
 ```
 
-`backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的两个可选接口是 `sessionNewMeta(append)`（返回 `_meta` 的值）和 `parseCatalog(sessionNew)`。
+`backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的可选接口是 `sessionNewMeta(append)`（返回 `_meta` 的值）、`parseCatalog(sessionNew)` 和 `extractApproval(params)`（提取外部命令审批证据）。
 
 每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户文本；内部工具状态进入思考区，不进入回复正文。
 
 **通用后端按能力接入。** 只使用该会话实际公布的模型、强度和模式；没有对应的思考强度就不展示。能列出模型不等于能执行对话：后端若不能表示并确认会话要求的权限模式，会在发送用户文本前报不兼容，不会猜测参数或降级到无权限约束的执行。
 
-**权限边界：**三个 DSH 权限档位分别请求 ACP `plan` / `default` / `auto`；每个收到的 ACP 审批请求一律拒绝，无拒绝选项则取消。模式是给后端的协议设置，不是操作系统沙箱；无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。这个版本没有 MCP 工具桥、原生审批桥、独立工具卡或图片透传。
+**权限边界：**三个 DSH 权限档位分别请求 ACP `plan` / `default` / `auto`。ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-permit` 可以复用命令证据。审批服务不可用时拒绝或取消。模式是给后端的协议设置，不是操作系统沙箱，无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。
+
+**MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。
 
 在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。
 

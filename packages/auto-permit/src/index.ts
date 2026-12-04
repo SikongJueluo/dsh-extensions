@@ -4,6 +4,8 @@ import { SessionStore } from '@deepseek-ai/dsh-session'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { collectEvidence } from './evidence.js'
+import { collectExternalEvidence, externalCommandEvidence } from './external.js'
+import type { ExternalCommandApprovalEvidence } from './external.js'
 import { containerRisk, isMutableFileDependent } from './container.js'
 import { errorTag, warnQuietly } from './diagnostics.js'
 import { isHighRisk } from './rules.js'
@@ -12,7 +14,7 @@ import { judge } from './judge.js'
 import { buildNoticeMessage } from './notice.js'
 import type { NoticeDetail, NoticeOutcome } from './notice.js'
 import { registerSettings, routeConfigured } from './settings.js'
-import type { Config as RowConfig } from './settings.js'
+import type { AutoPermitSettings, Config as RowConfig } from './settings.js'
 
 export { Config } from './settings.js'
 export type { AutoPermitSettings } from './settings.js'
@@ -139,6 +141,79 @@ function notify(
   deliverNotice(agent, buildNoticeMessage(outcome, command, reason, detail), logger)
 }
 
+async function answerExternalCommand(
+  ctx: Context,
+  req: ApprovalRequest,
+  next: () => Promise<ApprovalOutcome>,
+  external: ExternalCommandApprovalEvidence,
+  settings: AutoPermitSettings,
+  startedAt: number,
+): Promise<ApprovalOutcome> {
+  const session = sessionOf(ctx, req.agent)
+  if (session === undefined) return next()
+  const evidence = collectExternalEvidence(
+    session,
+    external,
+    workingDirectoryOf(ctx.get('workingDirectory'), session),
+  )
+  const command = external.command.slice(0, 160)
+  const cmdPermit = cmdPermitOf(ctx.get('cmdPermit'))
+  if (isHighRisk(external.command) || (cmdPermit?.isHighRisk(external.command) ?? false)) {
+    ctx.logger.info('auto-permit: high-risk external command, deferring to human: %s', command)
+    return next()
+  }
+
+  const sandboxPolicy: unknown = ctx.get('sandboxPolicy')
+  if (sandboxPolicy !== undefined && sandboxPolicy !== null) {
+    if (!isSandboxPolicyLike(sandboxPolicy)) {
+      throw new TypeError('sandboxPolicy.resolve is not a function')
+    }
+    const policy = sandboxPolicy.resolve({ session })
+    if (policy.mode === 'danger-full-access') {
+      ctx.logger.info(
+        'auto-permit: unbounded external write scope, deferring to human: %s',
+        command,
+      )
+      return next()
+    }
+    evidence.authorizedWritableRoots =
+      policy.mode === 'read-only'
+        ? []
+        : [...new Set([policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])])]
+  }
+  const claim = cmdPermit?.claim(external.command, external.sandboxPermissions)
+  if (claim !== undefined) {
+    ctx.logger.info('auto-permit: cmd-permit allowlisted (%s): %s', claim.via, command)
+    return 'allowed-once'
+  }
+
+  evidence.matchedWrappers = matchTrustedWrappers(external.command, settings.trustedWrappers ?? {})
+  const result = await judge(
+    ctx,
+    settings,
+    evidence,
+    session.id,
+    req.signal,
+    settings.timeoutMs,
+    startedAt,
+  )
+  if (result.verdict === 'allow') {
+    ctx.logger.info(
+      'auto-permit: judge allowed external command after %d step(s): %s',
+      result.steps ?? 1,
+      command,
+    )
+    return 'allowed-once'
+  }
+  ctx.logger.info(
+    'auto-permit: judge deferred external command to human [%s] (%s): %s',
+    result.category ?? 'policy',
+    result.reason ?? 'no reason recorded',
+    command,
+  )
+  return next()
+}
+
 export function apply(ctx: Context, config: RowConfig): void {
   const readSettings = registerSettings(ctx, config)
 
@@ -152,7 +227,11 @@ export function apply(ctx: Context, config: RowConfig): void {
         const startedAt = performance.now()
         const settings = readSettings()
         if (!routeConfigured(settings)) return await next()
-        if (req.toolName !== 'bash' || req.callId === undefined) return await next()
+        if (req.toolName !== 'bash' || req.callId === undefined) {
+          const external = externalCommandEvidence(ctx, req)
+          if (external === undefined) return await next()
+          return await answerExternalCommand(ctx, req, next, external, settings, startedAt)
+        }
 
         const session = sessionOf(ctx, req.agent)
         if (session === undefined) return await next()

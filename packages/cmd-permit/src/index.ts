@@ -41,6 +41,55 @@ function sessionOf(ctx: Context, agent: { id: SessionId; session?: Session }): S
   return undefined
 }
 
+interface CommandEvidence {
+  readonly command: string
+  readonly mode: string
+  readonly suppressNotice: boolean
+}
+
+/** The session-log evidence of an ordinary bash tool call, or undefined when the request is not one. */
+function toolCallEvidence(ctx: Context, req: ApprovalRequest): CommandEvidence | undefined {
+  if (req.toolName !== 'bash' || req.callId === undefined) return undefined
+  const session = sessionOf(ctx, req.agent)
+  if (session === undefined) return undefined
+  const evidence = collectEvidence(session, req.callId)
+  if (evidence.call === undefined) return undefined
+  const mode = evidence.call.sandboxPermissions
+  if (mode === undefined) return undefined
+  return { command: evidence.call.command, mode, suppressNotice: false }
+}
+
+interface AcpProviderLike {
+  approvalEvidence(req: ApprovalRequest): unknown
+}
+
+function isAcpProviderLike(value: unknown): value is AcpProviderLike {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'approvalEvidence' in value &&
+    typeof value.approvalEvidence === 'function'
+  )
+}
+
+function externalCommandEvidence(ctx: Context, req: ApprovalRequest): CommandEvidence | undefined {
+  const provider: unknown = ctx.get('acpProvider')
+  if (!isAcpProviderLike(provider)) return undefined
+  const evidence: unknown = provider.approvalEvidence(req)
+  if (typeof evidence !== 'object' || evidence === null) return undefined
+  if (!('kind' in evidence) || evidence.kind !== 'command') return undefined
+  if (!('command' in evidence) || typeof evidence.command !== 'string') return undefined
+  if (
+    !('sandboxPermissions' in evidence) ||
+    typeof evidence.sandboxPermissions !== 'string' ||
+    !isSandboxMode(evidence.sandboxPermissions)
+  ) {
+    return undefined
+  }
+  if (!('suppressNotice' in evidence) || evidence.suppressNotice !== true) return undefined
+  return { command: evidence.command, mode: evidence.sandboxPermissions, suppressNotice: true }
+}
+
 /** The `cmdPermit` service and approval answerer. */
 export class CmdPermit extends Service {
   static Config = Config
@@ -105,31 +154,29 @@ export class CmdPermit extends Service {
       'approval/request',
       async (req: ApprovalRequest, next: () => Promise<ApprovalOutcome>) => {
         try {
-          if (req.toolName !== 'bash' || req.callId === undefined) return await next()
+          const external =
+            req.toolName === 'bash' && req.callId !== undefined
+              ? undefined
+              : externalCommandEvidence(ctx, req)
+          const source = external ?? toolCallEvidence(ctx, req)
+          if (source === undefined) return await next()
 
-          const session = sessionOf(ctx, req.agent)
-          if (session === undefined) return await next()
-          const agent: NoticeAgent = req.agent
-
-          const evidence = collectEvidence(session, req.callId)
-          if (evidence.call === undefined) return await next()
-
-          const mode = evidence.call.sandboxPermissions
-          if (mode === undefined) return await next()
-
-          const command = evidence.call.command.slice(0, 160)
+          const command = source.command.slice(0, 160)
           const rules = compileRules(this.readSettings())
           this.warnIssues(ctx, rules.issues)
 
-          if (this.isHighRisk(evidence.call.command)) {
+          if (this.isHighRisk(source.command)) {
             ctx.logger.info('cmd-permit: high-risk shape, deferring: %s', command)
             return await next()
           }
 
-          const decision = this.claim(evidence.call.command, mode)
+          const decision = this.claim(source.command, source.mode)
           if (decision !== undefined) {
             ctx.logger.info('cmd-permit: allowlisted (%s): %s', decision.via, command)
-            notify(ctx, agent, evidence.call.command, mode, decision.via)
+            if (!source.suppressNotice) {
+              const agent: NoticeAgent = req.agent
+              notify(ctx, agent, source.command, source.mode, decision.via)
+            }
             return 'allowed-once'
           }
           return await next()

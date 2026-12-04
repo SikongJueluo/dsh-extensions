@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createInterface } from 'node:readline'
+import { inspectMcp, postMcp } from './mcp-wire.mjs'
 
 const [journal, behavior] = process.argv.slice(2)
 const sessions = new Map()
+const mcpServers = new Map()
 const held = new Map()
 const permissions = new Map()
 let serial = 0
@@ -89,6 +92,52 @@ function finish(id) {
   result(id, { stopReason: 'end_turn', usage })
 }
 
+async function connectMcp(sessionId, servers) {
+  assert.ok(Array.isArray(servers) && servers.length <= 1)
+  const [server] = servers
+  if (!server) return
+  mcpServers.set(sessionId, server)
+  record({ event: 'mcp-discovered', sessionId, ...(await inspectMcp(server)) })
+}
+
+async function callMcp(sessionId, name, args) {
+  const server = mcpServers.get(sessionId)
+  assert.ok(server, 'ACP session must advertise the MCP bridge')
+  const reply = await postMcp(server, 'tools/call', { name, arguments: args })
+  record({ event: 'mcp-called', sessionId, name, ...reply })
+}
+
+async function callHeldMcp(sessionId) {
+  try {
+    await callMcp(sessionId, 'trigger_signal', { verdict: 'hold' })
+  } catch (error) {
+    record({ event: 'mcp-failed', message: String(error) })
+  }
+}
+
+function holdMcpPrompt(sessionId, id, text) {
+  held.set(sessionId, { id, text, completion: callHeldMcp(sessionId) })
+}
+
+function askPermission(id, sessionId, text, cwd) {
+  const sequence = ++permissionId
+  const key = text === 'acp-number-id' ? sequence : String(sequence)
+  const allow = { optionId: 'bad', name: 'Allow', kind: 'allow_once' }
+  const reject = { optionId: 'do-not-run', name: 'Deny', kind: 'reject_once' }
+  const options =
+    text === 'allow-only' ? [allow] : text === 'acp-reject-only' ? [reject] : [allow, reject]
+  const toolCall = { toolCallId: 'tool-1', status: 'pending', title: 'fixture operation' }
+  if (text.startsWith('acp-')) {
+    Object.assign(toolCall, {
+      kind: 'execute',
+      title: 'Run fixture command',
+      rawInput: { CommandLine: 'printf fixture', Cwd: cwd, toolSummary: 'Print fixture text' },
+    })
+  }
+  permissions.set(key, { id, text })
+  send({ method: 'session/request_permission', id: key, params: { sessionId, options, toolCall } })
+}
+
 record({ event: 'start' })
 process.once('SIGTERM', () => {
   record({ event: 'SIGTERM' })
@@ -103,10 +152,14 @@ for await (const line of lines) {
   const { method, id, params } = packet
   if (!method) {
     const pending = permissions.get(id)
-    assert.ok(pending, 'permission reply must preserve string ID')
+    assert.ok(pending, 'permission reply must preserve the original JSON-RPC ID')
     permissions.delete(id)
-    assert.deepEqual(packet.result.outcome, pending.expected)
-    finish(pending.id)
+    if (pending.text === 'permission') {
+      assert.deepEqual(packet.result.outcome, { outcome: 'selected', optionId: 'do-not-run' })
+    } else if (pending.text === 'allow-only') {
+      assert.deepEqual(packet.result.outcome, { outcome: 'cancelled' })
+    }
+    if (pending.id !== undefined) finish(pending.id)
     continue
   }
   const sessionId = params?.sessionId
@@ -117,14 +170,13 @@ for await (const line of lines) {
       agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
     })
   } else if (method === 'session/new') {
-    assert.deepEqual(params.mcpServers, [])
     const created = `acp-${process.pid}-${++serial}`
     const state = catalog()
     sessions.set(created, state)
+    await connectMcp(created, params.mcpServers)
     record({ event: 'created', sessionId: created })
     result(id, { sessionId: created, ...state })
   } else if (method === 'session/resume') {
-    assert.deepEqual(params.mcpServers, [])
     if (behavior === 'reject-resume') {
       send({ id, error: { code: -32001, message: 'fixture context is unavailable' } })
     } else {
@@ -135,10 +187,12 @@ for await (const line of lines) {
       assert.ok(known.some((row) => row.event === 'created' && row.sessionId === sessionId))
       const state = catalog()
       sessions.set(sessionId, state)
+      await connectMcp(sessionId, params.mcpServers)
       result(id, state)
     }
   } else if (method === 'session/close') {
     assert.ok(sessions.delete(sessionId))
+    mcpServers.delete(sessionId)
     assert.equal(held.has(sessionId), false, 'working session must not be evicted')
     result(id, {})
   } else if (method === 'session/set_model' || method === 'session/set_mode') {
@@ -187,6 +241,9 @@ for await (const line of lines) {
       target.currentValue = params.value
     }
     result(id, { configOptions })
+    if (behavior === 'ask-on-mode-change' && params.configId === 'mode') {
+      askPermission(undefined, sessionId, 'acp-command', dirname(journal))
+    }
   } else if (method === 'session/prompt') {
     assert.ok(sessions.has(sessionId))
     const text = params.prompt.map((block) => block.text).join('')
@@ -198,9 +255,17 @@ for await (const line of lines) {
       })
     }
     if (text === 'drop connection') process.exit(17)
-    if (['hold', 'hold-deny-mode', 'hold-unchanged-mode', 'hold-ignore-cancel'].includes(text)) {
+    if (text === 'mcp-hold') {
+      holdMcpPrompt(sessionId, id, text)
+    } else if (
+      ['hold', 'hold-deny-mode', 'hold-unchanged-mode', 'hold-ignore-cancel'].includes(text)
+    ) {
       held.set(sessionId, { id, text })
     } else {
+      if (text === 'mcp-call' || text === 'acp-smoke') {
+        await callMcp(sessionId, 'trigger_signal', { verdict: 'deliver' })
+        if (text === 'mcp-call') await callMcp(sessionId, 'web_research', {})
+      }
       update(sessionId, {
         sessionUpdate: 'tool_call',
         toolCallId: 'tool-1',
@@ -217,27 +282,8 @@ for await (const line of lines) {
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: `reply:${text}` },
       })
-      if (text === 'permission' || text === 'allow-only') {
-        const key = String(++permissionId)
-        const opts = [{ optionId: 'bad', name: 'Allow', kind: 'allow_once' }]
-        if (text === 'permission')
-          opts.push({ optionId: 'do-not-run', name: 'Deny', kind: 'reject_once' })
-        permissions.set(key, {
-          id,
-          expected:
-            text === 'permission'
-              ? { outcome: 'selected', optionId: 'do-not-run' }
-              : { outcome: 'cancelled' },
-        })
-        send({
-          method: 'session/request_permission',
-          id: key,
-          params: {
-            sessionId,
-            options: opts,
-            toolCall: { toolCallId: 'tool-1', status: 'pending', title: 'fixture operation' },
-          },
-        })
+      if (text === 'permission' || text === 'allow-only' || text.startsWith('acp-')) {
+        askPermission(id, sessionId, text, dirname(journal))
       } else {
         finish(id)
       }
@@ -247,7 +293,14 @@ for await (const line of lines) {
     const pending = held.get(sessionId)
     if (pending !== undefined && pending.text !== 'hold-ignore-cancel') {
       held.delete(sessionId)
+      if (pending.text === 'mcp-hold') {
+        update(sessionId, {
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: 'cancelling' },
+        })
+      }
       result(pending.id, { stopReason: 'cancelled' })
+      await pending.completion
     }
   } else if (id !== undefined) {
     send({ id, error: { code: -32601, message: `Unknown method: ${method}` } })
