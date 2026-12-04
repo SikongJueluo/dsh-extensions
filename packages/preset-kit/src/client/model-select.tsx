@@ -1,21 +1,21 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type KeyboardEvent,
-  type ReactNode,
-} from 'react'
-import { Popover } from '@base-ui/react/popover'
-import { ArrowLeft, Check, ChevronDown, ChevronRight, Database, TriangleAlert } from 'lucide-react'
+/** @module client/model-select */
+
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import type {
   ModelCatalogModel,
   ModelProviderGroup,
   ModelSelection,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { Alert, Root, Spinner } from '@dsh-extensions/ui'
+import { cn } from '@dsh-extensions/ui'
+import {
+  IconChevronDownOutlineRegular,
+  IconDataOutlineRegular,
+  IconWarningOutlineRegular,
+  StateDot,
+  useDismissOnOutsidePointer,
+} from '@dsh-extensions/ui/host'
+import { CatalogLabel, ModelMenu, modelEffortLabel, type ModelLabelRenderer } from './model-menu.js'
 import type { ModelDirectoryState, SnapshotStore } from './model-directory.js'
 import type { ModelKey } from './locales.js'
 
@@ -24,6 +24,12 @@ interface ModelLabelOwner {
   readonly model: ModelCatalogModel
   readonly placement: 'trigger' | 'menu' | 'option'
   readonly selected: boolean
+}
+
+interface ModelMenuOwner {
+  readonly locked: boolean
+  readonly dismiss: () => void
+  readonly reportFailure: (message: string) => void
 }
 
 export interface ModelSelectInjected {
@@ -44,10 +50,8 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'conversation.input.model.options': {
       kind: 'list'
       scope: 'session'
-      owner: {
-        readonly locked: boolean
-        readonly dismiss: () => void
-        readonly reportFailure: (message: string) => void
+      owner: ModelMenuOwner & {
+        readonly openPane: (pane: { readonly key: string; readonly title: string }) => void
       }
     }
     'conversation.input.model.label': {
@@ -56,6 +60,11 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       inline: true
       owner: ModelLabelOwner
     }
+    'conversation.input.model.pane': {
+      kind: 'keyed'
+      scope: 'session'
+      owner: ModelMenuOwner
+    }
   }
 }
 
@@ -63,16 +72,18 @@ type ModelSelectProps = ModelSelectInjected &
   Pick<PropsRuntime<'conversation.input.model'>, 'locked'> &
   PropsLocale<'model'> &
   Omit<
-    PropsRenderSlots<'conversation.input.model.label' | 'conversation.input.model.options'>,
+    PropsRenderSlots<
+      | 'conversation.input.model.label'
+      | 'conversation.input.model.options'
+      | 'conversation.input.model.pane'
+    >,
     'SessionProvider'
   >
 
-type Pane = 'root' | 'model' | 'effort'
-
-type OpenMenu = { visit: symbol; pane: Pane }
-
-const MENU_ROW = 'dsh-preset-model-row'
-
+/**
+ * Render the composer model seat: the trigger chip and, while open, the model menu.
+ * @returns the seat, or nothing when the session cannot select a model.
+ */
 export function ModelSelect({
   locked,
   available,
@@ -89,358 +100,191 @@ export function ModelSelect({
     () => directory.getSnapshot(),
     () => directory.getSnapshot(),
   )
-  const [menu, setMenu] = useState<OpenMenu | null>(null)
-  const pane = menu?.pane
-  const [slotError, setSlotError] = useState<string | null>(null)
   const container = useSyncExternalStore(
     (listener) => overlayTarget.subscribe(listener),
     () => overlayTarget.getSnapshot(),
     () => null,
   )
-  const [trigger, setTrigger] = useState<HTMLElement | null>(null)
+  const [menu, setMenu] = useState<{ readonly visit: symbol } | null>(null)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
-  const modelRef = useRef<HTMLButtonElement>(null)
-  const effortRef = useRef<HTMLButtonElement>(null)
-  const previousPane = useRef<Pane | undefined>(undefined)
+  const menuId = useId()
   const open = available && container !== null && menu !== null
+  const busy = state.pending !== null
+  const catalogFailure = state.failures.length > 0
+  const actionError = state.error
 
   useEffect(() => {
     load()
   }, [load])
 
-  const selectedGroup = state.groups.find((group) => group.id === state.current?.provider)
-  const selectedModel = selectedGroup?.models.find((model) => model.id === state.current?.model)
-  const reasoning = selectedModel?.reasoning
-  if (menu?.pane === 'effort' && !reasoning?.efforts.length) {
-    setMenu({ ...menu, pane: 'root' })
-  }
+  useDismissOnOutsidePointer(
+    rootRef,
+    open,
+    (next) => {
+      if (!next) setMenu(null)
+    },
+    menuRef,
+  )
 
-  useLayoutEffect(() => {
-    const previous = previousPane.current
-    previousPane.current = pane
-    if (!open) return
-    if (pane === 'root') {
-      if (previous === 'effort') (effortRef.current ?? modelRef.current)?.focus()
-      else if (previous === 'model') modelRef.current?.focus()
-    } else {
-      const panel = menuRef.current
-      const checked = panel?.querySelector<HTMLButtonElement>(
-        '[role="menuitemradio"][aria-checked="true"]:not(:disabled)',
-      )
-      const first = panel?.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)')
-      const backButton = panel?.querySelector<HTMLButtonElement>('button')
-      ;(checked ?? first ?? backButton)?.focus()
+  useEffect(() => {
+    if (!open) return undefined
+    const onFocusIn = (event: globalThis.FocusEvent): void => {
+      const target = event.target
+      if (!(target instanceof Node)) return
+      if (rootRef.current?.contains(target) === true || menuRef.current?.contains(target) === true)
+        return
+      setMenu(null)
     }
-  }, [open, pane])
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      document.removeEventListener('focusin', onFocusIn)
+    }
+  }, [open])
+
+  const currentGroup = state.groups.find((group) => group.id === state.current?.provider)
+  const currentModel = currentGroup?.models.find((model) => model.id === state.current?.model)
+  const current =
+    currentGroup === undefined || currentModel === undefined
+      ? undefined
+      : { group: currentGroup, model: currentModel }
+  const modelName =
+    current === undefined
+      ? t(state.status === 'loading' ? 'trigger.loading' : 'trigger.fallback')
+      : current.model.name
+  const effortLabel =
+    currentModel === undefined
+      ? undefined
+      : modelEffortLabel(
+          currentModel.reasoning,
+          state.current?.reasoningEffort ?? currentModel.reasoning?.defaultEffort,
+          t,
+        )
+  const triggerLabel = effortLabel === undefined ? modelName : `${modelName} · ${effortLabel}`
 
   if (!available) return null
 
-  const selectedEffort = state.current?.reasoningEffort ?? reasoning?.defaultEffort
-  const effortLabel = reasoning?.efforts.length
-    ? (reasoning.efforts.find((effort) => effort.id === selectedEffort)?.name ??
-      selectedEffort ??
-      t('effort.providerDefault'))
-    : undefined
-  const modelName =
-    selectedModel?.name ?? t(state.status === 'loading' ? 'trigger.loading' : 'trigger.fallback')
-  const triggerLabel = effortLabel === undefined ? modelName : `${modelName} · ${effortLabel}`
-  const busy = state.status === 'selecting'
-  const actionError = state.error ?? slotError
-  const catalogFailure = state.failures.length > 0
-
-  function renderModelLabel(
-    group: ModelProviderGroup,
-    model: ModelCatalogModel,
-    placement: ModelLabelOwner['placement'],
-    selected: boolean,
-  ) {
-    const fallback =
-      model.badge === undefined ? (
-        model.name
-      ) : (
-        <span className="dsh-preset-model-badged-name">
-          <span className="dshx:shrink-0 dshx:text-xs dshx:text-fg-muted">
-            {resolveText(model.badge.text)}
-          </span>
-          <span className="dshx:min-w-0 dshx:truncate">{model.name}</span>
-        </span>
-      )
-    return renderSlot(
-      'conversation.input.model.label',
-      { provider: { id: group.id, name: group.name }, model, placement, selected },
-      { fallback },
-    )
+  const dismiss = (): void => {
+    triggerRef.current?.focus({ preventScroll: true })
+    setMenu(null)
   }
 
-  function currentLabel(placement: 'trigger' | 'menu') {
-    return selectedGroup !== undefined && selectedModel !== undefined
-      ? renderModelLabel(selectedGroup, selectedModel, placement, true)
-      : modelName
-  }
-
-  function runSelection(selection: ModelSelection) {
+  const submit = (selection: ModelSelection): void => {
     const visit = menu?.visit
-    setSlotError(null)
+    triggerRef.current?.focus({ preventScroll: true })
     void select(selection).then(
-      () => setMenu((current) => (current?.visit === visit ? null : current)),
+      () => setMenu((currentMenu) => (currentMenu?.visit === visit ? null : currentMenu)),
       () => {},
     )
   }
 
-  function dismissOptions() {
-    trigger?.focus({ preventScroll: true })
-    setMenu(null)
-  }
+  const renderModelLabel: ModelLabelRenderer = (group, model, placement, selected) => (
+    <span data-provider-id={group.id} data-model-id={model.id}>
+      {renderSlot(
+        'conversation.input.model.label',
+        { provider: { id: group.id, name: group.name }, model, placement, selected },
+        {
+          fallback: <CatalogLabel model={model} placement={placement} resolveText={resolveText} />,
+        },
+      )}
+    </span>
+  )
 
-  function pickModel(group: ModelProviderGroup, model: ModelCatalogModel) {
-    const sameRoute = state.current?.provider === group.id && state.current.model === model.id
-    const effort = sameRoute ? selectedEffort : model.reasoning?.defaultEffort
-    runSelection({
-      provider: group.id,
-      model: model.id,
-      ...(effort === undefined ? {} : { reasoningEffort: effort }),
-    })
-  }
+  const firstRow = (): HTMLElement | null =>
+    menuRef.current?.querySelector<HTMLElement>(
+      'button[role="menuitem"]:not(:disabled), button[role="menuitemradio"]:not(:disabled), button[role="switch"]:not(:disabled)',
+    ) ?? null
 
-  function pickEffort(effort: string | undefined) {
-    if (state.current === null) return
-    const { provider, model } = state.current
-    runSelection({ provider, model, ...(effort === undefined ? {} : { reasoningEffort: effort }) })
-  }
-
-  function showPane(next: Pane) {
-    setMenu((current) => (current === null ? null : { ...current, pane: next }))
+  const onTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
+    if (!open) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      dismiss()
+      return
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const row = firstRow()
+      if (row === null) return
+      event.preventDefault()
+      row.focus()
+      return
+    }
+    if (event.key !== 'Tab') return
+    if (event.shiftKey) {
+      event.preventDefault()
+      dismiss()
+      return
+    }
+    const row = firstRow()
+    if (row === null) return
+    event.preventDefault()
+    row.focus()
   }
 
   return (
-    <Root className="dshx:min-w-0">
-      <Popover.Root
-        open={open}
-        onOpenChange={(next, details) => {
-          if (!next && details.reason === 'escape-key' && pane !== 'root') {
-            details.cancel()
-            showPane('root')
+    <div ref={rootRef} className="dsh-preset-model-root">
+      <button
+        ref={triggerRef}
+        type="button"
+        className="dsh-preset-model-trigger"
+        disabled={locked || container === null}
+        aria-busy={busy}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? `${menuId}-menu` : undefined}
+        aria-label={triggerLabel}
+        title={triggerLabel}
+        onKeyDown={onTriggerKeyDown}
+        onClick={() => {
+          if (open) {
+            setMenu(null)
             return
           }
-          setMenu(next ? { visit: Symbol('model menu'), pane: 'root' } : null)
+          setMenu({ visit: Symbol('dsh-preset-kit model menu') })
         }}
       >
-        <Popover.Trigger
-          ref={setTrigger}
-          type="button"
-          className="dsh-preset-model-trigger"
-          disabled={locked || container === null}
-          aria-busy={busy}
-          aria-haspopup="menu"
-          aria-label={triggerLabel}
-          title={triggerLabel}
-        >
-          <Database aria-hidden="true" size={16} className="dsh-preset-model-icon" />
-          <span className="dsh-preset-model-text dshx:min-w-0 dshx:truncate">
-            {currentLabel('trigger')}
-          </span>
-          {effortLabel === undefined ? null : (
-            <span className="dsh-preset-model-text dsh-preset-model-effort">{effortLabel}</span>
-          )}
-          {busy ? (
-            <Spinner className="dshx:size-3.5 dshx:shrink-0" />
-          ) : (
-            <ChevronDown aria-hidden="true" size={12} className="dshx:shrink-0" />
-          )}
-          {actionError !== null || catalogFailure ? (
-            <TriangleAlert
-              aria-hidden="true"
-              size={14}
-              className="dshx:shrink-0 dshx:text-danger"
-            />
-          ) : null}
-        </Popover.Trigger>
-        {container === null ? null : (
-          <Popover.Portal container={container}>
-            <Popover.Positioner
-              positionMethod="fixed"
-              side="top"
-              align="end"
-              sideOffset={8}
-              collisionPadding={12}
-              collisionBoundary={[]}
-              className="dshx:z-[100]"
-            >
-              <Popover.Popup
-                ref={menuRef}
-                role="menu"
-                aria-label={t('menu.aria')}
-                className="dsh-preset-model-menu"
-                onKeyDown={moveMenuFocus}
-              >
-                {pane === 'root' ? (
-                  <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      ref={modelRef}
-                      disabled={locked}
-                      className={MENU_ROW}
-                      onClick={() => showPane('model')}
-                    >
-                      <span>{t('menu.model')}</span>
-                      <span className="dsh-preset-model-value">{currentLabel('menu')}</span>
-                      <ChevronRight aria-hidden="true" size={14} />
-                    </button>
-                    {effortLabel === undefined ? null : (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        ref={effortRef}
-                        disabled={locked}
-                        className={MENU_ROW}
-                        onClick={() => showPane('effort')}
-                      >
-                        <span>{t('menu.effort')}</span>
-                        <span className="dsh-preset-model-value">{effortLabel}</span>
-                        <ChevronRight aria-hidden="true" size={14} />
-                      </button>
-                    )}
-                    <div role="presentation" className="dsh-preset-model-options">
-                      {renderSlot('conversation.input.model.options', {
-                        locked: locked || busy,
-                        dismiss: dismissOptions,
-                        reportFailure: setSlotError,
-                      })}
-                    </div>
-                  </>
-                ) : pane === undefined ? null : (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className={MENU_ROW}
-                    onClick={() => showPane('root')}
-                  >
-                    <ArrowLeft aria-hidden="true" size={14} />
-                    {t('menu.back', { pane: t(pane === 'model' ? 'menu.model' : 'menu.effort') })}
-                  </button>
-                )}
-                {pane === 'model' ? (
-                  <>
-                    {state.groups.map((group) => (
-                      <fieldset key={group.id} className="dshx:m-0 dshx:min-w-0 dshx:p-0">
-                        <legend className="dshx:px-2 dshx:pt-2 dshx:text-xs dshx:text-fg-muted">
-                          {group.name}
-                        </legend>
-                        {group.models.map((model) => {
-                          const checked =
-                            state.current?.provider === group.id && state.current.model === model.id
-                          return (
-                            <Choice
-                              key={model.id}
-                              checked={checked}
-                              disabled={locked || busy}
-                              onClick={() => pickModel(group, model)}
-                            >
-                              {renderModelLabel(group, model, 'option', checked)}
-                            </Choice>
-                          )
-                        })}
-                      </fieldset>
-                    ))}
-                    {state.groups.every((group) => group.models.length === 0) &&
-                    state.status === 'ready' ? (
-                      <output className="dshx:block dshx:p-2 dshx:text-fg-muted">
-                        {t('empty.models')}
-                      </output>
-                    ) : null}
-                  </>
-                ) : null}
-                {pane === 'effort' && reasoning?.efforts.length ? (
-                  <>
-                    {reasoning.defaultEffort === undefined ? (
-                      <Choice
-                        checked={selectedEffort === undefined}
-                        disabled={locked || busy}
-                        onClick={() => pickEffort(undefined)}
-                      >
-                        {t('effort.providerDefault')}
-                      </Choice>
-                    ) : null}
-                    {reasoning.efforts.map((effort) => (
-                      <Choice
-                        key={effort.id}
-                        checked={effort.id === selectedEffort}
-                        disabled={locked || busy}
-                        onClick={() => pickEffort(effort.id)}
-                      >
-                        {effort.name}
-                      </Choice>
-                    ))}
-                  </>
-                ) : null}
-                {state.status === 'loading' ? (
-                  <output className="dshx:block dshx:p-2">{t('status.loading')}</output>
-                ) : null}
-                {state.failures.map((failure) => (
-                  <Alert key={failure.id} variant="error" className="dshx:wrap-anywhere">
-                    {t('option.loadError', { message: `${failure.name}: ${failure.message}` })}
-                  </Alert>
-                ))}
-                {actionError === null ? null : (
-                  <Alert variant="error" className="dshx:wrap-anywhere">
-                    {t('error.action', { message: actionError })}
-                  </Alert>
-                )}
-              </Popover.Popup>
-            </Popover.Positioner>
-          </Popover.Portal>
+        <IconDataOutlineRegular className="dsh-preset-model-trigger-icon" size={16} />
+        <span className="dsh-preset-model-trigger-label">
+          {current === undefined
+            ? modelName
+            : renderModelLabel(current.group, current.model, 'trigger', true)}
+        </span>
+        {effortLabel === undefined ? null : (
+          <span className="dsh-preset-model-trigger-effort">{effortLabel}</span>
         )}
-      </Popover.Root>
-      {!open && actionError !== null ? (
-        <output className="dshx:sr-only">{t('error.action', { message: actionError })}</output>
+        {busy ? (
+          <StateDot state="ongoing" />
+        ) : (
+          <IconChevronDownOutlineRegular
+            className={cn(
+              'dsh-preset-model-trigger-chevron',
+              open && 'dsh-preset-model-trigger-chevron-open',
+            )}
+          />
+        )}
+        {actionError === null && !catalogFailure ? null : (
+          <IconWarningOutlineRegular className="dsh-preset-model-trigger-warning" />
+        )}
+      </button>
+      {open && container !== null && menu !== null ? (
+        <ModelMenu
+          anchor={triggerRef}
+          container={container}
+          menuId={menuId}
+          menuRef={menuRef}
+          state={state}
+          locked={locked}
+          t={t}
+          renderSlot={renderSlot}
+          renderModelLabel={renderModelLabel}
+          onDismiss={dismiss}
+          onSelect={submit}
+        />
       ) : null}
-    </Root>
+      {open || actionError === null ? null : (
+        <output className="dshx:sr-only">{t('error.action', { message: actionError })}</output>
+      )}
+    </div>
   )
-}
-
-function Choice({
-  checked,
-  disabled,
-  onClick,
-  children,
-}: {
-  checked: boolean
-  disabled: boolean
-  onClick: () => void
-  children: ReactNode
-}) {
-  return (
-    <button
-      type="button"
-      role="menuitemradio"
-      aria-checked={checked}
-      disabled={disabled}
-      className={MENU_ROW}
-      onClick={onClick}
-    >
-      <span className="dshx:min-w-0 dshx:flex-1 dshx:truncate">{children}</span>
-      {checked ? <Check aria-hidden="true" size={14} /> : null}
-    </button>
-  )
-}
-
-function moveMenuFocus(event: KeyboardEvent<HTMLDivElement>) {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
-  const { key, currentTarget } = event
-  if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return
-  const buttons = Array.from(
-    currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
-  )
-  if (buttons.length === 0) return
-  const index = buttons.findIndex((button) => button === currentTarget.ownerDocument.activeElement)
-  const next =
-    key === 'Home' || (key === 'ArrowDown' && index < 0)
-      ? 0
-      : key === 'End' || index < 0
-        ? buttons.length - 1
-        : (index + (key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length
-  event.preventDefault()
-  event.stopPropagation()
-  buttons[next]?.focus()
 }

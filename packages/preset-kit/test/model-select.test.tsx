@@ -1,308 +1,186 @@
 // @vitest-environment jsdom
-import * as React from 'react'
-import { act, type ComponentProps } from 'react'
-import { createRoot } from 'react-dom/client'
+import { act } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ModelCatalog, ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { ModelCatalog, ModelCatalogModel } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { createRecentDialogController } from '../../more-providers/src/client/recent-models.js'
 import { createRecentServices } from '../../more-providers/src/client/recent-services.js'
 import { MenuRecentModels } from '../../more-providers/src/client/recent.js'
 import { deferred } from '../../more-providers/test/recent-fixtures.js'
-import { en } from '../src/client/locales.js'
-import { ModelSelect } from '../src/client/model-select.js'
-import { ModelDirectory, type ModelDirectoryState } from '../src/client/model-directory.js'
-import { createOverlayTarget } from '../src/client/overlay-target.js'
+import { ModelDirectory } from '../src/client/model-directory.js'
+import {
+  button,
+  callsFor,
+  click,
+  directoryState,
+  memoryStore,
+  mountModelSelect,
+  requireFound,
+  pressKey,
+  providerGroup,
+  renderSelect,
+  settle,
+  trigger,
+  unmountModelSelect,
+  type LabelOwner,
+  type OptionsOwner,
+  type RenderOptions,
+} from './model-menu-fixtures.js'
 
-Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true, React })
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
-const group = {
-  id: 'deepseek',
-  name: 'DeepSeek',
-  models: [
-    {
-      id: 'flash',
-      name: 'DeepSeek-V4.1-Flash with a very long model name',
-      reasoning: {
-        defaultEffort: 'high',
-        efforts: [
-          { id: 'high', name: 'High' },
-          { id: 'low', name: 'Low' },
-        ],
-      },
-    },
-    { id: 'chat', name: 'DeepSeek Chat' },
-  ],
+const translateRecent = (key: string) => (key === 'entry' ? 'Recent models' : key)
+
+const labelSeat = (owner: LabelOwner) => (
+  <span data-label-placement={owner.placement} data-label-selected={String(owner.selected)}>
+    {owner.model.name}
+  </span>
+)
+
+const flash: ModelCatalogModel = {
+  id: 'flash',
+  name: 'DeepSeek-V4.1-Flash with a very long model name',
+  badge: { text: 'Preview' },
+  reasoning: {
+    defaultEffort: 'high',
+    efforts: [
+      { id: 'high', name: 'High' },
+      { id: 'low', name: 'Low' },
+    ],
+  },
 }
-const ready: ModelDirectoryState = {
-  current: { provider: 'deepseek', model: 'flash' },
-  groups: [group],
-  failures: [],
-  status: 'ready',
-  pending: null,
-  error: null,
-}
+const chat: ModelCatalogModel = { id: 'chat', name: 'DeepSeek Chat' }
+const deepseek = providerGroup('deepseek', 'DeepSeek', [flash, chat])
 
-let root: ReturnType<typeof createRoot> | undefined
-let container: HTMLDivElement | undefined
+async function renderMenu(options: RenderOptions = {}) {
+  return renderSelect({ state: directoryState([deepseek]), ...options })
+}
 
 afterEach(async () => {
-  await act(async () => root?.unmount())
-  root = undefined
-  container?.remove()
-  container = undefined
+  await unmountModelSelect()
   vi.unstubAllGlobals()
 })
 
-type SelectProps = ComponentProps<typeof ModelSelect>
-type OptionsOwner = Pick<
-  PropsRuntime<'conversation.input.model.options'>,
-  'locked' | 'dismiss' | 'reportFailure'
->
-
-const translateModel: SelectProps['t'] = (key, params) =>
-  en[key].replaceAll(/\{(\w+)\}/gu, (_match, name: string) => String(params?.[name]))
-const translateRecent = (key: string) => (key === 'entry' ? 'Recent models' : key)
-
-async function mountModelSelect(props: Omit<SelectProps, 'overlayTarget' | 't'>) {
-  const host = document.createElement('div')
-  document.body.append(host)
-  container = host
-  const overlay = createOverlayTarget()
-  const mounted = createRoot(host)
-  root = mounted
-  await act(async () =>
-    mounted.render(
-      <>
-        <div data-seat="toolbar">
-          <ModelSelect {...props} t={translateModel} overlayTarget={overlay.store} />
-        </div>
-        <div data-seat="overlay">
-          <overlay.OverlayTargetSlot />
-        </div>
-      </>,
-    ),
-  )
-  const toolbar = host.querySelector('[data-seat="toolbar"]')
-  const target = host.querySelector('[data-seat="overlay"]')
-  if (toolbar === null || target === null) throw new Error('Expected both slot seats')
-  return { toolbar, target }
-}
-
-async function renderModelSelect(initial = ready, selectionError?: string) {
-  let state = initial
-  const listeners = new Set<() => void>()
-  const setState = (next: ModelDirectoryState) => {
-    state = next
-    for (const listener of listeners) listener()
-  }
-  const select = vi.fn(async (current: ModelSelection) => {
-    if (selectionError !== undefined) {
-      setState({ ...state, status: 'error', error: selectionError })
-      throw new Error(selectionError)
-    }
-    setState({ ...state, current, status: 'ready', error: null })
-  })
-  const teamwork = vi.fn(() => {})
-  const openRecent = vi.fn()
-  const seats = await mountModelSelect({
-    locked: false,
-    available: true,
-    directory: {
-      getSnapshot: () => state,
-      subscribe: (listener) => {
-        listeners.add(listener)
-        return () => {
-          listeners.delete(listener)
-        }
-      },
-    },
-    load: () => {},
-    select,
-    resolveText: String,
-    renderSlot: (name, owner, options) => {
-      if (name !== 'conversation.input.model.options') return options?.fallback ?? null
-      const { dismiss, reportFailure } = owner as OptionsOwner
-      return (
-        <>
-          <button type="button" role="switch" aria-checked="false" onClick={teamwork}>
-            Enable agent teamwork
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              dismiss()
-              openRecent(document.activeElement)
-            }}
-          >
-            Recent models
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => reportFailure('Options unavailable')}
-          >
-            Report failure
-          </button>
-        </>
-      )
-    },
-  })
-  return { ...seats, select, teamwork, openRecent, setState }
-}
-
-function button(label: string, within: ParentNode = document) {
-  const matching = Array.from(within.querySelectorAll('button')).find((item) =>
-    item.textContent?.trim().startsWith(label),
-  )
-  if (matching === undefined) throw new Error(`Expected button starting with ${label}`)
-  return matching
-}
-
-async function click(element: HTMLElement) {
-  await act(async () => element.click())
-}
-
-async function pressKey(element: Element, name: string) {
-  await act(async () => {
-    element.dispatchEvent(
-      new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }),
-    )
-  })
-}
-
-it('keeps both session options out of the toolbar and mounts them only in the open menu', async () => {
-  const { toolbar, target } = await renderModelSelect()
-  expect(toolbar.textContent).not.toContain('Enable agent teamwork')
-  expect(toolbar.textContent).not.toContain('Recent models')
-  expect(toolbar.querySelectorAll('button')).toHaveLength(1)
-  const trigger = toolbar.querySelector('button')
-  expect(trigger?.getAttribute('aria-expanded')).toBe('false')
-
-  await act(async () => trigger?.click())
-  expect(trigger?.getAttribute('aria-expanded')).toBe('true')
-  const menu = target.querySelector('[role="menu"]')
-  expect(toolbar.querySelector('[role="menu"]')).toBeNull()
-  expect(menu?.textContent).toContain('Enable agent teamwork')
-  expect(menu?.textContent).toContain('Recent models')
-
-  await act(async () => trigger?.click())
-  expect(trigger?.getAttribute('aria-expanded')).toBe('false')
-  expect(document.body.textContent).not.toContain('Enable agent teamwork')
-  expect(document.body.textContent).not.toContain('Recent models')
-})
-
-it('keeps the full selection in the trigger and submits model and effort from the root menu', async () => {
-  const { toolbar, select } = await renderModelSelect()
-  const trigger = button('DeepSeek-V4.1', toolbar)
-  expect(trigger.getAttribute('aria-label')).toBe(
+it('shows the full selection on the trigger and submits effort and model from the root menu', async () => {
+  const { toolbar, overlaySeat, select } = await renderMenu()
+  const seat = trigger(toolbar)
+  expect(seat.getAttribute('aria-label')).toBe(
     'DeepSeek-V4.1-Flash with a very long model name · High',
   )
-  await click(trigger)
-  await click(button('Effort'))
-  expect(document.body.textContent).not.toContain('Recent models')
-  await click(button('Low'))
+  expect(seat.getAttribute('aria-haspopup')).toBe('menu')
+  expect(seat.getAttribute('aria-expanded')).toBe('false')
+
+  await click(seat)
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  await click(button('Effort', overlaySeat))
+  await click(button('Low', overlaySeat))
   expect(select).toHaveBeenLastCalledWith({
     provider: 'deepseek',
     model: 'flash',
     reasoningEffort: 'low',
   })
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  expect(document.activeElement).toBe(trigger)
-  expect(trigger.getAttribute('aria-label')).toContain(' · Low')
+  expect(seat.getAttribute('aria-expanded')).toBe('false')
+  expect(document.activeElement).toBe(seat)
+  expect(seat.getAttribute('aria-label')).toContain(' · Low')
 
-  await click(trigger)
-  await click(button('Model'))
-  await click(button('DeepSeek Chat'))
+  await click(seat)
+  await click(button('Model', overlaySeat))
+  await click(button('DeepSeek Chat', overlaySeat))
   expect(select).toHaveBeenLastCalledWith({ provider: 'deepseek', model: 'chat' })
-  expect(trigger.getAttribute('aria-label')).toBe('DeepSeek Chat')
-  await click(trigger)
-  expect(document.querySelector('[role="menu"]')?.textContent).not.toContain('Effort')
+  expect(seat.getAttribute('aria-label')).toBe('DeepSeek Chat')
+  await click(seat)
+  expect(overlaySeat.textContent).not.toContain('Effort')
 })
 
 it('returns from the effort pane to its opener, then closes with focus on the trigger', async () => {
-  const { toolbar } = await renderModelSelect()
-  const trigger = button('DeepSeek-V4.1', toolbar)
-  await click(trigger)
-  await click(button('Effort'))
-  expect(document.activeElement).toBe(button('High'))
-  await pressKey(button('High'), 'Escape')
-  expect(document.activeElement).toBe(button('Effort'))
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  await pressKey(button('Effort'), 'Escape')
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  expect(document.activeElement).toBe(trigger)
+  const { toolbar, overlaySeat } = await renderMenu()
+  const seat = trigger(toolbar)
+  await click(seat)
+  await click(button('Effort', overlaySeat))
+  expect(document.activeElement).toBe(button('High', overlaySeat))
+  await pressKey(button('High', overlaySeat), 'Escape')
+  expect(document.activeElement).toBe(button('Effort', overlaySeat))
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  await pressKey(button('Effort', overlaySeat), 'Escape')
+  expect(seat.getAttribute('aria-expanded')).toBe('false')
+  expect(document.activeElement).toBe(seat)
 })
 
-it('lets contributions act in place, report failures, and dismiss before a secondary overlay', async () => {
-  const { toolbar, teamwork, openRecent } = await renderModelSelect()
-  const trigger = button('DeepSeek-V4.1', toolbar)
-  await click(trigger)
-  await click(button('Enable agent teamwork'))
-  expect(teamwork).toHaveBeenCalledOnce()
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  await click(button('Report failure'))
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain('Options unavailable')
-  await click(button('Recent models'))
-  expect(openRecent).toHaveBeenCalledWith(trigger)
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
+it('submits the current route again when the current model is chosen', async () => {
+  const { toolbar, overlaySeat, select } = await renderMenu()
+  await click(trigger(toolbar))
+  await click(button('Model', overlaySeat))
+  await click(button('DeepSeek-V4.1', overlaySeat))
+  expect(select).toHaveBeenCalledExactlyOnceWith({
+    provider: 'deepseek',
+    model: 'flash',
+    reasoningEffort: 'high',
+  })
+  expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('false')
 })
 
-it('keeps a rejected model selection visible without widening the closed toolbar', async () => {
-  const { toolbar } = await renderModelSelect(ready, 'Session is locked by another writer')
-  const trigger = button('DeepSeek-V4.1', toolbar)
-  await click(trigger)
-  await click(button('Model'))
-  await click(button('DeepSeek Chat'))
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-    'Session is locked by another writer',
-  )
-  await click(trigger)
+it('keeps a rejected selection in the open menu without widening the closed toolbar', async () => {
+  const message = 'Session is locked by another writer'
+  const store = memoryStore(directoryState([deepseek]))
+  const { toolbar, overlaySeat } = await renderSelect({
+    directory: store,
+    select: async () => {
+      store.set({ ...store.getSnapshot(), status: 'error', error: message, pending: null })
+      throw new Error(message)
+    },
+  })
+  const seat = trigger(toolbar)
+  await click(seat)
+  await click(button('Model', overlaySeat))
+  await click(button('DeepSeek Chat', overlaySeat))
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  expect(overlaySeat.querySelector('[role="alert"]')?.textContent).toContain(message)
+  await click(seat)
   expect(toolbar.querySelectorAll('button')).toHaveLength(1)
   expect(toolbar.querySelector('[role="alert"]')).toBeNull()
 })
 
 it('does not let an earlier selection close a newly opened menu', async () => {
-  const { toolbar, select, setState } = await renderModelSelect()
-  let finish: (() => void) | undefined
-  const pending = new Promise<void>((resolve) => {
-    finish = resolve
+  const selection = deferred<null>()
+  const store = memoryStore(directoryState([deepseek]))
+  const { toolbar, overlaySeat } = await renderSelect({
+    directory: store,
+    select: async () => {
+      store.set({
+        ...store.getSnapshot(),
+        status: 'selecting',
+        pending: { provider: 'deepseek', model: 'chat' },
+      })
+      await selection.promise
+    },
   })
-  select.mockImplementationOnce((selection) => {
-    setState({ ...ready, pending: selection, status: 'selecting' })
-    return pending
-  })
-  const trigger = button('DeepSeek-V4.1', toolbar)
-  await click(trigger)
-  await click(button('Model'))
-  await click(button('DeepSeek Chat'))
-  await click(trigger)
-  await click(trigger)
-  await act(async () => {
-    setState({ ...ready, current: { provider: 'deepseek', model: 'chat' } })
-    finish?.()
-  })
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  expect(document.querySelector('[role="menu"]')?.textContent).toContain('Recent models')
+  const seat = trigger(toolbar)
+  await click(seat)
+  await click(button('Model', overlaySeat))
+  await click(button('DeepSeek Chat', overlaySeat))
+  expect(seat.getAttribute('aria-busy')).toBe('true')
+  await click(seat)
+  expect(seat.getAttribute('aria-expanded')).toBe('false')
+  await click(seat)
+  await act(async () => selection.resolve(null))
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  expect(overlaySeat.textContent).toContain('Model')
 })
 
 it.each(['refresh first', 'selection first', 'refresh fails'])(
-  'keeps the selection locked and shows a writer-held error when Recent remounts (%s)',
+  'keeps the selection locked and shows a writer-held error while the catalog refreshes (%s)',
   async (order) => {
     const sessionId = SessionId('session-1')
     const catalog: ModelCatalog = {
-      default: { provider: group.id, model: 'flash' },
-      routableProviders: [group.id],
-      groups: [group],
+      default: { provider: 'deepseek', model: 'flash' },
+      routableProviders: ['deepseek'],
+      groups: [deepseek],
       failures: [],
     }
-    const attempted = { provider: group.id, model: 'chat' }
+    const attempted = { provider: 'deepseek', model: 'chat' }
     const failure = {
       ok: false as const,
       error: new RemoteError('session/writer-held', 'Session is locked by another writer', {
@@ -335,7 +213,7 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
       async () => ({ revision: 1, presets: {}, exclusiveProviders: {} }),
     )
     vi.stubGlobal('fetch', async () =>
-      Response.json({ models: [{ provider: group.id, model: 'flash', usedAt: 1 }] }),
+      Response.json({ models: [{ provider: 'deepseek', model: 'flash', usedAt: 1 }] }),
     )
     const services = createRecentServices(remote, () => directory)
     const controller = createRecentDialogController()
@@ -343,17 +221,17 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
     const access = { getSnapshot: () => lease, subscribe: () => () => {}, dispose: () => {} }
     await directory.load()
     try {
-      const { toolbar, target } = await mountModelSelect({
+      const { toolbar, overlaySeat } = await mountModelSelect({
         locked: false,
         available: true,
         directory: directory.store,
         load: () => {},
         select: (selection) => directory.select(selection),
         resolveText: String,
-        renderSlot: (name, owner, options) =>
+        renderSlot: ((name: string, owner: OptionsOwner, options?: { fallback?: unknown }) =>
           name === 'conversation.input.model.options' ? (
             <MenuRecentModels
-              {...(owner as OptionsOwner)}
+              {...owner}
               sessionId={sessionId}
               services={services}
               controller={controller}
@@ -362,27 +240,35 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
             />
           ) : (
             (options?.fallback ?? null)
-          ),
+          )) as never,
       })
-      const trigger = button('DeepSeek-V4.1', toolbar)
-      await click(trigger)
-      expect(button('Recent models', target).disabled).toBe(false)
-      await click(button('Model', target))
-      await click(button('DeepSeek Chat', target))
+      const seat = trigger(toolbar)
+      await click(seat)
+      await settle()
+      expect(button('Recent models', overlaySeat).disabled).toBe(false)
+      await click(button('Model', overlaySeat))
+      await click(button('DeepSeek Chat', overlaySeat))
       expect(remote.selectModel).toHaveBeenCalledExactlyOnceWith({ sessionId, ...attempted })
-      await click(trigger)
-      loadCatalog.mockReturnValueOnce(refreshing.promise)
-      await click(trigger)
-      expect(loadCatalog).toHaveBeenCalledTimes(3)
+      await click(button('Back · Model', overlaySeat))
+      await settle()
       expect(directory.store.getSnapshot()).toMatchObject({
         status: 'selecting',
         pending: attempted,
       })
-      expect(trigger.getAttribute('aria-busy')).toBe('true')
+      expect(seat.getAttribute('aria-busy')).toBe('true')
+      expect(seat.querySelector('[data-state="ongoing"]')).not.toBeNull()
+
+      loadCatalog.mockReturnValueOnce(refreshing.promise)
+      let refresh = Promise.resolve(directory.store.getSnapshot())
+      await act(async () => {
+        refresh = directory.load()
+      })
+      refresh.catch(() => {})
 
       if (order === 'refresh first') {
         await act(async () => refreshing.resolve(catalog))
-        expect(button('Recent models', target).disabled).toBe(true)
+        await settle()
+        expect(button('Recent models', overlaySeat).disabled).toBe(true)
         expect(directory.store.getSnapshot()).toMatchObject({
           status: 'selecting',
           pending: attempted,
@@ -393,15 +279,18 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
       if (order === 'refresh fails') {
         await act(async () => refreshing.reject(new Error('Catalog refresh failed')))
       }
+      await settle()
       expect(directory.store.getSnapshot()).toMatchObject({
         status: 'error',
         pending: null,
         error: failure.error.message,
       })
-      expect(trigger.getAttribute('aria-busy')).toBe('false')
-      expect(trigger.getAttribute('aria-expanded')).toBe('true')
-      expect(target.querySelector('[role="alert"]')?.textContent).toContain(failure.error.message)
-      if (order !== 'refresh fails') expect(button('Recent models', target).disabled).toBe(false)
+      expect(seat.getAttribute('aria-busy')).toBe('false')
+      expect(seat.getAttribute('aria-expanded')).toBe('true')
+      expect(overlaySeat.querySelector('[role="alert"]')?.textContent).toContain(
+        failure.error.message,
+      )
+      expect(button('Recent models', overlaySeat).disabled).toBe(false)
     } finally {
       directory.dispose()
     }
@@ -409,23 +298,63 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
 )
 
 it('returns to the root menu if the current model stops offering reasoning', async () => {
-  const { toolbar, select, setState } = await renderModelSelect()
-  await click(button('DeepSeek-V4.1', toolbar))
-  await click(button('Effort'))
-  await act(async () => setState({ ...ready, current: { provider: 'deepseek', model: 'chat' } }))
-  const menu = document.querySelector('[role="menu"]')
-  expect(menu?.textContent).not.toContain('Effort')
-  expect(menu?.textContent).not.toContain('Default')
-  expect(menu?.textContent).toContain('Recent models')
-  expect(document.activeElement).toBe(button('Model'))
+  const { toolbar, overlaySeat, select, store } = await renderMenu()
+  await click(trigger(toolbar))
+  await click(button('Effort', overlaySeat))
+  await act(async () =>
+    store.set({ ...store.getSnapshot(), current: { provider: 'deepseek', model: 'chat' } }),
+  )
+  expect(overlaySeat.textContent).not.toContain('Effort')
+  expect(overlaySeat.textContent).not.toContain('Default')
+  expect(overlaySeat.textContent).toContain('Model')
+  expect(document.activeElement).toBe(button('Model', overlaySeat))
   expect(select).not.toHaveBeenCalled()
 })
 
-it('reports an empty catalog without adding another toolbar control', async () => {
-  const { toolbar, target } = await renderModelSelect({ ...ready, current: null, groups: [] })
-  const trigger = button('Select model', toolbar)
-  expect(toolbar.querySelectorAll('button')).toHaveLength(1)
-  await click(trigger)
-  await click(button('Model', target))
-  expect(target.querySelector('output')?.textContent).toBe('No models available.')
+it('renders the label seat for the trigger, the root value, and every model row', async () => {
+  const { toolbar, overlaySeat, calls } = await renderMenu({
+    contributions: { label: labelSeat },
+  })
+  const triggerLabel = requireFound(
+    toolbar.querySelector('[data-label-placement="trigger"]'),
+    'the trigger label',
+  )
+  expect(triggerLabel.closest('.dshx-root')).toBeNull()
+  const triggerCall = callsFor(calls, 'conversation.input.model.label').find(
+    (call) => (call.owner as LabelOwner).placement === 'trigger',
+  )
+  expect(triggerCall?.owner).toMatchObject({
+    placement: 'trigger',
+    selected: true,
+    provider: { id: 'deepseek', name: 'DeepSeek' },
+    model: { id: 'flash' },
+  })
+
+  await click(trigger(toolbar))
+  const menuLabel = requireFound(
+    overlaySeat.querySelector('[data-label-placement="menu"]'),
+    'the root-menu label',
+  )
+  expect(menuLabel.closest('.dshx-root')).toBeNull()
+  await click(button('Model', overlaySeat))
+  const optionCalls = callsFor(calls, 'conversation.input.model.label').filter(
+    (call) => (call.owner as LabelOwner).placement === 'option',
+  )
+  expect(optionCalls).toHaveLength(2)
+  expect(optionCalls.map((call) => (call.owner as LabelOwner).selected)).toEqual([true, false])
+  expect(optionCalls[1]?.owner).toMatchObject({
+    placement: 'option',
+    provider: { id: 'deepseek', name: 'DeepSeek' },
+    model: { id: 'chat', name: 'DeepSeek Chat' },
+  })
+})
+
+it('falls back to the catalog label with the badge for an unregistered label seat', async () => {
+  const { toolbar, overlaySeat } = await renderMenu()
+  const seat = trigger(toolbar)
+  expect(seat.textContent).toContain('DeepSeek-V4.1-Flash with a very long model name')
+  expect(seat.textContent).toContain('Preview')
+  expect(seat.textContent).toContain('High')
+  await click(seat)
+  expect(overlaySeat.textContent).toContain('Preview')
 })

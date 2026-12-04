@@ -56,10 +56,11 @@ describe('MenuPanel', () => {
     setup(<PanelDemo anchor={anchor} open />)
     const trigger = requireFound(anchor.current, 'trigger')
     const name = trigger.style.getPropertyValue('anchor-name')
-    expect(name.startsWith('--dshx-menu-')).toBe(true)
+    expect(name.startsWith('--dshx-anchored-')).toBe(true)
 
     const panel = requireFound(document.querySelector<HTMLElement>('.dshx-menu-panel'), 'panel')
     expect(panel.style.getPropertyValue('position-anchor')).toBe(name)
+    expect(panel.dataset.anchorAlign).toBe('start')
 
     const viewport = requireFound(
       panel.querySelector<HTMLElement>('.dshx-menu-panel-viewport'),

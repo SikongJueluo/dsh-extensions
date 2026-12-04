@@ -5,3 +5,5 @@
 - insert:
     - id: dsh-preset-kit
       name: '/home/sikongjueluo/Projects/dsh-extensions/packages/preset-kit/lib/index.js'
+      config:
+        policies: {}

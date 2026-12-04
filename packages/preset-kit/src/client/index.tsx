@@ -33,6 +33,10 @@ type PresetSlotRegistration = SlotRegistration & {
       readonly kind: 'list'
       readonly scope: 'session'
     }
+    readonly 'conversation.input.model.pane': {
+      readonly kind: 'keyed'
+      readonly scope: 'session'
+    }
   }
   readonly inject: (sessionId: SessionBinding['sessionId']) => ModelSelectInjected
 }
@@ -140,6 +144,7 @@ export function apply(ctx: Context & DshClientContext): void {
       children: {
         'conversation.input.model.label': { kind: 'single', scope: 'session', inline: true },
         'conversation.input.model.options': { kind: 'list', scope: 'session' },
+        'conversation.input.model.pane': { kind: 'keyed', scope: 'session' },
       },
       inject: (sessionId) => ({
         overlayTarget: overlay.store,

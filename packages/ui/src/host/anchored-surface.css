@@ -1,0 +1,46 @@
+/*
+ * Anchored host menu material: opens above the trigger, flips below when it
+ * does not fit, then clamps to the window; `align` picks the anchor edge.
+ * Size, stacking, and trigger gap are `:where()` defaults a consumer overrides.
+ */
+.dshx-anchored-surface {
+  --dshx-anchored-surface-window-top: max(12px, var(--dsh-frame-overlay-top, 12px));
+  position: fixed;
+  top: auto;
+  bottom: max(12px, calc(anchor(top) + var(--dshx-anchored-surface-gap)));
+  left: max(12px, anchor(left));
+  right: 12px;
+  justify-self: start;
+  margin: 0;
+  position-try-fallbacks: --dshx-anchored-surface-below, --dshx-anchored-surface-window;
+}
+
+:where(.dshx-anchored-surface) {
+  --dshx-anchored-surface-gap: 4px;
+  width: fit-content;
+  height: fit-content;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  z-index: 100;
+}
+
+.dshx-anchored-surface[data-anchor-align='end'] {
+  left: 12px;
+  right: max(12px, anchor(right));
+  justify-self: safe end;
+}
+
+@position-try --dshx-anchored-surface-below {
+  top: max(
+    var(--dshx-anchored-surface-window-top),
+    calc(anchor(bottom) + var(--dshx-anchored-surface-gap))
+  );
+  bottom: auto;
+}
+
+@position-try --dshx-anchored-surface-window {
+  top: var(--dshx-anchored-surface-window-top);
+  bottom: 12px;
+  left: 12px;
+  right: 12px;
+}

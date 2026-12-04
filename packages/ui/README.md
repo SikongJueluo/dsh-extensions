@@ -26,14 +26,15 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
 | `src/lib/cn.ts` | `clsx` + `tailwind-merge`, configured for the `dshx:` utility prefix |
 | `src/types.ts` | the client-half context contract (`apply(ctx)` surface) |
 | `src/host/primitives.ts` | the pinned host `dsh-client-ui-primitives` re-exports, exposed as `@dsh-extensions/ui/host` |
+| `src/host/anchored-surface.tsx` | `AnchoredSurface`: CSS anchor positioning and host-menu material, exposed as `@dsh-extensions/ui/host/anchored-surface` |
 | `src/host/menu-panel.tsx` | `MenuPanel`: anchored host-menu card (header, scrolling viewport, footer) exposed as `@dsh-extensions/ui/host/menu-panel` |
 
 ## Rules
 
-1. **Every slot component returns one `<Root>`.** `Root` adds the `dshx-root`
-   class; the scoped reset and the `dshx:` prefixed utilities only apply below
-   it. Never import Tailwind Preflight, never style `body`, `html`, or host
-   classes.
+1. **Scope shared controls with `<Root>`.** `Root` adds the `dshx-root`
+   class for the scoped reset and `dshx:` utilities. Host controls and
+   third-party slot contributions stay outside that scope. Never import
+   Tailwind Preflight or style `body`, `html`, or host classes.
 2. **Only public alias tokens.** Color decisions use the mapped classes
    (`bg-surface`, `text-fg-muted`, `border-border-strong`, `bg-brand`, …),
    which resolve to `--dsw-alias-*`. Do not hard-code a hex color or reach for
@@ -71,13 +72,16 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
    `variant="ghost"` for DSH inline selectors; it stays the shared control for
    ordinary selects. Pass `align="end"` when the control sits at the right edge
    so the popup keeps its right edge fixed and expands left.
-   Anything that opens a host `MenuSurface` from a trigger uses `MenuPanel`
-   (`@dsh-extensions/ui/host/menu-panel`): it names the trigger as the CSS
-   anchor, pins the header and footer, and scrolls only the inner
-   `.dshx-menu-panel-viewport`. Never put `overflow` on the card itself — the
-   surface paints its material as an absolutely positioned child, so a
-   scrolling card loses its background below the first screen of rows.
-   The jj-workspace worktree option is the exception: it uses the host `Menu`
+   Use `MenuPanel` (`@dsh-extensions/ui/host/menu-panel`) for an anchored host
+   menu with a fixed header and footer and a scrolling
+   `.dshx-menu-panel-viewport`. Compose `AnchoredSurface`
+   (`@dsh-extensions/ui/host/anchored-surface`) directly when a view owns its
+   page roles and scroll regions, as the preset-kit model menu does. Pass
+   `align="end"` to align the right edges. The card opens above the trigger
+   and flips below if needed. Keep scrolling inside the card. `MenuSurface`
+   paints the material as an absolutely positioned child, so a scrolling card
+   loses its background below the first screen of rows.
+   The jj-workspace worktree option uses the host `Menu`
    and `Tooltip` through `@dsh-extensions/ui/host`, renders the menu in place,
    flips to the side with room, and caps the list height instead of portaling
    out of the hero scroll container. The host `MenuSurface` itself still

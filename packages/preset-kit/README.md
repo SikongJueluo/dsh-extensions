@@ -38,7 +38,9 @@ ctx.presetKit.checkModel('acp', { provider: 'deepseek-official', model: 'deepsee
 
 服务在 `/dsh-preset-kit/snapshot` 提供策略快照，并在 `/dsh-preset-kit/select-model` 验证隔离选模。Exclusive preset 的选择只写入当前 Agent 的 session，不更改全局默认模型；`agent/pre-step` 对不符合 allow/exclusive 策略的请求执行 fail-closed 拒绝。当前 DSH `agent/pre-step` 只支持 `{ kind: 'reject' }`，所以拒绝原因记录在 Host 日志，暂不显示在会话消息中。
 
-此 bundle 的 patch 会禁用官方 `id: ui-model-selection` 行。工具栏保留一个模型入口，空间不足时接受宿主的紧凑模式；打开根菜单后才挂载团队开关、Recent 等贡献。菜单挂入 `shell.overlay` 的插件容器，避开停靠输入框的裁切，不使用浏览器 top layer，以免盖住原生贡献自己的提示浮层。
+此 bundle 的 patch 会禁用官方 `id: ui-model-selection` 行。工具栏的模型入口使用宿主原语，空间不足时接受宿主的紧凑模式。菜单挂入 `shell.overlay` 的插件容器，避开停靠输入框的裁切并保留宿主管理的提示浮层层级。可见模型超过四个时，模型页支持按名称、ID、分组名称和描述搜索。
+
+第三方插件沿用模型菜单的子 slot。`conversation.input.model.label` 定制模型标签，`conversation.input.model.options` 承载 Agent Team 开关和「最近使用」等入口。DSH 0.2.2-rc.5 的 Agent Team 使用内联开关。需要详情页的贡献可按菜单兼容契约调用 `openPane({ key, title })`，由 `conversation.input.model.pane` 渲染对应条目。入口控件设置 `data-model-menu-pane={key}` 后，从详情返回时焦点会回到该控件。这些贡献继承宿主样式。
 
 安装后应在新会话验证模型目录、菜单和 `/model` 选择器。开发时使用 `dev.patch.yml`。
 

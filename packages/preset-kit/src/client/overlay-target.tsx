@@ -1,4 +1,3 @@
-import { Root } from '@dsh-extensions/ui'
 import type { SnapshotStore } from './model-directory.js'
 
 type OverlayTarget = HTMLDivElement | null
@@ -16,11 +15,7 @@ export function createOverlayTarget() {
     },
   }
   function OverlayTargetSlot() {
-    return (
-      <Root>
-        <div className="dsh-preset-model-overlay" ref={setTarget} />
-      </Root>
-    )
+    return <div className="dsh-preset-model-overlay" ref={setTarget} />
   }
   function setTarget(next: OverlayTarget) {
     target = next

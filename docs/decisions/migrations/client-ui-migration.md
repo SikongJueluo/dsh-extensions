@@ -65,6 +65,12 @@ jj-workspace 的新会话 worktree 入口不再用 Base UI Select 复刻宿主 s
 - Storybook + Chromium（1280×800、390×844；触摸模拟 `pointer: coarse`）：21 项菜单在 hero 滚动容器内不越界，320px 上限生效、内部滚动（clientHeight 312 / scrollHeight 741）；trigger 28px、13px/500、8px 圆角、透明背景、checkbox 14px 且 `accent-color` 为品牌色；Tooltip fixed、不被裁剪。粗指针下 trigger/label/菜单行均 44px，`data-menu-backing` 为 body 子节点、`aria-hidden=true`、`display:none`，Escape 与卸载后均移除。
 - 真实 DSH 页面尚未验证（缺页面 token，需用户启动 overlay）：slot 内实际遮挡/层级、深色/浅色、窄屏触摸、长列表滚动与菜单选中后的焦点。
 
+## preset-kit 模型菜单
+
+- `dsh-preset-kit` 在 `dsh.client.external` 声明宿主 primitives，复用 catalog 同一精确钉版和 `@dsh-extensions/ui/host` 适配层。升级 DSH 时同时核对模型菜单所用的 `MenuSurface`、`Input`、`MenuGroup`、`Tag` 和图标的导出与行为。
+- [AnchoredSurface](../../../packages/ui/src/host/anchored-surface.tsx) 共享 CSS 锚定与宿主材质。[MenuPanel](../../../packages/ui/src/host/menu-panel.tsx) 保留原来的调用接口，封装滚动视口。preset-kit 直接使用 `AnchoredSurface`，为各菜单页设置角色并管理独立的滚动区域。
+- 模型菜单的 `label`、`options` 和 `pane` 子 slot 继承宿主样式。菜单挂载在 `shell.overlay` 的插件容器中，只有插件自己的错误提示使用 `.dshx-root`。升级时在真实 Web 核对会话投影驱动的 Agent Team 开关、详情页返回焦点以及菜单和第三方浮层的层级。
+
 ## 未由 agent 验证（需在真实 DSH 页面确认）
 
 - 真实 slot 挂载后的视觉、深浅色、窄屏/触摸、焦点陷阱与关闭后焦点返回。
