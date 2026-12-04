@@ -1,15 +1,17 @@
 /** @module client/model-select */
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import type {
   ModelCatalogModel,
   ModelProviderGroup,
   ModelSelection,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { cn } from '@dsh-extensions/ui'
+import { cn, ToastProvider, ToastViewport, useToastManager } from '@dsh-extensions/ui'
 import {
   IconChevronDownOutlineRegular,
+  IconCloseFillRegular,
   IconDataOutlineRegular,
   IconWarningOutlineRegular,
   StateDot,
@@ -88,7 +90,16 @@ type ModelSelectProps = ModelSelectInjected &
  * Render the composer model seat: the trigger chip and, while open, the model menu.
  * @returns the seat, or nothing when the session cannot select a model.
  */
-export function ModelSelect({
+export function ModelSelect(props: ModelSelectProps) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  return (
+    <ToastProvider key={props.sessionId} limit={3} timeout={6000}>
+      <ModelSelectSeat {...props} menuOpen={menuOpen} setMenuOpen={setMenuOpen} />
+    </ToastProvider>
+  )
+}
+
+function ModelSelectSeat({
   locked,
   available,
   overlayTarget,
@@ -100,7 +111,9 @@ export function ModelSelect({
   resolveText,
   t,
   renderSlot,
-}: ModelSelectProps) {
+  menuOpen,
+  setMenuOpen,
+}: ModelSelectProps & { menuOpen: boolean; setMenuOpen: (open: boolean) => void }) {
   const state = useSyncExternalStore(
     (listener) => directory.subscribe(listener),
     () => directory.getSnapshot(),
@@ -111,15 +124,50 @@ export function ModelSelect({
     () => overlayTarget.getSnapshot(),
     () => null,
   )
-  const [menuOpen, setMenuOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const overlayRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
+  const { add, close, update } = useToastManager()
   const open = available && container !== null && menuOpen
   const busy = state.pending !== null
-  const catalogFailure = state.failures.length > 0
+  const catalogError = state.failures
+    .map((failure) => `${failure.name}: ${failure.message}`)
+    .join('\n')
   const actionError = state.error
+
+  useEffect(() => {
+    if (catalogError === '') {
+      close('catalog-error')
+      return
+    }
+    const title = t('toast.catalogError')
+    if (open) {
+      add({ id: 'catalog-error', title, description: catalogError, type: 'error', timeout: 0 })
+    } else {
+      update('catalog-error', { title, description: catalogError })
+    }
+  }, [add, close, update, catalogError, open, t])
+
+  useEffect(() => {
+    if (!available || actionError === null) return
+    add({
+      id: 'action-error',
+      title: t('toast.actionError'),
+      description: actionError,
+      type: 'error',
+    })
+  }, [add, available, actionError, t])
+
+  const reportFailure = (message: string): void => {
+    add({
+      id: 'option-error',
+      title: t('toast.optionError'),
+      description: message,
+      type: 'error',
+    })
+  }
 
   useEffect(() => {
     load()
@@ -131,7 +179,7 @@ export function ModelSelect({
     (next) => {
       if (!next) setMenuOpen(false)
     },
-    menuRef,
+    overlayRef,
   )
 
   useEffect(() => {
@@ -139,7 +187,10 @@ export function ModelSelect({
     const onFocusIn = (event: globalThis.FocusEvent): void => {
       const target = event.target
       if (!(target instanceof Node)) return
-      if (rootRef.current?.contains(target) === true || menuRef.current?.contains(target) === true)
+      if (
+        rootRef.current?.contains(target) === true ||
+        overlayRef.current?.contains(target) === true
+      )
         return
       setMenuOpen(false)
     }
@@ -147,7 +198,7 @@ export function ModelSelect({
     return () => {
       document.removeEventListener('focusin', onFocusIn)
     }
-  }, [open])
+  }, [open, setMenuOpen])
 
   const currentGroup = state.groups.find((group) => group.id === state.current?.provider)
   const currentModel = currentGroup?.models.find((model) => model.id === state.current?.model)
@@ -256,32 +307,42 @@ export function ModelSelect({
             )}
           />
         )}
-        {actionError === null && !catalogFailure ? null : (
+        {actionError === null && catalogError === '' ? null : (
           <IconWarningOutlineRegular className="dsh-preset-model-trigger-warning" />
         )}
       </button>
-      {open && container !== null ? (
-        <ModelMenu
-          key={sessionId}
-          anchor={triggerRef}
-          container={container}
-          menuId={menuId}
-          menuRef={menuRef}
-          state={state}
-          getState={() => directory.getSnapshot()}
-          sessionId={sessionId}
-          modelSections={modelSections}
-          locked={locked}
-          select={select}
-          t={t}
-          renderSlot={renderSlot}
-          renderModelLabel={renderModelLabel}
-          onDismiss={dismiss}
-        />
-      ) : null}
-      {open || actionError === null ? null : (
-        <output className="dshx:sr-only">{t('error.action', { message: actionError })}</output>
-      )}
+      {container === null
+        ? null
+        : createPortal(
+            <div ref={overlayRef}>
+              <ToastViewport
+                data-model-toast-viewport=""
+                className="dshx:fixed dshx:inset-x-0 dshx:top-[var(--dsh-frame-overlay-top,0px)] dshx:z-[1050] dshx:mx-auto dshx:flex dshx:max-w-[440px] dshx:flex-col dshx:gap-2 dshx:p-4 dshx:pointer-coarse:p-3"
+                aria-label={t('toast.aria')}
+                closeLabel={t('toast.close')}
+                closeIcon={<IconCloseFillRegular className="dshx:size-3.5" aria-hidden="true" />}
+              />
+              {open ? (
+                <ModelMenu
+                  anchor={triggerRef}
+                  menuId={menuId}
+                  menuRef={menuRef}
+                  state={state}
+                  getState={() => directory.getSnapshot()}
+                  sessionId={sessionId}
+                  modelSections={modelSections}
+                  locked={locked}
+                  select={select}
+                  t={t}
+                  renderSlot={renderSlot}
+                  renderModelLabel={renderModelLabel}
+                  reportFailure={reportFailure}
+                  onDismiss={dismiss}
+                />
+              ) : null}
+            </div>,
+            container,
+          )}
     </div>
   )
 }

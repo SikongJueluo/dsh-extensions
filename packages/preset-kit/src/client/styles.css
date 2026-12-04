@@ -340,12 +340,6 @@
   line-height: 18px;
 }
 
-.dsh-preset-model-alert {
-  margin-bottom: 3px;
-  font-size: 11px;
-  line-height: 16px;
-}
-
 .dsh-preset-model-badged-name {
   display: inline-flex;
   align-items: center;
@@ -390,5 +384,14 @@
   .dsh-preset-model-search-input input {
     min-height: 44px;
     font-size: 16px;
+  }
+
+  .dsh-preset-model-options div:has(> button[role='switch']) {
+    min-height: 44px;
+  }
+
+  .dsh-preset-model-options div:has(> button[role='switch']) > span > button {
+    min-width: 44px;
+    min-height: 44px;
   }
 }

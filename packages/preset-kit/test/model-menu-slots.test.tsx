@@ -240,7 +240,7 @@ it('locks the options while a selection is pending', async () => {
   ).toBe(true)
 })
 
-it('dismisses before a secondary overlay and reports failures in the open menu', async () => {
+it('dismisses before a secondary overlay and reports failures outside the menu surface', async () => {
   const openRecent = vi.fn()
   const contributions = {
     options: ({ dismiss, reportFailure }: OptionsOwner) => (
@@ -268,16 +268,92 @@ it('dismisses before a secondary overlay and reports failures in the open menu',
   const seat = trigger(toolbar)
   await click(seat)
   await click(button('Report failure', overlaySeat))
-  expect(overlaySeat.querySelector('[role="alert"]')?.textContent).toContain('Options unavailable')
+  const toast = requireFound(
+    overlaySeat.querySelector('[data-model-toast-viewport][aria-live="polite"] [role="dialog"]'),
+    'the alert',
+  )
+  expect(toast.textContent).toContain('Options unavailable')
   expect(seat.getAttribute('aria-expanded')).toBe('true')
-  expect(
-    requireFound(overlaySeat.querySelector('[role="alert"]'), 'the alert').closest('.dshx-root'),
-  ).not.toBeNull()
+  expect(toast.closest('.dshx-root')).not.toBeNull()
+  expect(menuSurface(overlaySeat).contains(toast)).toBe(false)
   expect(button('Report failure', overlaySeat).closest('.dshx-root')).toBeNull()
 
   await click(button('Recent models', overlaySeat))
   expect(openRecent).toHaveBeenCalledWith(seat)
   expect(seat.getAttribute('aria-expanded')).toBe('false')
+})
+
+it('allows Escape while a contributed action is pending and shows its eventual failure once', async () => {
+  const result = deferred<string>()
+  const contributions = {
+    options: ({ reportFailure }: OptionsOwner) => (
+      <button
+        type="button"
+        role="switch"
+        aria-checked="false"
+        onClick={() => {
+          void result.promise.then(reportFailure)
+        }}
+      >
+        Agent Team
+      </button>
+    ),
+  }
+  const { toolbar, overlaySeat } = await renderSelect({ state: catalog(), contributions })
+  const seat = trigger(toolbar)
+  await click(seat)
+  const toggle = button('Agent Team', overlaySeat)
+  await click(toggle)
+  await pressKey(toggle, 'Escape')
+  expect(seat.getAttribute('aria-expanded')).toBe('false')
+  expect(document.activeElement).toBe(seat)
+
+  await act(async () => result.resolve('Failed to enable Agent Team'))
+  const notices = overlaySeat.querySelector('[data-model-toast-viewport][aria-live="polite"]')
+  const toasts = notices?.querySelectorAll('[role="dialog"]')
+  expect(toasts).toHaveLength(1)
+  expect(toasts?.[0]?.textContent).toContain('Failed to enable Agent Team')
+  expect(overlaySeat.querySelector('[data-menu-material]')).toBeNull()
+  expect(document.activeElement).toBe(seat)
+})
+
+it('keeps provider diagnostics in one toast outside the usable menu', async () => {
+  const failures = ['Provider A', 'Provider B', 'Provider C'].map((name, index) => ({
+    id: String(index),
+    name,
+    message: 'HTTP 503\nThe model catalog is currently unavailable.',
+  }))
+  const team = memoryStore({ enabled: false })
+  const directory = memoryStore(directoryState([deepseek, anthropic], { failures }))
+  const { toolbar, overlaySeat } = await renderSelect({
+    directory,
+    contributions: { options: teamToggle(team) },
+  })
+  await click(trigger(toolbar))
+  const surface = menuSurface(overlaySeat)
+  const notices = requireFound(
+    overlaySeat.querySelector('[data-model-toast-viewport]'),
+    'model toast viewport',
+  )
+  expect(notices.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+  for (const failure of failures) expect(notices.textContent).toContain(failure.name)
+  expect(surface.contains(notices)).toBe(false)
+  expect(surface.textContent).not.toContain('HTTP 503')
+  const toggle = requireFound(surface.querySelector<HTMLButtonElement>('[role="switch"]'), 'switch')
+  await click(toggle)
+  expect(team.getSnapshot().enabled).toBe(true)
+  await click(button('Model', overlaySeat))
+  expect(searchBox(overlaySeat)).not.toBeNull()
+  expect(modelRows(overlaySeat)).toHaveLength(5)
+  expect(notices.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+
+  await click(trigger(toolbar))
+  await act(async () => directory.set({ ...directory.getSnapshot(), failures: failures.slice(1) }))
+  expect(notices.textContent).not.toContain('Provider A')
+  expect(notices.textContent).toContain('Provider B')
+  await act(async () => directory.set({ ...directory.getSnapshot(), failures: [] }))
+  await settle()
+  expect(notices.querySelector('[role="dialog"]')).toBeNull()
 })
 
 it('hides search until the catalog exceeds four models', async () => {
@@ -583,6 +659,6 @@ it('remounts the menu on a session switch so a pending selection cannot page it'
   await rerenderModelSelect({ ...mounted.props, sessionId: 'session-2' })
   await act(async () => selection.resolve({ provider: 'deepseek', model: 'flash' }))
   await settle()
-  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  expect(trigger(mounted.toolbar).getAttribute('aria-expanded')).toBe('true')
   expect(menuSurface(mounted.overlaySeat).getAttribute('role')).toBe('menu')
 })

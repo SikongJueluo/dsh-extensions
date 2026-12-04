@@ -14,7 +14,11 @@ export const zh = {
   'menu.effort': '推理等级',
   'menu.back': '返回 · {pane}',
   'status.loading': '正在刷新模型列表…',
-  'error.action': '模型操作失败：{message}',
+  'toast.actionError': '模型操作失败',
+  'toast.catalogError': '目录加载失败',
+  'toast.optionError': '菜单操作失败',
+  'toast.close': '关闭提示',
+  'toast.aria': '模型菜单提示',
   'option.loadError': '目录加载失败：{message}',
 } satisfies Record<string, string>
 
@@ -36,6 +40,10 @@ export const en = {
   'menu.effort': 'Effort',
   'menu.back': 'Back · {pane}',
   'status.loading': 'Refreshing model list…',
-  'error.action': 'Model operation failed: {message}',
+  'toast.actionError': 'Model operation failed',
+  'toast.catalogError': 'Catalog failed to load',
+  'toast.optionError': 'Menu action failed',
+  'toast.close': 'Dismiss notification',
+  'toast.aria': 'Model menu notifications',
   'option.loadError': 'Catalog failed to load: {message}',
 } satisfies Record<ModelKey, string>

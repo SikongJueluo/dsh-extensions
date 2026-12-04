@@ -42,7 +42,7 @@ ctx.presetKit.checkModel('acp', { provider: 'deepseek-official', model: 'deepsee
 
 第三方插件沿用模型菜单的子 slot。`conversation.input.model.label` 定制模型标签，`conversation.input.model.options` 承载 Agent Team 开关等入口。DSH 0.2.2-rc.5 的 Agent Team 使用内联开关。需要详情页的贡献可按菜单兼容契约调用 `openPane({ key, title })`，由 `conversation.input.model.pane` 渲染对应条目。入口控件设置 `data-model-menu-pane={key}` 后，从详情返回时焦点会回到该控件。这些贡献继承宿主样式。
 
-在模型页点击或按 Enter 即切换模型。切换成功后，有可调档位的模型会在同一个菜单打开思考强度页。直接关掉菜单会保留新模型和已生效的强度。
+在模型页点击或按 Enter 即切换模型。切换成功后，有可调档位的模型会在同一个菜单打开思考强度页。直接关掉菜单会保留新模型和已生效的强度。厂商加载失败和菜单操作错误会显示 Toast，异步操作失败时即使菜单已关闭，也能看到提示。
 
 安装后应在新会话验证模型目录、菜单和 `/model` 选择器。开发时使用 `dev.patch.yml`。
 

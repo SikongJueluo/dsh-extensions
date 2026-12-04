@@ -138,7 +138,10 @@ it('keeps a rejected selection in the open menu without widening the closed tool
   await click(button('Model', overlaySeat))
   await click(button('DeepSeek Chat', overlaySeat))
   expect(seat.getAttribute('aria-expanded')).toBe('true')
-  expect(overlaySeat.querySelector('[role="alert"]')?.textContent).toContain(message)
+  expect(
+    overlaySeat.querySelector('[data-model-toast-viewport][aria-live="polite"] [role="dialog"]')
+      ?.textContent,
+  ).toContain(message)
   await click(seat)
   expect(toolbar.querySelectorAll('button')).toHaveLength(1)
   expect(toolbar.querySelector('[role="alert"]')).toBeNull()
@@ -280,9 +283,10 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
       })
       expect(seat.getAttribute('aria-busy')).toBe('false')
       expect(seat.getAttribute('aria-expanded')).toBe('true')
-      expect(overlaySeat.querySelector('[role="alert"]')?.textContent).toContain(
-        failure.error.message,
-      )
+      expect(
+        overlaySeat.querySelector('[data-model-toast-viewport][aria-live="polite"] [role="dialog"]')
+          ?.textContent,
+      ).toContain(failure.error.message)
       expect(button('Recent models', overlaySeat).disabled).toBe(false)
     } finally {
       directory.dispose()

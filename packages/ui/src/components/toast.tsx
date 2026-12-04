@@ -147,46 +147,58 @@ function reportPollFailure(logger: ClientLogger | undefined, error: unknown): vo
   }
 }
 
-function ToastList({ onDismiss }: { onDismiss: (key: string) => void }) {
-  const { toasts } = Toast.useToastManager()
+export const ToastProvider = Toast.Provider
+export const useToastManager = Toast.useToastManager
+
+type ToastViewportProps = React.ComponentPropsWithoutRef<typeof Toast.Viewport> & {
+  closeLabel: string
+  closeIcon: React.ReactNode
+  onDismiss?: (key: string) => void
+}
+
+/** Render notifications in the owner slot, without a body portal. */
+export function ToastViewport({ closeLabel, closeIcon, onDismiss, ...props }: ToastViewportProps) {
+  const { toasts } = useToastManager()
   return (
-    <>
-      {toasts.map((toast) => {
-        const data: unknown = toast.data
-        const key = isRecord(data) && typeof data.key === 'string' ? data.key : undefined
-        return (
-          <Toast.Root
-            key={toast.id}
-            toast={toast}
-            className={cn(
-              'dshx:pointer-events-auto dshx:w-[min(420px,100%)] dshx:rounded-card dshx:border dshx:bg-surface dshx:px-3 dshx:py-2.5 dshx:shadow-lg',
-              toast.type === 'error' ? 'dshx:border-danger/40' : 'dshx:border-ok/40',
-            )}
-          >
-            <div className="dshx:flex dshx:items-start dshx:gap-3">
-              <div className="dshx:min-w-0 dshx:flex-1">
-                <Toast.Title
-                  className={cn(
-                    'dshx:text-xs dshx:font-medium',
-                    toast.type === 'error' ? 'dshx:text-danger' : 'dshx:text-ok',
-                  )}
-                />
-                <Toast.Description className="dshx:mt-1 dshx:text-xs dshx:leading-5 dshx:text-fg-secondary dshx:break-words" />
+    <Root className="dshx:pointer-events-none">
+      <Toast.Viewport {...props}>
+        {toasts.map((toast) => {
+          const data: unknown = toast.data
+          const key = isRecord(data) && typeof data.key === 'string' ? data.key : undefined
+          return (
+            <Toast.Root
+              key={toast.id}
+              toast={toast}
+              className={cn(
+                'dshx:pointer-events-auto dshx:w-[min(420px,100%)] dshx:rounded-card dshx:border dshx:bg-surface dshx:px-3 dshx:py-2.5 dshx:shadow-lg',
+                toast.type === 'error' ? 'dshx:border-danger/40' : 'dshx:border-ok/40',
+              )}
+            >
+              <div className="dshx:flex dshx:items-start dshx:gap-3">
+                <div className="dshx:min-w-0 dshx:flex-1">
+                  <Toast.Title
+                    className={cn(
+                      'dshx:text-xs dshx:font-medium',
+                      toast.type === 'error' ? 'dshx:text-danger' : 'dshx:text-ok',
+                    )}
+                  />
+                  <Toast.Description className="dshx:mt-1 dshx:max-h-[min(28dvh,8rem)] dshx:overflow-auto dshx:text-xs dshx:leading-5 dshx:text-fg-secondary dshx:break-words dshx:whitespace-pre-line" />
+                </div>
+                <Toast.Close
+                  aria-label={closeLabel}
+                  onClick={() => {
+                    if (key !== undefined) onDismiss?.(key)
+                  }}
+                  className="dshx:-mr-1 dshx:-mt-1 dshx:inline-flex dshx:size-7 dshx:shrink-0 dshx:items-center dshx:justify-center dshx:rounded-control dshx:text-fg-tertiary dshx:hover:bg-surface-2 dshx:hover:text-fg dshx:pointer-coarse:size-11"
+                >
+                  {closeIcon}
+                </Toast.Close>
               </div>
-              <Toast.Close
-                aria-label="关闭提示"
-                onClick={() => {
-                  if (key !== undefined) onDismiss(key)
-                }}
-                className="dshx:-mr-1 dshx:-mt-1 dshx:inline-flex dshx:size-7 dshx:shrink-0 dshx:items-center dshx:justify-center dshx:rounded-control dshx:text-fg-tertiary dshx:hover:bg-surface-2 dshx:hover:text-fg dshx:pointer-coarse:size-11"
-              >
-                <X className="dshx:size-3.5" aria-hidden="true" />
-              </Toast.Close>
-            </div>
-          </Toast.Root>
-        )
-      })}
-    </>
+            </Toast.Root>
+          )
+        })}
+      </Toast.Viewport>
+    </Root>
   )
 }
 
@@ -418,24 +430,21 @@ export function ConfigStatusToast({
     group.toastId = undefined
   }
 
-  return (
-    <Root className="dshx:pointer-events-none">
-      {leader === id ? (
-        <Toast.Provider limit={5} timeout={RECOVERY_TIMEOUT_MS}>
-          <StatusWatcher
-            sources={sources}
-            connection={connection}
-            logger={logger}
-            tracking={{ groups, groupsBySource }}
-          />
-          <Toast.Viewport
-            data-config-toast-viewport=""
-            className="dshx:fixed dshx:inset-x-0 dshx:bottom-0 dshx:z-50 dshx:mx-auto dshx:flex dshx:max-w-[440px] dshx:flex-col dshx:gap-2 dshx:p-4 dshx:pointer-coarse:p-3"
-          >
-            <ToastList onDismiss={onDismiss} />
-          </Toast.Viewport>
-        </Toast.Provider>
-      ) : null}
-    </Root>
-  )
+  return leader === id ? (
+    <ToastProvider limit={5} timeout={RECOVERY_TIMEOUT_MS}>
+      <StatusWatcher
+        sources={sources}
+        connection={connection}
+        logger={logger}
+        tracking={{ groups, groupsBySource }}
+      />
+      <ToastViewport
+        data-config-toast-viewport=""
+        className="dshx:fixed dshx:inset-x-0 dshx:bottom-0 dshx:z-50 dshx:mx-auto dshx:flex dshx:max-w-[440px] dshx:flex-col dshx:gap-2 dshx:p-4 dshx:pointer-coarse:p-3"
+        closeLabel="关闭提示"
+        closeIcon={<X className="dshx:size-3.5" aria-hidden="true" />}
+        onDismiss={onDismiss}
+      />
+    </ToastProvider>
+  ) : null
 }

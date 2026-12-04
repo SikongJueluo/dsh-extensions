@@ -10,14 +10,12 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import { createPortal } from 'react-dom'
 import type {
   ModelCatalogModel,
   ModelProviderGroup,
   ModelSelection,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PropsLocale, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
-import { Alert, Root } from '@dsh-extensions/ui'
 import { AnchoredSurface } from '@dsh-extensions/ui/host/anchored-surface'
 import {
   IconCheckOutlineRegular,
@@ -74,7 +72,6 @@ interface MenuBlock {
 /** Full props of the composer model menu. */
 export interface ModelMenuProps {
   anchor: RefObject<HTMLElement | null>
-  container: HTMLElement
   menuId: string
   menuRef: RefObject<HTMLDivElement>
   state: ModelDirectoryState
@@ -86,6 +83,7 @@ export interface ModelMenuProps {
   t: ModelMenuTranslate
   renderSlot: ModelSlotRender
   renderModelLabel: ModelLabelRenderer
+  reportFailure: (message: string) => void
   onDismiss: () => void
 }
 
@@ -246,12 +244,10 @@ function disambiguateRows(
 }
 
 /**
- * Render the composer model seat's dropdown card into the shell overlay.
- * @returns the portaled four-pane card.
+ * Render the composer model seat's dropdown card.
  */
 export function ModelMenu({
   anchor,
-  container,
   menuId,
   menuRef,
   state,
@@ -263,12 +259,12 @@ export function ModelMenu({
   t,
   renderSlot,
   renderModelLabel,
+  reportFailure,
   onDismiss,
 }: ModelMenuProps) {
   const [pane, setPane] = useState<ModelMenuPane>({ kind: 'root' })
   const [query, setQuery] = useState('')
   const [highlighted, setHighlighted] = useState<string | null>(null)
-  const [slotError, setSlotError] = useState<string | null>(null)
   const previousPane = useRef<ModelMenuPane>({ kind: 'root' })
   const bodyRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -391,7 +387,6 @@ export function ModelMenu({
   }
 
   const openPane = (request: { readonly key: string; readonly title: string }): void => {
-    setSlotError(null)
     setPane({ kind: 'detail', key: request.key, title: request.title })
   }
 
@@ -498,7 +493,7 @@ export function ModelMenu({
   const owner = {
     locked: locked || busy,
     dismiss: onDismiss,
-    reportFailure: setSlotError,
+    reportFailure,
     inlineModelSections: true as const,
   }
   const backLabel = t('menu.back', {
@@ -508,7 +503,7 @@ export function ModelMenu({
         : t(pane.kind === 'effort' ? 'menu.effort' : 'menu.model'),
   })
 
-  return createPortal(
+  return (
     <AnchoredSurface
       ref={menuRef}
       anchor={anchor}
@@ -563,16 +558,6 @@ export function ModelMenu({
         {state.status === 'loading' ? (
           <div className="dsh-preset-model-status">{t('status.loading')}</div>
         ) : null}
-        {state.failures.map((failure) => (
-          <MenuAlert
-            key={failure.id}
-            text={t('option.loadError', { message: `${failure.name}: ${failure.message}` })}
-          />
-        ))}
-        {state.error === null ? null : (
-          <MenuAlert text={t('error.action', { message: state.error })} />
-        )}
-        {slotError === null ? null : <MenuAlert text={t('error.action', { message: slotError })} />}
       </div>
 
       {pane.kind === 'root' ? (
@@ -709,8 +694,7 @@ export function ModelMenu({
           </div>
         </div>
       ) : null}
-    </AnchoredSurface>,
-    container,
+    </AnchoredSurface>
   )
 }
 
@@ -763,19 +747,6 @@ function Choice({
         {pending ? <StateDot state="ongoing" /> : checked ? <IconCheckOutlineRegular /> : null}
       </span>
     </button>
-  )
-}
-
-/**
- * Render a catalog load or action failure inside the menu.
- * @param text - already-localized message.
- * @returns the scoped alert.
- */
-function MenuAlert({ text }: { text: string }) {
-  return (
-    <Root className="dsh-preset-model-alert">
-      <Alert variant="error">{text}</Alert>
-    </Root>
   )
 }
 

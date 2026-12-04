@@ -69,7 +69,9 @@ jj-workspace 的新会话 worktree 入口不再用 Base UI Select 复刻宿主 s
 
 - `dsh-preset-kit` 在 `dsh.client.external` 声明宿主 primitives，复用 catalog 同一精确钉版和 `@dsh-extensions/ui/host` 适配层。升级 DSH 时同时核对模型菜单所用的 `MenuSurface`、`Input`、`MenuGroup`、`Tag` 和图标的导出与行为。
 - [AnchoredSurface](../../../packages/ui/src/host/anchored-surface.tsx) 共享 CSS 锚定与宿主材质。[MenuPanel](../../../packages/ui/src/host/menu-panel.tsx) 保留原来的调用接口，封装滚动视口。preset-kit 直接使用 `AnchoredSurface`，为各菜单页设置角色并管理独立的滚动区域。
-- 模型菜单的 `label`、`options` 和 `pane` 子 slot 继承宿主样式。菜单挂载在 `shell.overlay` 的插件容器中，只有插件自己的错误提示使用 `.dshx-root`。升级时在真实 Web 核对会话投影驱动的 Agent Team 开关、详情页返回焦点以及菜单和第三方浮层的层级。
+- DSH 0.2.2-rc.5 声明 `conversation.input.model.label` 和 `conversation.input.model.options`。preset-kit 扩展了 keyed `pane` 子 slot 和 `openPane` 回调。升级时以安装版本 `@deepseek-ai/dsh-client-ui-model-selection` 的 `src/client/slots.ts` 核对宿主契约。贡献节点继承宿主样式。
+- 菜单和错误 Toast 共享 `shell.overlay` 里的插件容器。只有 Toast 使用 `.dshx-root`。厂商目录错误合到一条提示，手动关闭或目录恢复后消失。第三方操作在关菜单后返回的错误仍会提示。Toast 沿用宿主顶部安全区，层级低于菜单，避免拦住菜单操作。
+- Agent Team 在 `pointer: coarse` 下使用 44px 点击区。局部样式依赖 rc.5 的两个结构：开关直接挂在行容器下，说明按钮和标签同在 `span` 内。升级时在真实 Web 核对会话投影驱动的开关、详情页返回焦点以及浮层层级。
 
 ## 未由 agent 验证（需在真实 DSH 页面确认）
 

@@ -42,9 +42,11 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
 3. **Prefix every utility with `dshx:`.** Variants come after the prefix:
    `dshx:hover:bg-surface-2`, `dshx:pointer-coarse:min-h-11`,
    `dshx:data-[checked]:bg-brand`.
-4. **Notices render in place and share one viewport.** `ConfigStatusToast`
-   wraps Base UI Toast in a `Root` and renders the viewport inline in the slot
-   subtree; it never portals to `document.body`. Every plugin bundle registers
+4. **Notices render in their owning slot.** `ToastProvider`, `useToastManager`,
+   and `ToastViewport` let a plugin display local notifications in `shell.overlay`.
+   The viewport scopes its styles under `Root` and stays in the slot subtree.
+   `ConfigStatusToast` uses the same viewport and shares it across config sources.
+   Every plugin bundle registers
    its status URL in one page-wide coordinator (a `globalThis` property), and
    the first mounted component renders the single viewport and polls all URLs,
    so two broken configs stack instead of covering each other. It shows the

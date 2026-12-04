@@ -15,6 +15,9 @@ export { Badge, type BadgeProps } from './components/badge'
 export { Alert, type AlertProps } from './components/alert'
 export {
   ConfigStatusToast,
+  ToastProvider,
+  ToastViewport,
+  useToastManager,
   type ConfigInstanceStatus,
   type ConfigStatusPayload,
   type ConfigStatusToastProps,
