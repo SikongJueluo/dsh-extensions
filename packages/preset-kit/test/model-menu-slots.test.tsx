@@ -485,6 +485,13 @@ it('renders contributed sections ahead of the provider groups with their own tar
     'Shared Model',
     'Fixed Effort',
   ])
+  expect(rows.map((row) => row.title)).toEqual([
+    'provider-b/shared-model',
+    'provider-a/shared-model',
+    'Shared Model',
+    'Shared Model',
+    'Fixed Effort',
+  ])
   expect(rows.map((row) => row.getAttribute('aria-checked'))).toEqual([
     'false',
     'true',
@@ -503,10 +510,9 @@ it('drops section rows whose provider the session cannot select', async () => {
   })
   await settle()
   expect(groupHeadings(overlaySeat)).toEqual(['Recently used', 'Provider A'])
-  expect(modelRows(overlaySeat).map((row) => row.textContent)).toEqual([
-    'Shared Model',
-    'Shared Model',
-  ])
+  const rows = modelRows(overlaySeat)
+  expect(rows.map((row) => row.textContent)).toEqual(['Shared Model', 'Shared Model'])
+  expect(rows.map((row) => row.title)).toEqual(['provider-a/shared-model', 'Shared Model'])
 })
 
 it('keeps sections out of filtered results and searches the catalog once', async () => {

@@ -62,6 +62,7 @@ interface ModelRow {
   readonly group: ModelProviderGroup
   readonly model: ModelCatalogModel
   readonly providerLabel?: string
+  readonly tooltip?: string
 }
 
 interface MenuBlock {
@@ -228,9 +229,9 @@ function focusPane(
 }
 
 /**
- * Label rows whose display name repeats inside one section by their provider.
+ * Keep section rows identifiable across providers even when their display names match.
  * @param rows - section rows in contribution order.
- * @returns the rows with a provider label where the section alone cannot tell them apart.
+ * @returns rows with a full route tooltip and visible provider labels for repeated names.
  */
 function disambiguateRows(
   rows: readonly { group: ModelProviderGroup; model: ModelCatalogModel }[],
@@ -239,6 +240,7 @@ function disambiguateRows(
   for (const row of rows) counts.set(row.model.name, (counts.get(row.model.name) ?? 0) + 1)
   return rows.map((row) => ({
     ...row,
+    tooltip: `${row.group.id}/${row.model.id}`,
     ...(counts.get(row.model.name) === 1 ? {} : { providerLabel: row.group.name }),
   }))
 }
@@ -644,7 +646,7 @@ export function ModelMenu({
                       disabled={locked || busy}
                       highlighted={index === activeIndex}
                       tabIndex={showSearch ? -1 : 0}
-                      title={row.model.name}
+                      title={row.tooltip ?? row.model.name}
                       note={
                         row.providerLabel === undefined ? undefined : (
                           <Tag tone="quiet">{row.providerLabel}</Tag>
