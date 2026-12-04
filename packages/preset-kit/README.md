@@ -40,9 +40,34 @@ ctx.presetKit.checkModel('acp', { provider: 'deepseek-official', model: 'deepsee
 
 此 bundle 的 patch 会禁用官方 `id: ui-model-selection` 行。工具栏的模型入口使用宿主原语，空间不足时接受宿主的紧凑模式。菜单挂入 `shell.overlay` 的插件容器，避开停靠输入框的裁切并保留宿主管理的提示浮层层级。可见模型超过四个时，模型页支持按名称、ID、分组名称和描述搜索。
 
-第三方插件沿用模型菜单的子 slot。`conversation.input.model.label` 定制模型标签，`conversation.input.model.options` 承载 Agent Team 开关和「最近使用」等入口。DSH 0.2.2-rc.5 的 Agent Team 使用内联开关。需要详情页的贡献可按菜单兼容契约调用 `openPane({ key, title })`，由 `conversation.input.model.pane` 渲染对应条目。入口控件设置 `data-model-menu-pane={key}` 后，从详情返回时焦点会回到该控件。这些贡献继承宿主样式。
+第三方插件沿用模型菜单的子 slot。`conversation.input.model.label` 定制模型标签，`conversation.input.model.options` 承载 Agent Team 开关等入口。DSH 0.2.2-rc.5 的 Agent Team 使用内联开关。需要详情页的贡献可按菜单兼容契约调用 `openPane({ key, title })`，由 `conversation.input.model.pane` 渲染对应条目。入口控件设置 `data-model-menu-pane={key}` 后，从详情返回时焦点会回到该控件。这些贡献继承宿主样式。
+
+在模型页点击或按 Enter 即切换模型。切换成功后，有可调档位的模型会在同一个菜单打开思考强度页。直接关掉菜单会保留新模型和已生效的强度。
 
 安装后应在新会话验证模型目录、菜单和 `/model` 选择器。开发时使用 `dev.patch.yml`。
+
+## 客户端模型分组
+
+客户端插件可用 `modelSections` 向模型列表顶部贡献分组。从 `dsh-preset-kit` 导入 `ModelSectionContribution` 类型，通过 Cordis 按需接入服务。
+
+```ts
+import type { ModelSectionContribution } from 'dsh-preset-kit'
+
+const section: ModelSectionContribution = {
+  id: 'example.mixed-models',
+  title: '常用模型',
+  load: async () => [
+    { provider: 'provider-b', model: 'shared-name' },
+    { provider: 'provider-a', model: 'shared-name' },
+  ],
+}
+
+ctx.inject(['modelSections'], (scope) => {
+  scope.effect(() => scope.modelSections?.register(section))
+})
+```
+
+分组引用已注册的模型，可混排不同厂商。列表保留返回顺序，只显示当前会话的可选项。`load` 收到 `{ sessionId, signal }`，可用 `signal` 取消请求。若贡献的数据或权限会在菜单打开期间变化，通过 `subscribe(sessionId, invalidate)` 通知 preset-kit 清掉旧结果并重新加载。`subscribe` 返回取消订阅函数，`register` 返回注销函数。
 
 ## 首批消费方
 

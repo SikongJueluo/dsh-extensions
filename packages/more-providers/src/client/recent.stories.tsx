@@ -53,6 +53,7 @@ function RecentPreview({
   const services = useMemo(
     () => ({
       load: async () => fixture.models.slice(),
+      refs: async () => fixture.models.map(({ provider, model }) => ({ provider, model })),
       select: async () => {
         if (failSelection)
           throw new Error('session/model-unavailable: provider declined the request')

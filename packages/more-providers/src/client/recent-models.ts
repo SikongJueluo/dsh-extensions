@@ -24,6 +24,11 @@ export interface RecentModelCatalogGroup {
   models: readonly RecentModelCatalogModel[]
 }
 
+export interface RecentModelRef {
+  provider: string
+  model: string
+}
+
 export interface RecentModelChoice extends RecentModelRecord {
   providerName: string
   modelName: string

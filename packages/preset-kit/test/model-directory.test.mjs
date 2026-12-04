@@ -186,10 +186,20 @@ it('filters exclusive providers by preset and routes selection through the match
   )
   assert.equal(nativeSelect.mock.calls.length, 0)
 
-  await standardDirectory.select({ provider: 'deepseek-official', model: 'deepseek-chat' })
+  assert.deepEqual(
+    await standardDirectory.selectEffective({
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    }),
+    { provider: 'deepseek-official', model: 'deepseek-chat' },
+  )
   assert.deepEqual(nativeSelect.mock.calls[0][0], {
     sessionId: 'standard-session',
     provider: 'deepseek-official',
     model: 'deepseek-chat',
   })
+  assert.equal(
+    await standardDirectory.select({ provider: 'deepseek-official', model: 'deepseek-chat' }),
+    undefined,
+  )
 })

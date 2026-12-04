@@ -1,7 +1,8 @@
-import { ConfigStatusToast, type DshClientContext } from '@dsh-extensions/ui'
+import { ConfigStatusToast } from '@dsh-extensions/ui'
 import { registerProvidersSettings } from './providers'
 import { registerRecentModels } from './recent'
 import type { RecentModelDirectoryAccess } from './recent-services.js'
+import type { MoreProvidersClientContext } from './context.js'
 import './styles.css'
 
 declare module '@dsh-extensions/ui' {
@@ -10,7 +11,7 @@ declare module '@dsh-extensions/ui' {
   }
 }
 
-function apply(ctx: DshClientContext) {
+function apply(ctx: MoreProvidersClientContext) {
   const connection = ctx.get('connection')
   const logger = ctx.logger('dsh-more-providers')
   function ProvidersConfigNotice() {

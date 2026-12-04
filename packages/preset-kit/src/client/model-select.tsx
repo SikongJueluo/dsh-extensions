@@ -17,6 +17,7 @@ import {
 } from '@dsh-extensions/ui/host'
 import { CatalogLabel, ModelMenu, modelEffortLabel, type ModelLabelRenderer } from './model-menu.js'
 import type { ModelDirectoryState, SnapshotStore } from './model-directory.js'
+import type { ModelSectionsRegistry } from './model-sections.js'
 import type { ModelKey } from './locales.js'
 
 interface ModelLabelOwner {
@@ -30,14 +31,17 @@ interface ModelMenuOwner {
   readonly locked: boolean
   readonly dismiss: () => void
   readonly reportFailure: (message: string) => void
+  readonly inlineModelSections: true
 }
 
 export interface ModelSelectInjected {
   readonly available: boolean
   readonly overlayTarget: SnapshotStore<HTMLDivElement | null>
   readonly directory: SnapshotStore<ModelDirectoryState>
+  readonly sessionId: string
+  readonly modelSections: ModelSectionsRegistry
   readonly load: () => void
-  readonly select: (selection: ModelSelection) => Promise<void>
+  readonly select: (selection: ModelSelection) => Promise<ModelSelection | undefined>
   readonly resolveText: (text: NonNullable<ModelCatalogModel['badge']>['text']) => string
 }
 
@@ -89,6 +93,8 @@ export function ModelSelect({
   available,
   overlayTarget,
   directory,
+  sessionId,
+  modelSections,
   load,
   select,
   resolveText,
@@ -105,12 +111,12 @@ export function ModelSelect({
     () => overlayTarget.getSnapshot(),
     () => null,
   )
-  const [menu, setMenu] = useState<{ readonly visit: symbol } | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
-  const open = available && container !== null && menu !== null
+  const open = available && container !== null && menuOpen
   const busy = state.pending !== null
   const catalogFailure = state.failures.length > 0
   const actionError = state.error
@@ -123,7 +129,7 @@ export function ModelSelect({
     rootRef,
     open,
     (next) => {
-      if (!next) setMenu(null)
+      if (!next) setMenuOpen(false)
     },
     menuRef,
   )
@@ -135,7 +141,7 @@ export function ModelSelect({
       if (!(target instanceof Node)) return
       if (rootRef.current?.contains(target) === true || menuRef.current?.contains(target) === true)
         return
-      setMenu(null)
+      setMenuOpen(false)
     }
     document.addEventListener('focusin', onFocusIn)
     return () => {
@@ -167,16 +173,7 @@ export function ModelSelect({
 
   const dismiss = (): void => {
     triggerRef.current?.focus({ preventScroll: true })
-    setMenu(null)
-  }
-
-  const submit = (selection: ModelSelection): void => {
-    const visit = menu?.visit
-    triggerRef.current?.focus({ preventScroll: true })
-    void select(selection).then(
-      () => setMenu((currentMenu) => (currentMenu?.visit === visit ? null : currentMenu)),
-      () => {},
-    )
+    setMenuOpen(false)
   }
 
   const renderModelLabel: ModelLabelRenderer = (group, model, placement, selected) => (
@@ -237,11 +234,7 @@ export function ModelSelect({
         title={triggerLabel}
         onKeyDown={onTriggerKeyDown}
         onClick={() => {
-          if (open) {
-            setMenu(null)
-            return
-          }
-          setMenu({ visit: Symbol('dsh-preset-kit model menu') })
+          setMenuOpen(!open)
         }}
       >
         <IconDataOutlineRegular className="dsh-preset-model-trigger-icon" size={16} />
@@ -267,19 +260,23 @@ export function ModelSelect({
           <IconWarningOutlineRegular className="dsh-preset-model-trigger-warning" />
         )}
       </button>
-      {open && container !== null && menu !== null ? (
+      {open && container !== null ? (
         <ModelMenu
+          key={sessionId}
           anchor={triggerRef}
           container={container}
           menuId={menuId}
           menuRef={menuRef}
           state={state}
+          getState={() => directory.getSnapshot()}
+          sessionId={sessionId}
+          modelSections={modelSections}
           locked={locked}
+          select={select}
           t={t}
           renderSlot={renderSlot}
           renderModelLabel={renderModelLabel}
           onDismiss={dismiss}
-          onSelect={submit}
         />
       ) : null}
       {open || actionError === null ? null : (

@@ -270,6 +270,14 @@ export class ModelDirectory {
   }
 
   async select(selection: ModelSelection): Promise<void> {
+    await this.selectEffective(selection)
+  }
+
+  /**
+   * Select a model and report the selection that took effect.
+   * @returns the effective selection, or undefined when a newer selection or reset superseded it.
+   */
+  async selectEffective(selection: ModelSelection): Promise<ModelSelection | undefined> {
     if (this.disposed) throw new Error('model directory is disposed')
     const generation = ++this.selectionGeneration
     this.selectionError = null
@@ -320,7 +328,7 @@ export class ModelDirectory {
         if (!result.ok) throw result.error
         selected = result.value.selected
       }
-      if (this.disposed || generation !== this.selectionGeneration) return
+      if (this.disposed || generation !== this.selectionGeneration) return undefined
       this.store.set({
         ...this.store.getSnapshot(),
         current: selected,
@@ -328,6 +336,7 @@ export class ModelDirectory {
         status: 'ready',
         error: null,
       })
+      return selected
     } catch (error) {
       if (!this.disposed && generation === this.selectionGeneration) {
         this.selectionError = errorMessage(error)

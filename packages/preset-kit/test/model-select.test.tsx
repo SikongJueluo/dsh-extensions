@@ -6,22 +6,21 @@ import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/cli
 import type { ModelCatalog, ModelCatalogModel } from '@deepseek-ai/dsh-api-session-controller/types'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { createRecentDialogController } from '../../more-providers/src/client/recent-models.js'
-import { createRecentServices } from '../../more-providers/src/client/recent-services.js'
-import { MenuRecentModels } from '../../more-providers/src/client/recent.js'
-import { deferred } from '../../more-providers/test/recent-fixtures.js'
 import { ModelDirectory } from '../src/client/model-directory.js'
 import {
   button,
   callsFor,
   click,
+  deferred,
   directoryState,
   memoryStore,
+  menuSurface,
   mountModelSelect,
   requireFound,
   pressKey,
   providerGroup,
   renderSelect,
+  sectionsRegistry,
   settle,
   trigger,
   unmountModelSelect,
@@ -31,8 +30,6 @@ import {
 } from './model-menu-fixtures.js'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-
-const translateRecent = (key: string) => (key === 'entry' ? 'Recent models' : key)
 
 const labelSeat = (owner: LabelOwner) => (
   <span data-label-placement={owner.placement} data-label-selected={String(owner.selected)}>
@@ -109,9 +106,10 @@ it('returns from the effort pane to its opener, then closes with focus on the tr
   expect(document.activeElement).toBe(seat)
 })
 
-it('submits the current route again when the current model is chosen', async () => {
+it('submits the current route again and opens the effort page for the effective model', async () => {
   const { toolbar, overlaySeat, select } = await renderMenu()
-  await click(trigger(toolbar))
+  const seat = trigger(toolbar)
+  await click(seat)
   await click(button('Model', overlaySeat))
   await click(button('DeepSeek-V4.1', overlaySeat))
   expect(select).toHaveBeenCalledExactlyOnceWith({
@@ -119,7 +117,10 @@ it('submits the current route again when the current model is chosen', async () 
     model: 'flash',
     reasoningEffort: 'high',
   })
-  expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('false')
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  expect(menuSurface(overlaySeat).getAttribute('role')).toBe('menu')
+  expect(button('High', overlaySeat).getAttribute('aria-checked')).toBe('true')
+  expect(document.activeElement).toBe(button('High', overlaySeat))
 })
 
 it('keeps a rejected selection in the open menu without widening the closed toolbar', async () => {
@@ -143,32 +144,34 @@ it('keeps a rejected selection in the open menu without widening the closed tool
   expect(toolbar.querySelector('[role="alert"]')).toBeNull()
 })
 
-it('does not let an earlier selection close a newly opened menu', async () => {
-  const selection = deferred<null>()
-  const store = memoryStore(directoryState([deepseek]))
-  const { toolbar, overlaySeat } = await renderSelect({
-    directory: store,
-    select: async () => {
-      store.set({
-        ...store.getSnapshot(),
-        status: 'selecting',
-        pending: { provider: 'deepseek', model: 'chat' },
-      })
-      await selection.promise
-    },
-  })
-  const seat = trigger(toolbar)
-  await click(seat)
-  await click(button('Model', overlaySeat))
-  await click(button('DeepSeek Chat', overlaySeat))
-  expect(seat.getAttribute('aria-busy')).toBe('true')
-  await click(seat)
-  expect(seat.getAttribute('aria-expanded')).toBe('false')
-  await click(seat)
-  await act(async () => selection.resolve(null))
-  expect(seat.getAttribute('aria-expanded')).toBe('true')
-  expect(overlaySeat.textContent).toContain('Model')
-})
+it.each([false, true])(
+  'leaves a late model selection on its original menu visit (reopen: %s)',
+  async (reopen) => {
+    const selection = deferred<undefined>()
+    const effective = { provider: 'deepseek', model: 'flash', reasoningEffort: 'high' }
+    const store = memoryStore(directoryState([deepseek]))
+    const { toolbar, overlaySeat } = await renderSelect({
+      directory: store,
+      select: async () => {
+        store.set({ ...store.getSnapshot(), status: 'selecting', pending: effective })
+        await selection.promise
+        store.set({ ...store.getSnapshot(), status: 'ready', current: effective, pending: null })
+        return effective
+      },
+    })
+    const seat = trigger(toolbar)
+    await click(seat)
+    await click(button('Model', overlaySeat))
+    await click(button(flash.name, overlaySeat))
+    expect(seat.getAttribute('aria-busy')).toBe('true')
+    await click(seat)
+    expect(seat.getAttribute('aria-expanded')).toBe('false')
+    if (reopen) await click(seat)
+    await act(async () => selection.resolve(undefined))
+    expect(seat.getAttribute('aria-expanded')).toBe(String(reopen))
+    if (reopen) expect(button('Model', overlaySeat)).toBeTruthy()
+  },
+)
 
 it.each(['refresh first', 'selection first', 'refresh fails'])(
   'keeps the selection locked and shows a writer-held error while the catalog refreshes (%s)',
@@ -212,32 +215,22 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
       loadCatalog,
       async () => ({ revision: 1, presets: {}, exclusiveProviders: {} }),
     )
-    vi.stubGlobal('fetch', async () =>
-      Response.json({ models: [{ provider: 'deepseek', model: 'flash', usedAt: 1 }] }),
-    )
-    const services = createRecentServices(remote, () => directory)
-    const controller = createRecentDialogController()
-    const lease = { id: 1, signal: new AbortController().signal }
-    const access = { getSnapshot: () => lease, subscribe: () => () => {}, dispose: () => {} }
     await directory.load()
     try {
       const { toolbar, overlaySeat } = await mountModelSelect({
         locked: false,
         available: true,
         directory: directory.store,
+        sessionId,
+        modelSections: sectionsRegistry(),
         load: () => {},
-        select: (selection) => directory.select(selection),
+        select: (selection) => directory.selectEffective(selection),
         resolveText: String,
         renderSlot: ((name: string, owner: OptionsOwner, options?: { fallback?: unknown }) =>
           name === 'conversation.input.model.options' ? (
-            <MenuRecentModels
-              {...owner}
-              sessionId={sessionId}
-              services={services}
-              controller={controller}
-              access={access}
-              t={translateRecent}
-            />
+            <button type="button" role="menuitem" disabled={owner.locked}>
+              Recent models
+            </button>
           ) : (
             (options?.fallback ?? null)
           )) as never,

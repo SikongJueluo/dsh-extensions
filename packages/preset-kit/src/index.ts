@@ -3,6 +3,12 @@ import { PresetKitService } from './service.js'
 
 export { Config }
 export type { Config as PresetKitConfig } from './config.js'
+export type {
+  ModelSectionContribution,
+  ModelSectionRef,
+  ModelSectionRequest,
+  ModelSectionsService,
+} from './model-sections-types.js'
 export { PresetKitService }
 export type { DefinePresetOptions, PresetKitSnapshot } from './service.js'
 export {

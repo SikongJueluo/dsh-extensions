@@ -1110,6 +1110,9 @@ importers:
       '@types/react-dom':
         specifier: 'catalog:'
         version: 18.3.7(@types/react@18.3.31)
+      dsh-preset-kit:
+        specifier: workspace:*
+        version: link:../preset-kit
       react:
         specifier: 'catalog:'
         version: 18.3.1

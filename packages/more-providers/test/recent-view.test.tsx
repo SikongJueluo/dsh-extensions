@@ -67,6 +67,14 @@ describe('Recent model access', () => {
     expect(entry().textContent).toBe('entry')
   })
 
+  it('suppresses the standalone entry when the menu lists model sections inline', async () => {
+    const { fixture, props, load } = setup()
+    fixture.grant()
+    await act(async () => root.render(<MenuRecentModels {...props} inlineModelSections />))
+    expect(load).not.toHaveBeenCalled()
+    expect(container.textContent).toBe('')
+  })
+
   it.each(['catalog', 'selection'] as const)(
     'can reopen after %s access is revoked during opening and later restored',
     async (permission) => {

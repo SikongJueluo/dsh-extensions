@@ -14,6 +14,7 @@ import type {
   ModelSelection,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ModelDirectoryState, SnapshotStore } from '../src/client/model-directory.js'
+import { ModelSectionsRegistry } from '../src/client/model-sections.js'
 import { en } from '../src/client/locales.js'
 import { ModelSelect } from '../src/client/model-select.js'
 import { createOverlayTarget } from '../src/client/overlay-target.js'
@@ -22,6 +23,16 @@ Element.prototype.scrollIntoView = () => {}
 
 type SelectProps = ComponentProps<typeof ModelSelect>
 type RenderSlot = SelectProps['renderSlot']
+
+export function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
 
 export interface MemoryStore<T> extends SnapshotStore<T> {
   set(next: T): void
@@ -62,6 +73,7 @@ export interface OptionsOwner {
   dismiss: () => void
   reportFailure: (message: string) => void
   openPane: (pane: PaneRequest) => void
+  inlineModelSections: true
 }
 
 export type PaneOwner = Omit<OptionsOwner, 'openPane'>
@@ -185,6 +197,7 @@ interface Harness {
   overlaySeat: HTMLElement
   overlay: HTMLElement
   root: Root
+  target: ReturnType<typeof createOverlayTarget>
 }
 
 let active: Harness | undefined
@@ -215,9 +228,29 @@ export async function mountModelSelect(
   if (toolbar === null || overlaySeat === null || overlay === null) {
     throw new Error('expected the toolbar seat, the overlay seat, and its container')
   }
-  const harness = { host, toolbar, overlaySeat, overlay, root }
+  const harness = { host, toolbar, overlaySeat, overlay, root, target }
   active = harness
   return harness
+}
+
+export async function rerenderModelSelect(
+  props: Omit<SelectProps, 't' | 'overlayTarget'>,
+): Promise<void> {
+  const current = active
+  if (current === undefined) throw new Error('expected a mounted model select')
+  const target = current.target
+  await act(async () =>
+    current.root.render(
+      <>
+        <div data-seat="toolbar">
+          <ModelSelect {...props} t={translate as SelectProps['t']} overlayTarget={target.store} />
+        </div>
+        <div data-seat="overlay">
+          <target.OverlayTargetSlot />
+        </div>
+      </>,
+    ),
+  )
 }
 
 export async function unmountModelSelect(): Promise<void> {
@@ -316,9 +349,20 @@ export function modelRows(within: ParentNode = document): HTMLButtonElement[] {
 export interface RenderOptions {
   state?: ModelDirectoryState
   contributions?: MenuContributions
-  select?: (selection: ModelSelection) => Promise<void>
+  select?: (selection: ModelSelection) => Promise<ModelSelection | undefined>
   locked?: boolean
   directory?: MemoryStore<ModelDirectoryState>
+  modelSections?: ModelSectionsRegistry
+  sessionId?: string
+}
+
+export function sectionsRegistry(): ModelSectionsRegistry {
+  return new ModelSectionsRegistry({
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  })
 }
 
 export async function renderSelect(options: RenderOptions = {}) {
@@ -327,19 +371,23 @@ export async function renderSelect(options: RenderOptions = {}) {
     options.select ??
       (async (selection: ModelSelection) => {
         store.set({ ...store.getSnapshot(), current: selection, pending: null, status: 'ready' })
+        return selection
       }),
   )
   const slots = menuSlots(options.contributions)
-  const mounted = await mountModelSelect({
+  const props = {
     locked: options.locked ?? false,
     available: true,
     directory: store,
+    sessionId: options.sessionId ?? 'session-1',
+    modelSections: options.modelSections ?? sectionsRegistry(),
     load: () => {},
     select,
     resolveText: String,
     renderSlot: slots.renderSlot,
-  })
-  return { ...mounted, store, select, calls: slots.calls }
+  }
+  const mounted = await mountModelSelect(props)
+  return { ...mounted, store, select, calls: slots.calls, props }
 }
 
 export function callsFor(calls: SlotCall[], name: string): SlotCall[] {

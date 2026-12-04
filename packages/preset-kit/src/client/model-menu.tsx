@@ -32,6 +32,7 @@ import {
   Tag,
 } from '@dsh-extensions/ui/host'
 import type { ModelDirectoryState } from './model-directory.js'
+import { useModelSections, type ModelSectionsRegistry } from './model-sections.js'
 
 /** Locale lookup of the `model` namespace. */
 export type ModelMenuTranslate = PropsLocale<'model'>['t']
@@ -57,6 +58,18 @@ type ModelMenuPane =
   | { readonly kind: 'effort' }
   | { readonly kind: 'detail'; readonly key: string; readonly title: string }
 
+interface ModelRow {
+  readonly group: ModelProviderGroup
+  readonly model: ModelCatalogModel
+  readonly providerLabel?: string
+}
+
+interface MenuBlock {
+  readonly key: string
+  readonly label: string
+  readonly rows: readonly ModelRow[]
+}
+
 /** Full props of the composer model menu. */
 export interface ModelMenuProps {
   anchor: RefObject<HTMLElement | null>
@@ -64,17 +77,24 @@ export interface ModelMenuProps {
   menuId: string
   menuRef: RefObject<HTMLDivElement>
   state: ModelDirectoryState
+  getState: () => ModelDirectoryState
+  sessionId: string
+  modelSections: ModelSectionsRegistry
   locked: boolean
+  select: (selection: ModelSelection) => Promise<ModelSelection | undefined>
   t: ModelMenuTranslate
   renderSlot: ModelSlotRender
   renderModelLabel: ModelLabelRenderer
   onDismiss: () => void
-  onSelect: (selection: ModelSelection) => void
 }
 
 const MENU_ROWS =
   'button[role="menuitem"]:not(:disabled), button[role="menuitemradio"]:not(:disabled), button[role="switch"]:not(:disabled)'
 const ROW_ROLES = new Set(['menuitem', 'menuitemradio', 'switch'])
+
+function modelRowKey(blockKey: string, row: ModelRow): string {
+  return JSON.stringify([blockKey, row.group.id, row.model.id])
+}
 
 /**
  * Report whether the primary pointer is coarse, where search keeps its soft keyboard down.
@@ -195,12 +215,32 @@ function focusPane(
     ;(target ?? card?.querySelector<HTMLElement>(MENU_ROWS) ?? card)?.focus()
     return
   }
+  if (pane.kind === 'effort' && previous.kind === 'model') {
+    focusValueInUse()
+    return
+  }
   if (previous.kind !== 'root') return
   if (pane.kind === 'model' && searchable && !coarsePointer()) {
     search?.focus()
     return
   }
   focusValueInUse()
+}
+
+/**
+ * Label rows whose display name repeats inside one section by their provider.
+ * @param rows - section rows in contribution order.
+ * @returns the rows with a provider label where the section alone cannot tell them apart.
+ */
+function disambiguateRows(
+  rows: readonly { group: ModelProviderGroup; model: ModelCatalogModel }[],
+): readonly ModelRow[] {
+  const counts = new Map<string, number>()
+  for (const row of rows) counts.set(row.model.name, (counts.get(row.model.name) ?? 0) + 1)
+  return rows.map((row) => ({
+    ...row,
+    ...(counts.get(row.model.name) === 1 ? {} : { providerLabel: row.group.name }),
+  }))
 }
 
 /**
@@ -213,21 +253,32 @@ export function ModelMenu({
   menuId,
   menuRef,
   state,
+  getState,
+  sessionId,
+  modelSections,
   locked,
+  select,
   t,
   renderSlot,
   renderModelLabel,
   onDismiss,
-  onSelect,
 }: ModelMenuProps) {
   const [pane, setPane] = useState<ModelMenuPane>({ kind: 'root' })
   const [query, setQuery] = useState('')
-  const [highlighted, setHighlighted] = useState<number | null>(null)
+  const [highlighted, setHighlighted] = useState<string | null>(null)
   const [slotError, setSlotError] = useState<string | null>(null)
   const previousPane = useRef<ModelMenuPane>({ kind: 'root' })
   const bodyRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const mounted = useRef(true)
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const busy = state.pending !== null
   const currentGroup = state.groups.find((group) => group.id === state.current?.provider)
@@ -259,40 +310,53 @@ export function ModelMenu({
     () => filterModelGroups(state.groups, showSearch ? query : ''),
     [state.groups, query, showSearch],
   )
-  const visibleModels = useMemo(
-    () => filteredGroups.flatMap((group) => group.models.map((model) => ({ group, model }))),
-    [filteredGroups],
+  const sections = useModelSections(modelSections, sessionId, state.groups)
+  const searchActive = showSearch && query.trim() !== ''
+  const blocks: readonly MenuBlock[] = [
+    ...(searchActive
+      ? []
+      : sections.map((section) => ({
+          key: `section:${section.id}`,
+          label: section.title,
+          rows: disambiguateRows(section.rows),
+        }))),
+    ...filteredGroups.map((group) => ({
+      key: `group:${group.id}`,
+      label: group.name,
+      rows: group.models.map((model) => ({ group, model })),
+    })),
+  ]
+  const rows = blocks.flatMap((block) =>
+    block.rows.map((row) => ({ ...row, key: modelRowKey(block.key, row) })),
   )
-  const groupOffsets = useMemo(() => {
-    const offsets = new Map<string, number>()
-    let offset = 0
-    for (const group of filteredGroups) {
-      offsets.set(group.id, offset)
-      offset += group.models.length
-    }
-    return offsets
-  }, [filteredGroups])
-  const currentIndex = visibleModels.findIndex(
-    (entry) =>
-      entry.group.id === state.current?.provider && entry.model.id === state.current?.model,
+  const rowOffsets = new Map<string, number>()
+  let rowOffset = 0
+  for (const block of blocks) {
+    rowOffsets.set(block.key, rowOffset)
+    rowOffset += block.rows.length
+  }
+  const currentIndex = rows.findIndex(
+    (row) => row.group.id === state.current?.provider && row.model.id === state.current?.model,
   )
-  const activeIndex =
-    visibleModels.length === 0
-      ? -1
-      : Math.min(highlighted ?? Math.max(0, currentIndex), visibleModels.length - 1)
+  let activeIndex = -1
+  if (highlighted !== null) activeIndex = rows.findIndex((row) => row.key === highlighted)
+  else if (rows.length > 0) activeIndex = searchActive ? 0 : Math.max(0, currentIndex)
   const modelsId = `${menuId}-models`
   const searching = pane.kind === 'model' && showSearch
+  const blocksKey = blocks
+    .map((block) => `${block.key}/${block.label}/${String(block.rows.length)}`)
+    .join('|')
 
   useEffect(() => {
     const body = bodyRef.current
-    if (body === null || pane.kind !== 'model' || filteredGroups.length === 0) return undefined
+    if (body === null || pane.kind !== 'model' || blocksKey === '') return undefined
     return observeStickyMenuGroups(body)
-  }, [pane, filteredGroups])
+  }, [pane, blocksKey])
 
   useEffect(() => {
-    if (pane.kind !== 'model' || activeIndex < 0) return
+    if (pane.kind !== 'model' || (highlighted === null && !searchActive) || activeIndex < 0) return
     optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' })
-  }, [pane, activeIndex])
+  }, [pane, highlighted, searchActive, activeIndex])
 
   useLayoutEffect(() => {
     const previous = previousPane.current
@@ -329,24 +393,44 @@ export function ModelMenu({
     setPane({ kind: 'detail', key: request.key, title: request.title })
   }
 
+  const settleModelSelection = (effective: ModelSelection | undefined): void => {
+    if (!mounted.current || effective === undefined) return
+    const groups = getState().groups
+    const group = groups.find((entry) => entry.id === effective.provider)
+    const model = group?.models.find((entry) => entry.id === effective.model)
+    if (model?.reasoning !== undefined && model.reasoning.efforts.length > 0) {
+      setQuery('')
+      setHighlighted(null)
+      setPane({ kind: 'effort' })
+      return
+    }
+    onDismiss()
+  }
+
   const chooseModel = (group: ModelProviderGroup, model: ModelCatalogModel): void => {
     if (locked || busy) return
     const sameRoute = state.current?.provider === group.id && state.current.model === model.id
     const effort = sameRoute ? effectiveEffort : model.reasoning?.defaultEffort
-    onSelect({
+    void select({
       provider: group.id,
       model: model.id,
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
-    })
+    }).then(settleModelSelection, () => {})
   }
 
   const chooseEffort = (effort: string | undefined): void => {
     if (locked || busy || state.current === null) return
-    onSelect({
+    void select({
       provider: state.current.provider,
       model: state.current.model,
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
-    })
+    }).then(
+      (effective) => {
+        if (mounted.current && effective !== undefined) onDismiss()
+        return undefined
+      },
+      () => {},
+    )
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -372,14 +456,20 @@ export function ModelMenu({
     if (searching && event.target instanceof HTMLInputElement) {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault()
-        if (busy || activeIndex < 0) return
+        if (busy || rows.length === 0) return
         const step = event.key === 'ArrowDown' ? 1 : -1
-        setHighlighted((activeIndex + step + visibleModels.length) % visibleModels.length)
+        const next =
+          activeIndex === -1
+            ? step > 0
+              ? 0
+              : rows.length - 1
+            : (activeIndex + step + rows.length) % rows.length
+        setHighlighted(rows[next]?.key ?? null)
         searchRef.current?.focus()
         return
       }
       if (event.key === 'Enter' || event.key === 'Tab') {
-        const target = visibleModels[activeIndex]
+        const target = rows[activeIndex]
         if (target === undefined) return
         event.preventDefault()
         chooseModel(target.group, target.model)
@@ -403,7 +493,12 @@ export function ModelMenu({
     }
   }
 
-  const owner = { locked: locked || busy, dismiss: onDismiss, reportFailure: setSlotError }
+  const owner = {
+    locked: locked || busy,
+    dismiss: onDismiss,
+    reportFailure: setSlotError,
+    inlineModelSections: true as const,
+  }
   const backLabel = t('menu.back', {
     pane:
       pane.kind === 'detail'
@@ -447,7 +542,7 @@ export function ModelMenu({
               readOnly={busy}
               onChange={(event) => {
                 setQuery(event.target.value)
-                setHighlighted(0)
+                setHighlighted(null)
               }}
             />
             {query === '' ? null : (
@@ -519,7 +614,7 @@ export function ModelMenu({
       ) : null}
 
       {pane.kind === 'model' ? (
-        filteredGroups.length > 0 ? (
+        blocks.length > 0 ? (
           <div
             ref={bodyRef}
             className="dsh-preset-model-body"
@@ -527,15 +622,15 @@ export function ModelMenu({
             id={modelsId}
             aria-label={t('menu.model')}
           >
-            {filteredGroups.map((group) => (
-              <MenuGroup key={group.id} label={group.name}>
-                {group.models.map((model, position) => {
-                  const index = (groupOffsets.get(group.id) ?? 0) + position
+            {blocks.map((block) => (
+              <MenuGroup key={block.key} label={block.label}>
+                {block.rows.map((row, position) => {
+                  const index = (rowOffsets.get(block.key) ?? 0) + position
                   const checked =
-                    state.current?.provider === group.id && state.current.model === model.id
+                    state.current?.provider === row.group.id && state.current.model === row.model.id
                   return (
                     <Choice
-                      key={model.id}
+                      key={modelRowKey(block.key, row)}
                       id={`${modelsId}-${String(index)}`}
                       rowRef={(node) => {
                         optionRefs.current[index] = node
@@ -543,18 +638,23 @@ export function ModelMenu({
                       checked={checked}
                       pending={
                         state.pending !== null &&
-                        state.pending.provider === group.id &&
-                        state.pending.model === model.id
+                        state.pending.provider === row.group.id &&
+                        state.pending.model === row.model.id
                       }
                       disabled={locked || busy}
                       highlighted={index === activeIndex}
                       tabIndex={showSearch ? -1 : 0}
-                      title={model.name}
+                      title={row.model.name}
+                      note={
+                        row.providerLabel === undefined ? undefined : (
+                          <Tag tone="quiet">{row.providerLabel}</Tag>
+                        )
+                      }
                       onSelect={() => {
-                        chooseModel(group, model)
+                        chooseModel(row.group, row.model)
                       }}
                     >
-                      {renderModelLabel(group, model, 'option', checked)}
+                      {renderModelLabel(row.group, row.model, 'option', checked)}
                     </Choice>
                   )
                 })}
@@ -625,6 +725,7 @@ function Choice({
   highlighted = false,
   tabIndex,
   title,
+  note,
   onSelect,
   children,
 }: {
@@ -636,6 +737,7 @@ function Choice({
   highlighted?: boolean | undefined
   tabIndex?: number | undefined
   title?: string | undefined
+  note?: ReactNode
   onSelect: () => void
   children: ReactNode
 }) {
@@ -654,6 +756,7 @@ function Choice({
       onClick={onSelect}
     >
       <span className="dsh-preset-model-choice-name">{children}</span>
+      {note}
       <span className="dsh-preset-model-choice-mark">
         {pending ? <StateDot state="ongoing" /> : checked ? <IconCheckOutlineRegular /> : null}
       </span>

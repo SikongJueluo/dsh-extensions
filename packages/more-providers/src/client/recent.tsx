@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { Button, Dialog, Root, Spinner, type DshClientContext } from '@dsh-extensions/ui'
+import { Button, Dialog, Root, Spinner } from '@dsh-extensions/ui'
 import {
   createRecentDialogController,
   type RecentDialogController,
@@ -14,6 +14,8 @@ import {
   type RecentSessionAccess,
 } from './recent-access'
 import { createRecentServices, type RecentServices } from './recent-services'
+import { createRecentModelSection } from './recent-section.js'
+import type { MoreProvidersClientContext } from './context.js'
 
 const LOCALE_NS = 'more-providers-recent-models'
 
@@ -69,6 +71,7 @@ interface RecentSharedProps {
 interface RecentMenuProps extends RecentSharedProps {
   sessionId: string
   locked: boolean
+  inlineModelSections?: boolean
   dismiss: () => void
   reportFailure: (message: string) => void
   access: RecentModelAccess
@@ -83,6 +86,11 @@ function errorText(error: unknown): string {
 }
 
 export function MenuRecentModels(props: RecentMenuProps) {
+  if (props.inlineModelSections === true) return null
+  return <MenuRecentEntry {...props} />
+}
+
+function MenuRecentEntry(props: RecentMenuProps) {
   const lease = useSyncExternalStore(
     props.access.subscribe,
     props.access.getSnapshot,
@@ -352,7 +360,7 @@ export function DialogRecentModels(props: RecentSharedProps) {
   )
 }
 
-export function registerRecentModels(ctx: DshClientContext): void {
+export function registerRecentModels(ctx: MoreProvidersClientContext): void {
   ctx.effect(
     () => ctx.locale.register(LOCALE_NS, { en, zh }),
     'more-providers: recent model locale',
@@ -382,6 +390,16 @@ export function registerRecentModels(ctx: DshClientContext): void {
     'more-providers: recent model access',
   )
   const t = ctx.locale.bind(LOCALE_NS)
+  const section = createRecentModelSection({
+    title: () => t('entry'),
+    refs: (signal) => services.refs(signal),
+    accessForSession,
+  })
+  ctx.inject(['modelSections'], (scope) => {
+    const modelSections = scope.modelSections
+    if (modelSections === undefined) return
+    scope.effect(() => modelSections.register(section), 'more-providers: recent model section')
+  })
 
   ctx.slots.inject('shell.overlay', () =>
     ctx.slots.register(

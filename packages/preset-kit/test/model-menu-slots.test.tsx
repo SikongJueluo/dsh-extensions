@@ -1,11 +1,16 @@
 // @vitest-environment jsdom
+import { act } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
-import type { ModelCatalogModel } from '@deepseek-ai/dsh-api-session-controller/types'
+import type {
+  ModelCatalogModel,
+  ModelSelection,
+} from '@deepseek-ai/dsh-api-session-controller/types'
 import {
   backings,
   button,
   callsFor,
   click,
+  deferred,
   directoryState,
   groupHeadings,
   menuSurface,
@@ -15,8 +20,11 @@ import {
   pressKey,
   providerGroup,
   renderSelect,
+  rerenderModelSelect,
   requireFound,
   searchBox,
+  sectionsRegistry,
+  settle,
   statusText,
   teamPane,
   teamToggle,
@@ -24,6 +32,7 @@ import {
   typeInto,
   unmountModelSelect,
   type OptionsOwner,
+  type RenderOptions,
 } from './model-menu-fixtures.js'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
@@ -56,8 +65,11 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-async function openModelPane(status: ReturnType<typeof directoryState>) {
-  const mounted = await renderSelect({ state: status })
+async function openModelPane(
+  status: ReturnType<typeof directoryState>,
+  options: Partial<RenderOptions> = {},
+) {
+  const mounted = await renderSelect({ state: status, ...options })
   await click(trigger(mounted.toolbar))
   await click(button('Model', mounted.overlaySeat))
   return mounted
@@ -79,7 +91,7 @@ it('mounts the three child seats only where the contract places them', async () 
   expect(overlay.contains(contribution)).toBe(true)
   expect(contribution.closest('.dshx-root')).toBeNull()
   const owner = callsFor(calls, 'conversation.input.model.options').at(-1)?.owner as OptionsOwner
-  expect(owner).toMatchObject({ locked: false })
+  expect(owner).toMatchObject({ locked: false, inlineModelSections: true })
   expect([owner.dismiss, owner.reportFailure, owner.openPane].map((verb) => typeof verb)).toEqual([
     'function',
     'function',
@@ -351,6 +363,56 @@ it('moves the highlight with the arrow keys and submits it with Enter', async ()
   expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('false')
 })
 
+it('keeps the top of the list on open and scrolls only to the keyboard highlight', async () => {
+  const scrolled: Element[] = []
+  Element.prototype.scrollIntoView = function (this: Element) {
+    scrolled.push(this)
+  }
+  try {
+    const { overlaySeat } = await openModelPane(catalog(), {
+      modelSections: recentSection([{ provider: 'deepseek', model: 'flash' }]),
+    })
+    await settle()
+    expect(scrolled).toHaveLength(0)
+    const search = requireFound(searchBox(overlaySeat), 'the search box')
+    await pressKey(search, 'ArrowDown')
+    expect(scrolled).toHaveLength(1)
+    expect(scrolled[0]).toBe(modelRows(overlaySeat)[1])
+  } finally {
+    Element.prototype.scrollIntoView = () => {}
+  }
+})
+
+it('keeps the keyboard target when a section loads above it', async () => {
+  const history = deferred<readonly { provider: string; model: string }[]>()
+  const modelSections = sectionsRegistry()
+  modelSections.register({ id: 'recent', title: 'Recently used', load: () => history.promise })
+  const { overlaySeat, select } = await openModelPane(catalog(), { modelSections })
+  const search = requireFound(searchBox(overlaySeat), 'the search box')
+  await pressKey(search, 'ArrowDown')
+  const chatRow = button('DeepSeek Chat', overlaySeat)
+  expect(search.getAttribute('aria-activedescendant')).toBe(chatRow.id)
+
+  await act(async () => history.resolve([{ provider: 'anthropic', model: 'sonnet' }]))
+  expect(search.getAttribute('aria-activedescendant')).toBe(chatRow.id)
+  await pressKey(search, 'Enter')
+  expect(select).toHaveBeenLastCalledWith({ provider: 'deepseek', model: 'chat' })
+})
+
+it('opens the effort page when Enter submits a search result with adjustable efforts', async () => {
+  const { toolbar, overlaySeat, select } = await openModelPane(catalog())
+  const search = requireFound(searchBox(overlaySeat), 'the search box')
+  await typeInto(search, 'flash')
+  await pressKey(search, 'Enter')
+  expect(select).toHaveBeenLastCalledWith({
+    provider: 'deepseek',
+    model: 'flash',
+    reasoningEffort: 'high',
+  })
+  expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('true')
+  expect(button('High', overlaySeat).getAttribute('aria-checked')).toBe('true')
+})
+
 it('clears a non-empty query before returning to the root pane', async () => {
   const { toolbar, overlaySeat } = await openModelPane(catalog())
   const search = requireFound(searchBox(overlaySeat), 'the search box')
@@ -386,4 +448,135 @@ it('keeps an empty catalog on the root pane and reports it in the model pane', a
   expect(button('Back · Model', overlaySeat).textContent).toBe('Back · Model')
   expect(searchBox(overlaySeat)).toBeNull()
   expect(statusText(overlaySeat)).toBe('No models available.')
+})
+
+const sharedA: ModelCatalogModel = { id: 'shared-model', name: 'Shared Model' }
+const sharedB: ModelCatalogModel = { id: 'shared-model', name: 'Shared Model' }
+const fixed: ModelCatalogModel = { id: 'fixed', name: 'Fixed Effort', reasoning: { efforts: [] } }
+const providerA = providerGroup('provider-a', 'Provider A', [sharedA])
+const providerB = providerGroup('provider-b', 'Provider B', [sharedB, fixed])
+
+function recentSection(refs: readonly { provider: string; model: string }[]) {
+  const modelSections = sectionsRegistry()
+  modelSections.register({ id: 'recent', title: 'Recently used', load: async () => refs })
+  return modelSections
+}
+
+it('renders contributed sections ahead of the provider groups with their own targets', async () => {
+  const { toolbar, overlaySeat } = await renderSelect({
+    state: directoryState([providerA, providerB], {
+      current: { provider: 'provider-a', model: 'shared-model' },
+    }),
+    modelSections: recentSection([
+      { provider: 'provider-b', model: 'shared-model' },
+      { provider: 'provider-a', model: 'shared-model' },
+    ]),
+  })
+  await click(trigger(toolbar))
+  await click(button('Model', overlaySeat))
+  await settle()
+
+  expect(groupHeadings(overlaySeat)).toEqual(['Recently used', 'Provider A', 'Provider B'])
+  const rows = modelRows(overlaySeat)
+  expect(rows.map((row) => row.textContent)).toEqual([
+    'Shared ModelProvider B',
+    'Shared ModelProvider A',
+    'Shared Model',
+    'Shared Model',
+    'Fixed Effort',
+  ])
+  expect(rows.map((row) => row.getAttribute('aria-checked'))).toEqual([
+    'false',
+    'true',
+    'true',
+    'false',
+    'false',
+  ])
+})
+
+it('drops section rows whose provider the session cannot select', async () => {
+  const { overlaySeat } = await openModelPane(directoryState([providerA]), {
+    modelSections: recentSection([
+      { provider: 'provider-b', model: 'shared-model' },
+      { provider: 'provider-a', model: 'shared-model' },
+    ]),
+  })
+  await settle()
+  expect(groupHeadings(overlaySeat)).toEqual(['Recently used', 'Provider A'])
+  expect(modelRows(overlaySeat).map((row) => row.textContent)).toEqual([
+    'Shared Model',
+    'Shared Model',
+  ])
+})
+
+it('keeps sections out of filtered results and searches the catalog once', async () => {
+  const { overlaySeat } = await openModelPane(catalog(), {
+    modelSections: recentSection([{ provider: 'deepseek', model: 'flash' }]),
+  })
+  await settle()
+  expect(groupHeadings(overlaySeat)).toEqual(['Recently used', 'DeepSeek', 'Anthropic'])
+
+  const search = requireFound(searchBox(overlaySeat), 'the search box')
+  await typeInto(search, 'flash')
+  expect(groupHeadings(overlaySeat)).toEqual(['DeepSeek'])
+  expect(modelRows(overlaySeat).map((row) => row.textContent)).toEqual(['DeepSeek Flash'])
+})
+
+it('opens the effort page after a section row selects a model with adjustable efforts', async () => {
+  const { toolbar, overlaySeat, select } = await openModelPane(
+    directoryState([deepseek, anthropic], { current: { provider: 'deepseek', model: 'chat' } }),
+    { modelSections: recentSection([{ provider: 'deepseek', model: 'flash' }]) },
+  )
+  await settle()
+  await click(modelRows(overlaySeat)[0] as HTMLButtonElement)
+
+  expect(select).toHaveBeenLastCalledWith({
+    provider: 'deepseek',
+    model: 'flash',
+    reasoningEffort: 'high',
+  })
+  expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('true')
+  expect(menuSurface(overlaySeat).getAttribute('role')).toBe('menu')
+  expect(button('High', overlaySeat).getAttribute('aria-checked')).toBe('true')
+  expect(document.activeElement).toBe(button('High', overlaySeat))
+})
+
+it('closes the menu when the selected section row offers no adjustable effort', async () => {
+  const { toolbar, overlaySeat, select } = await openModelPane(
+    directoryState([providerA, providerB]),
+    {
+      modelSections: recentSection([{ provider: 'provider-b', model: 'fixed' }]),
+    },
+  )
+  await settle()
+  await click(modelRows(overlaySeat)[0] as HTMLButtonElement)
+  expect(select).toHaveBeenLastCalledWith({ provider: 'provider-b', model: 'fixed' })
+  expect(trigger(toolbar).getAttribute('aria-expanded')).toBe('false')
+})
+
+it('remounts the menu on a session switch so a pending selection cannot page it', async () => {
+  const selection = deferred<ModelSelection | undefined>()
+  const store = memoryStore(directoryState([deepseek]))
+  const mounted = await renderSelect({
+    directory: store,
+    select: async () => {
+      store.set({
+        ...store.getSnapshot(),
+        status: 'selecting',
+        pending: { provider: 'deepseek', model: 'chat' },
+      })
+      return selection.promise
+    },
+  })
+  const seat = trigger(mounted.toolbar)
+  await click(seat)
+  await click(button('Model', mounted.overlaySeat))
+  await click(button('DeepSeek Chat', mounted.overlaySeat))
+  expect(seat.getAttribute('aria-busy')).toBe('true')
+
+  await rerenderModelSelect({ ...mounted.props, sessionId: 'session-2' })
+  await act(async () => selection.resolve({ provider: 'deepseek', model: 'flash' }))
+  await settle()
+  expect(seat.getAttribute('aria-expanded')).toBe('true')
+  expect(menuSurface(mounted.overlaySeat).getAttribute('role')).toBe('menu')
 })

@@ -18,6 +18,7 @@ import { ModelDirectoryResolver } from './model-directory.js'
 import type { ModelDirectoryState } from './model-directory.js'
 import { en, zh, type ModelKey } from './locales.js'
 import { createOverlayTarget } from './overlay-target.js'
+import { ModelSectionsRegistry } from './model-sections.js'
 import './styles.css'
 
 const NS = 'model'
@@ -62,6 +63,8 @@ export function apply(ctx: Context & DshClientContext): void {
   }, 'dsh-preset-kit: model selection locale')
   const t = ctx.locale.bind(NS)
   ctx.plugin(ModelDirectoryResolver)
+  const modelSections = new ModelSectionsRegistry(ctx.logger('dsh-preset-kit'))
+  ctx.provide('modelSections', modelSections)
   const overlay = createOverlayTarget()
   ctx.slots.inject('shell.overlay', () =>
     ctx.slots.register(
@@ -148,6 +151,8 @@ export function apply(ctx: Context & DshClientContext): void {
       },
       inject: (sessionId) => ({
         overlayTarget: overlay.store,
+        sessionId,
+        modelSections,
         available: scope.sessions.subagentAddress(sessionId) === undefined,
         directory: scope.modelDirectories.directoryFor(sessionId).store,
         load: () => {
@@ -161,7 +166,8 @@ export function apply(ctx: Context & DshClientContext): void {
               })
             })
         },
-        select: (selection) => scope.modelDirectories.directoryFor(sessionId).select(selection),
+        select: (selection) =>
+          scope.modelDirectories.directoryFor(sessionId).selectEffective(selection),
         resolveText: (value) => ctx.locale.resolveText(value),
       }),
     }

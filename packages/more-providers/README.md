@@ -335,7 +335,7 @@ providers:
 
 ### 最近使用的模型（Recent）
 
-输入框模型根菜单中的 **Recent** 打开独立选择列表，不注册虚假的 provider，也不改变真实请求路由。
+在 preset-kit 选择器中，「最近使用」位于模型列表顶部。原版选择器从模型根菜单的 **Recent models** 打开独立列表。
 
 - 每个 DSH profile 在宿主本机保留最近 **5 个不同的 provider/model**，按最近请求时间排序。
   同一 profile 的会话与连接设备共享，其他 profile 独立。

@@ -86,6 +86,7 @@
     "@dsh-extensions/config": "workspace:*",
     "@deepseek-ai/dsh-home-paths": "catalog:",
     "@dsh-extensions/ui": "workspace:*",
+    "dsh-preset-kit": "workspace:*",
     "@tailwindcss/vite": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",

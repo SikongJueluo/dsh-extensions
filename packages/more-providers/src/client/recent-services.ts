@@ -6,6 +6,8 @@ import {
   parseRecentModelRecords,
   selectionForRecentModel,
   type RecentModelChoice,
+  type RecentModelRecord,
+  type RecentModelRef,
 } from './recent-models.js'
 
 const RECENT_URL = '/dsh-more-providers/recent-models'
@@ -31,6 +33,7 @@ export interface RecentModelDirectoryAccess {
 
 export interface RecentServices {
   load(sessionId: string, signal: AbortSignal): Promise<RecentModelChoice[]>
+  refs(signal: AbortSignal): Promise<readonly RecentModelRef[]>
   select(
     sessionId: string,
     model: RecentModelChoice,
@@ -45,6 +48,19 @@ function isRecentSessionRemote(value: unknown): value is RecentSessionRemote {
     typeof value.modelCatalog === 'function' &&
     typeof value.selectModel === 'function'
   )
+}
+
+async function fetchRecords(signal: AbortSignal): Promise<RecentModelRecord[]> {
+  signal.throwIfAborted()
+  const response = await fetch(RECENT_URL, {
+    headers: { accept: 'application/json' },
+    cache: 'no-store',
+    signal,
+  })
+  if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+  const records: unknown = await response.json()
+  signal.throwIfAborted()
+  return parseRecentModelRecords(records)
 }
 
 export function createRecentServices(
@@ -64,16 +80,7 @@ export function createRecentServices(
   }
   const load = async (sessionId: string, signal: AbortSignal): Promise<RecentModelChoice[]> => {
     const groups = await catalog(signal)
-    signal.throwIfAborted()
-    const response = await fetch(RECENT_URL, {
-      headers: { accept: 'application/json' },
-      cache: 'no-store',
-      signal,
-    })
-    if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-    const records: unknown = await response.json()
-    signal.throwIfAborted()
-    const recent = availableRecentModels(parseRecentModelRecords(records), groups)
+    const recent = availableRecentModels(await fetchRecords(signal), groups)
     const directory = directoryForSession?.(sessionId)
     if (directory === undefined) return recent
     const { groups: visibleGroups } = await directory.load()
@@ -83,6 +90,8 @@ export function createRecentServices(
   }
   return {
     load,
+    refs: async (signal) =>
+      (await fetchRecords(signal)).map(({ provider, model }) => ({ provider, model })),
     async select(sessionId, model, unavailableMessage, signal) {
       const groups = await catalog(signal)
       signal.throwIfAborted()

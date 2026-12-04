@@ -205,7 +205,11 @@ function createContext(registrations, cleanups) {
     remote: createRemote(),
   }
 
-  context.inject = (_deps, callback) => callback(context)
+  context.provide = context.reflect.provide
+  context.inject = (deps, callback) => {
+    if (deps.includes('modelSections') && context.modelSections === undefined) return
+    return callback(context)
+  }
   return context
 }
 
