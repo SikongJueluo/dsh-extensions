@@ -10,21 +10,13 @@ dsh-extensions —— out-of-tree DeepSeek Harness 插件 bundle 集。每个 `p
 pnpm install        # 各包 prepare 自动完成首次构建
 pnpm build          # 宿主 tsdown → lib/index.js；客户端 Vite → lib/client.js
 pnpm typecheck      # 各包 tsc --noEmit（含 src/client 的 DOM/JSX 检查）
-pnpm lint           # oxlint + oxlint-tsgolint（.oxlintrc.json）
-pnpm lint:fix       # 同上，自动修可修的；修完必须复跑 typecheck/build
-pnpm format         # oxfmt 全仓改写（.oxfmtrc.json）
-pnpm format:check   # 只检查
-pnpm fallow         # fallow dead-code：死代码、依赖卫生、循环依赖（阻塞）
-pnpm fallow:health  # 复杂度报告（不阻塞）
-pnpm fallow:dupes   # 重复度报告（不阻塞）
-pnpm check:comments # 源码注释的解析式静态检查
-pnpm test:comments  # 注释检查器回归测试
-pnpm check:quality  # 全部门禁：format → comments → comment-tests → lint → suppressions → fallow → typecheck → build → test → smoke → client → pack → storybook
-pnpm check          # 旧聚合：typecheck + build + client 产物检查（保留但不含新门禁）
-pnpm check:smoke    # 跑 11 个可无人值守的 smoke；1 个需真实凭据的显式排除并打印理由
-pnpm check:client   # 校验 packages/*/lib/client.js：DSH factory 包装、注册 id、外部请求、内联样式、apply/render
+pnpm check          # 旧聚合：typecheck + build + client 产物检查
+pnpm check:quality  # 全部门禁
+pnpm check:smoke    # 可无人值守的 smoke（数量与被排除项由脚本打印）
 pnpm clean
 ```
+
+其余脚本（lint / format / fallow / comments / client / pack / storybook 等）及其参数以 `package.json` 的 `scripts` 为准，本文件不再重复维护。
 
 质量门禁的职责划分、类型感知覆盖方式与已批准的例外清单一律以
 [docs/decisions/quality-gates.md](docs/decisions/quality-gates.md) 为准；**降级任何规则、扩大 ignore、加内联豁免
@@ -60,6 +52,8 @@ dsh --profile <profile> --dump-config   # 应出现 "# == dsh-<name>" 层
 ## 宿主边界（dsh 归 nix 管）
 
 dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时配置）由用户的 nix configuration 声明式管理。宿主侧的行为问题（沙箱、profile 组合、全局 patch……）一律产出计划文档交用户落进 flake（例：[docs/plans/dsh-sandbox-ssh-fix.md](docs/plans/dsh-sandbox-ssh-fix.md)），不改 `~/.dsh`、不为此申请提权；上面安装循环里的 `dsh plugin add` 等命令也由用户执行，agent 负责构建 bundle 并给出命令。
+
+需要真实宿主加载新构建的验收（M1 类）之前，先按 [docs/decisions/host-restart-acceptance.md](docs/decisions/host-restart-acceptance.md) 确认重启由谁做、怎么确认加载的是新构建；端口有响应不能当作已重启的证据。
 
 ## 关键概念
 
