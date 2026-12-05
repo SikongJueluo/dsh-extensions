@@ -211,7 +211,7 @@ ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
   2. 用完整 session ID 派评审漏掉自审提醒 → `findReviewTarget` 同时匹配 `row.path` 与 `row.id`；单测 + smoke。
   - 两处都用反向变异验证过：回退守卫或 ID 匹配，smoke 恰好 4 条 FAIL。
 - **Carried（留给后续）**：
-  - M1 抓到的空闲成员状态缺陷（转下个 loop）。
+  - M1 抓到的空闲成员状态缺陷（已立为 loop 4：`4-idle-member-state.md`）。
   - 6 名上限按 catalog 顺序截断，被藏的成员没有提示；本轮判断够用，不改。
   - loop 2 的两条旧债仍在：快照记录积压无上限、契约「每 turn 首次写」措辞未改准。
   - `pnpm lint` 曾出现的 JSON EOF 根因未定位；当前 `pnpm lint` 与 CI 入口都通过。
