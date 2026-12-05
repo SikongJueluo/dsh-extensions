@@ -11,6 +11,7 @@ import type {
 } from '@deepseek-ai/dsh-subagent'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import { registerRosterListeners } from './roster-context.js'
 import {
   ConfigError,
   registerConfig,
@@ -20,7 +21,15 @@ import {
 } from '@dsh-extensions/config'
 
 export const name = 'dsh-crew'
-export const inject = ['tools', 'subagents', 'llm', 'systemPrompt']
+export const inject = [
+  'tools',
+  'subagents',
+  'llm',
+  'systemPrompt',
+  'agents',
+  'workingDirectory',
+  'tokenMeter',
+]
 
 const PACKAGE_NAME = 'dsh-crew'
 const CONFIG_FILE_NAME = 'crew.yaml'
@@ -605,6 +614,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     lastValid = state.value !== undefined
   })
   await store.ready
+
+  registerRosterListeners(ctx, log)
 
   let mounted: (() => void)[] | undefined
   const mount = (subagentProvider: SubagentProvider) => {
