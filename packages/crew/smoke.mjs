@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { resolveChildAgentOptions } from '@deepseek-ai/dsh-subagent'
 import {
   apply,
@@ -341,7 +342,56 @@ const directory = await mkdtemp(join(tmpdir(), 'dsh-crew-smoke-'))
 const configPath = join(directory, 'crew.yaml')
 await writeFile(configPath, VALID)
 
-function makeApplyCtx({ activate, plan, fillDefault = true, llm } = {}) {
+function makeRosterFixture() {
+  const rootCwd = '/repo'
+  const rootId = SessionId('root-session')
+  const reviewerId = SessionId('session-reviewer')
+  const root = { id: rootId, session: Session.create(rootId), status: 'idle' }
+  const reviewer = { id: reviewerId, session: Session.create(reviewerId), status: 'inactive' }
+  const calls = { listDescendants: 0 }
+  const errorsBySource = { listDescendants: undefined }
+  const rows = [
+    {
+      kind: 'child',
+      id: reviewer.id,
+      parentId: root.id,
+      depth: 1,
+      path: 'reviewer',
+      name: 'reviewer',
+      label: 'task reviewer',
+      activity: 'inactive',
+      mode: 'continuable',
+      hasChildren: false,
+    },
+  ]
+  return {
+    root,
+    reviewer,
+    rows,
+    calls,
+    errorsBySource,
+    rootOf: () => root,
+    listDescendants: async () => {
+      calls.listDescendants += 1
+      if (errorsBySource.listDescendants !== undefined) throw errorsBySource.listDescendants
+      return rows
+    },
+    agents: new Map([[reviewer.id, reviewer]]),
+    cwd: new Map([
+      [root.id, rootCwd],
+      [reviewer.id, join(rootCwd, '.agents', 'workspaces', 'w2')],
+    ]),
+    pressure: new Map(),
+  }
+}
+
+function makeApplyCtx({
+  activate,
+  plan,
+  fillDefault = true,
+  llm,
+  roster = makeRosterFixture(),
+} = {}) {
   const registered = new Map()
   const warnings = []
   const infos = []
@@ -406,9 +456,20 @@ function makeApplyCtx({ activate, plan, fillDefault = true, llm } = {}) {
       },
       get: (toolName) => registered.get(toolName),
     },
+    agents: {
+      get: (id) => roster.agents.get(id),
+    },
+    workingDirectory: {
+      get: (session) => roster.cwd.get(session.id),
+    },
+    tokenMeter: {
+      contextPressure: (session) => roster.pressure.get(session.id) ?? {},
+    },
     subagents: {
       getProvider: (providerName) => (providerName === 'spawn' ? provider : undefined),
       resolveMaxDepth: () => undefined,
+      rootOf: roster.rootOf,
+      listDescendants: roster.listDescendants,
       startActivation: async (spec) => {
         starts.push(spec)
         const childId = spec.childId ?? `child-${starts.length}`
@@ -454,6 +515,22 @@ function makeApplyCtx({ activate, plan, fillDefault = true, llm } = {}) {
     effects,
     routes,
     listeners,
+    roster,
+    emitWaterfall: (event, args, next) => {
+      const chain = [...(listeners.get(event) ?? [])]
+      const dispatch = () => {
+        const listener = chain.shift()
+        if (listener === undefined) return next()
+        let called = false
+        const step = () => {
+          if (called) throw new Error('next() called multiple times')
+          called = true
+          return dispatch()
+        }
+        return listener(...args, step)
+      }
+      return dispatch()
+    },
     section: () => section,
   }
 }
@@ -834,6 +911,124 @@ async function executeTool(tool, args) {
     error instanceof Error && error.message.includes('changed while preparing'),
   )
   check('no child was started for the rejected delegation', app.starts.length === 0)
+}
+
+function rosterStep(app, { step, messages }, next) {
+  const payload = {
+    agent: app.roster.root,
+    turn: 1,
+    step,
+    messages,
+    signal: new AbortController().signal,
+    modelSelection: {},
+  }
+  return app.emitWaterfall('agent/pre-step', [payload], next)
+}
+
+function rosterToolCall(app, toolName, args, result) {
+  const exec = {
+    name: toolName,
+    arguments: args,
+    agent: app.roster.root,
+    signal: new AbortController().signal,
+  }
+  return app.emitWaterfall('tools/post-execute', [exec, result], () => ({ kind: 'accept' }))
+}
+
+async function startRosterApp(options = {}) {
+  const app = makeApplyCtx(options)
+  await apply(app.ctx, { provider: 'spawn', configFile: configPath })
+  return app
+}
+
+{
+  const app = await startRosterApp()
+  const empty = { kind: 'enter', messages: [] }
+  const firstStep = await rosterStep(app, { step: 1, messages: [] }, () => empty)
+  check('a first-step empty admission is returned untouched', firstStep === empty)
+  check('a skipped first step reads no descendants', app.roster.calls.listDescendants === 0)
+
+  const continuation = await rosterStep(app, { step: 2, messages: [] }, () => ({
+    kind: 'enter',
+    messages: [],
+  }))
+  check(
+    'an input-free continuation step still receives the roster',
+    continuation.messages.length === 1 && continuation.messages.at(-1).source.kind === 'roster',
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const value = { ok: true }
+  const content = [{ type: 'text', text: 'native' }]
+  const review = { message: '请 review w2@ 的并发部分' }
+  const byName = await rosterToolCall(
+    app,
+    'send_message',
+    { agent: 'reviewer', ...review },
+    { isError: false, value, content },
+  )
+  check(
+    'a member name recipient adds exactly one self-review reminder',
+    byName.additionalContexts?.length === 1 &&
+      byName.additionalContexts[0].source.kind === 'roster' &&
+      byName.additionalContexts[0].content[0].text.includes('自审'),
+  )
+
+  const byId = await rosterToolCall(
+    app,
+    'send_message',
+    { agent: app.roster.reviewer.id, ...review },
+    { isError: false, value, content },
+  )
+  check(
+    'a full session id recipient adds exactly one self-review reminder',
+    byId.additionalContexts?.length === 1 &&
+      byId.additionalContexts[0].source.kind === 'roster' &&
+      byId.additionalContexts[0].content[0].text.includes('自审'),
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const value = [{ name: 'reviewer', status: 'inactive' }]
+  const content = [{ type: 'text', text: 'native list' }]
+  const result = { isError: false, value, content }
+  const decided = await rosterToolCall(app, 'list_agents', {}, result)
+  check(
+    'list_agents shows the roster text instead of the native list',
+    decided.content[0].text.startsWith('[Team |') && decided.content[0].text.includes('ws: w2'),
+  )
+  check(
+    'list_agents keeps the native value and content untouched',
+    decided.value === undefined && result.value === value && result.content === content,
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const before = app.warnings.length
+  app.roster.errorsBySource.listDescendants = new Error('descendants down')
+  const empty = { kind: 'enter', messages: [] }
+  const step = await rosterStep(app, { step: 2, messages: [] }, () => empty)
+  check('a failing descendant read leaves the pre-step decision untouched', step === empty)
+
+  const accepted = { kind: 'accept' }
+  const exec = {
+    name: 'list_agents',
+    arguments: {},
+    agent: app.roster.root,
+    signal: new AbortController().signal,
+  }
+  const result = { isError: false, value: undefined, content: [] }
+  const decided = await app.emitWaterfall('tools/post-execute', [exec, result], () => accepted)
+  check('a failing descendant read leaves the tool result untouched', decided === accepted)
+  check(
+    'each roster failure is logged as a warning',
+    app.warnings.length === before + 2 &&
+      app.warnings.at(-1).includes('team roster post-execute skipped'),
+  )
 }
 
 await rm(directory, { recursive: true, force: true })
