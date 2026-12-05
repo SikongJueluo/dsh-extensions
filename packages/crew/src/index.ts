@@ -26,9 +26,9 @@ export const inject = [
   'subagents',
   'llm',
   'systemPrompt',
-  'agents',
   'workingDirectory',
   'tokenMeter',
+  'sessionQuery',
 ]
 
 const PACKAGE_NAME = 'dsh-crew'

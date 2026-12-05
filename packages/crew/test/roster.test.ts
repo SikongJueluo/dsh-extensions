@@ -3,14 +3,16 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerRosterListeners } from '../src/roster-context.js'
-import type { MemberRow } from '../src/roster.js'
+import type { MemberRow, MemberState } from '../src/roster.js'
 
 const ROOT = '/repo'
 const W2 = `${ROOT}/.agents/workspaces/w2`
+const AUTHOR = SessionId('session-author')
+const REVIEWER = SessionId('session-reviewer')
 const NATIVE_CONTENT = [{ type: 'text' as const, text: 'native result' }]
 const NATIVE_VALUE = { messageId: 'message-1' }
 const EXISTING = createUserMessage({
@@ -19,7 +21,7 @@ const EXISTING = createUserMessage({
 })
 const REVIEW = { agent: 'author', message: '请 review w2@ 的并发部分' }
 
-function member(name: string): MemberRow {
+function member(name: string, activity: 'running' | 'inactive' = 'inactive'): MemberRow {
   return {
     kind: 'child',
     id: SessionId(`session-${name}`),
@@ -28,7 +30,7 @@ function member(name: string): MemberRow {
     path: name,
     name,
     label: `task ${name}`,
-    activity: 'inactive',
+    activity,
     mode: 'continuable',
     hasChildren: false,
   }
@@ -62,39 +64,45 @@ function live(ctx: Context, id: SessionId, status: Agent['status'] = 'idle'): Ag
   }
 }
 
-function fixture(entries: SubagentDescendantListEntry[] = [member('author')], install = true) {
+function fixture(
+  entries: SubagentDescendantListEntry[] = [member('author', 'running')],
+  install = true,
+) {
   const ctx = new Context()
   const lead = live(ctx, SessionId('lead'))
-  const author = live(ctx, SessionId('session-author'), 'running')
-  const registered = new Map([[author.id, author]])
+  const author = live(ctx, AUTHOR, 'running')
   const cwd = new Map([
     [lead.id, ROOT],
-    [author.id, W2],
+    [AUTHOR, W2],
   ])
+  const pressure = new Map<SessionId, { pressureTokens?: number; contextWindow?: number }>()
   const rootOf = vi.fn(() => lead)
   const listDescendants = vi.fn(() => Promise.resolve(entries))
-  const getAgent = vi.fn((id: SessionId) => registered.get(id))
   const getCwd = vi.fn((session: Session) => cwd.get(session.id))
   const contextPressure = vi.fn(
-    (_session: Session): { pressureTokens?: number; contextWindow?: number } => ({}),
+    (session: Session): { pressureTokens?: number; contextWindow?: number } =>
+      pressure.get(session.id) ?? {},
+  )
+  const inspectSession = vi.fn((id: SessionId, read: (session: Session) => MemberState) =>
+    Promise.resolve(read(Session.create(id))),
   )
   const warn = vi.fn<(...args: unknown[]) => void>()
   ctx.provide('subagents', { rootOf, listDescendants })
-  ctx.provide('agents', { get: getAgent })
   ctx.provide('workingDirectory', { get: getCwd })
   ctx.provide('tokenMeter', { contextPressure })
+  ctx.provide('sessionQuery', { inspectSession })
   ctx.provide('tools', { executable: () => undefined, checkGuards: () => undefined })
   if (install) registerRosterListeners(ctx, { warn })
   return {
     ctx,
     lead,
     author,
-    registered,
     cwd,
+    pressure,
     listDescendants,
-    getAgent,
     getCwd,
     contextPressure,
+    inspectSession,
     warn,
   }
 }
@@ -124,6 +132,11 @@ function step(
 
 function textOf(message: UserMessage | undefined): string | undefined {
   const block = message?.content[0]
+  return block?.type === 'text' ? block.text : undefined
+}
+
+function resultText(result: ToolExecutionResult): string | undefined {
+  const block = result.content?.[0]
   return block?.type === 'text' ? block.text : undefined
 }
 
@@ -185,7 +198,7 @@ afterEach(() => {
 describe('roster text', () => {
   it('R1 filters membership and counts active continuable agents', async () => {
     const host = fixture([
-      member('author'),
+      member('author', 'running'),
       member('reviewer'),
       { ...member('lead'), id: SessionId('lead') },
       { ...member('once'), mode: 'one-shot' },
@@ -205,15 +218,12 @@ describe('roster text', () => {
         '- reviewer (task reviewer) | inactive | ctx: —',
       ].join('\n'),
     )
-    expect(host.getAgent.mock.calls.map(([id]) => id)).toEqual([
-      'session-author',
-      'session-reviewer',
-    ])
+    expect(host.inspectSession.mock.calls.map(([id]) => id)).toEqual([AUTHOR, REVIEWER])
   })
 
   it('R2 rounds occupancy and omits a warning below 50%', async () => {
     const host = fixture()
-    host.contextPressure.mockReturnValue({ pressureTokens: 73400, contextWindow: 262144 })
+    host.pressure.set(AUTHOR, { pressureTokens: 73400, contextWindow: 262144 })
     const text = await push(host)
     expect(text).toContain('ctx: 28% |')
     expect(text).not.toContain('换人区间')
@@ -221,11 +231,8 @@ describe('roster text', () => {
 
   it('R3 shows warning marks and names only the most pressured member', async () => {
     const host = fixture([member('author'), member('reviewer')])
-    const reviewer = live(host.ctx, SessionId('session-reviewer'))
-    host.registered.set(reviewer.id, reviewer)
-    host.contextPressure
-      .mockReturnValueOnce({ pressureTokens: 50, contextWindow: 100 })
-      .mockReturnValueOnce({ pressureTokens: 159908, contextWindow: 262144 })
+    host.pressure.set(AUTHOR, { pressureTokens: 50, contextWindow: 100 })
+    host.pressure.set(REVIEWER, { pressureTokens: 159908, contextWindow: 262144 })
     const text = await push(host)
     expect(text).toContain('ctx: 50% !')
     expect(text).toContain('ctx: 61% !')
@@ -238,7 +245,7 @@ describe('roster text', () => {
     'R4 has unknown pressure without both inputs: %j',
     async (pressure) => {
       const host = fixture()
-      host.contextPressure.mockReturnValue(pressure)
+      host.pressure.set(AUTHOR, pressure)
       expect(await push(host)).toContain('ctx: —')
     },
   )
@@ -354,7 +361,7 @@ describe('pre-step admission', () => {
     const host = fixture()
     vi.setSystemTime(0)
     expect(await push(host)).toContain('1 running')
-    host.registered.set(host.author.id, live(host.ctx, host.author.id))
+    host.listDescendants.mockResolvedValue([member('author')])
     expect(await push(host)).toBeUndefined()
   })
 
@@ -451,7 +458,7 @@ describe('post-execute materialization', () => {
     },
   )
 
-  it.each(['listDescendants', 'getAgent', 'getCwd', 'contextPressure'] as const)(
+  it.each(['listDescendants', 'getCwd'] as const)(
     'R20 degrades all three surfaces when %s throws',
     async (method) => {
       const host = fixture()
@@ -468,4 +475,145 @@ describe('post-execute materialization', () => {
       expect(host.warn).toHaveBeenCalledWith(expect.any(String), 'Error: missing snapshot')
     },
   )
+
+  it.each(['inspectSession', 'contextPressure'] as const)(
+    'R20 isolates a per-member %s failure from the other rows',
+    async (method) => {
+      const host = fixture()
+      host[method].mockImplementation(() => {
+        throw new Error('missing member state')
+      })
+      expect(await push(host)).toBe(
+        '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: —',
+      )
+      const decided = await runTool(host, { defer: true })
+      expect(decided.content).toEqual([
+        {
+          type: 'text',
+          text: '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: —',
+        },
+      ])
+      expect(decided.value).toStrictEqual(NATIVE_VALUE)
+      expect(decided.isError).toBe(false)
+      expect(host.warn).not.toHaveBeenCalled()
+    },
+  )
+})
+
+describe('idle member state', () => {
+  const beta = SessionId('session-beta')
+
+  it('R21 fills both columns from the session record', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, `${ROOT}/.agents/workspaces/m1-beta`)
+    host.pressure.set(beta, { pressureTokens: 28, contextWindow: 100 })
+    expect((await push(host))?.split('\n').at(-1)).toBe(
+      '- beta (task beta) | inactive | ctx: 28% | ws: m1-beta',
+    )
+  })
+
+  it('R22 warns about pressure for an idle member too', async () => {
+    const host = fixture([member('beta')])
+    host.pressure.set(beta, { pressureTokens: 61, contextWindow: 100 })
+    expect((await push(host))?.split('\n').at(-1)).toBe(
+      '[Team] beta (61%) 已过 50% 换人区间：追改优先派给空闲且 <50% 的成员，或新起实例。',
+    )
+  })
+
+  it('R23 takes the status from the descendant list', async () => {
+    const host = fixture([member('author', 'running')])
+    expect(await push(host)).toContain('- author (task author) | running | ctx: — | ws: w2')
+  })
+
+  it('R24 reuses an idle member state without another read', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, W2)
+    await push(host)
+    await runTool(host)
+    expect(host.inspectSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('R25 refreshes a member that became running', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, W2)
+    await runTool(host)
+    host.listDescendants.mockResolvedValue([member('beta', 'running')])
+    host.pressure.set(beta, { pressureTokens: 42, contextWindow: 100 })
+    const decided = await runTool(host)
+    expect(host.inspectSession).toHaveBeenCalledTimes(2)
+    expect(resultText(decided)).toContain('ctx: 42%')
+  })
+
+  it('R26 isolates one failing member read', async () => {
+    const host = fixture([member('alpha'), member('beta')])
+    const alpha = SessionId('session-alpha')
+    host.cwd.set(alpha, W2)
+    host.pressure.set(alpha, { pressureTokens: 20, contextWindow: 100 })
+    host.inspectSession.mockImplementation(async (id, read) => {
+      if (id === beta) throw new Error('missing member state')
+      return read(Session.create(id))
+    })
+    const lines = (await push(host))?.split('\n')
+    expect(lines).toContain('- alpha (task alpha) | inactive | ctx: 20% | ws: w2')
+    expect(lines).toContain('- beta (task beta) | inactive | ctx: —')
+    expect(host.warn).not.toHaveBeenCalled()
+  })
+
+  it('R27 retries a member read after a failure', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, W2)
+    let attempt = 0
+    host.inspectSession.mockImplementation(async (id, read) => {
+      attempt += 1
+      if (attempt === 1) throw new Error('transient failure')
+      return read(Session.create(id))
+    })
+    expect((await push(host))?.split('\n').at(-1)).toBe('- beta (task beta) | inactive | ctx: —')
+    expect(resultText(await runTool(host))).toContain('| ws: w2')
+    expect(host.inspectSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('R28 keeps the location without usage data', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, W2)
+    expect((await push(host))?.split('\n').at(-1)).toBe(
+      '- beta (task beta) | inactive | ctx: — | ws: w2',
+    )
+  })
+
+  it('R29 re-reads a member that left and came back', async () => {
+    const host = fixture([member('alpha'), member('beta')])
+    await runTool(host)
+    host.listDescendants.mockResolvedValue([member('alpha')])
+    await runTool(host)
+    host.listDescendants.mockResolvedValue([member('alpha'), member('beta')])
+    await runTool(host)
+    const betaReads = host.inspectSession.mock.calls.filter(([id]) => id === beta)
+    expect(betaReads).toHaveLength(2)
+  })
+
+  it('R30 prunes the cache when the roster empties between pushes', async () => {
+    const host = fixture([member('beta')])
+    host.pressure.set(beta, { pressureTokens: 10, contextWindow: 100 })
+    expect(await push(host)).toContain('ctx: 10%')
+    host.listDescendants.mockResolvedValue([])
+    expect(await push(host)).toBeUndefined()
+    host.listDescendants.mockResolvedValue([member('beta')])
+    host.pressure.set(beta, { pressureTokens: 60, contextWindow: 100 })
+    expect(await push(host)).toContain('ctx: 60%')
+  })
+
+  it('R31 drops the cached state when a refresh fails', async () => {
+    const host = fixture([member('beta')])
+    host.cwd.set(beta, W2)
+    host.pressure.set(beta, { pressureTokens: 10, contextWindow: 100 })
+    expect(resultText(await runTool(host))).toContain('ctx: 10%')
+    host.listDescendants.mockResolvedValue([member('beta', 'running')])
+    host.inspectSession.mockImplementationOnce(() => Promise.reject(new Error('refresh failed')))
+    expect(resultText(await runTool(host))).toContain('ctx: —')
+    host.listDescendants.mockResolvedValue([member('beta')])
+    host.pressure.set(beta, { pressureTokens: 60, contextWindow: 100 })
+    expect(resultText(await runTool(host))).toContain('ctx: 60%')
+    expect(host.inspectSession).toHaveBeenCalledTimes(3)
+  })
 })

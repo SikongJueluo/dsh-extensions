@@ -7,8 +7,7 @@ const PRESSURE_THRESHOLD = 50
 
 export type MemberRow = Extract<SubagentDescendantListEntry, { kind: 'child'; mode: 'continuable' }>
 
-export interface MemberSnapshot {
-  status: 'running' | 'inactive'
+export interface MemberState {
   cwd?: string
   pressureTokens?: number
   contextWindow?: number
@@ -22,7 +21,7 @@ interface Workspace {
 export interface RosterMember {
   row: MemberRow
   displayName: string
-  status: MemberSnapshot['status']
+  status: MemberRow['activity']
   contextPercent?: number
   workspace?: Workspace
   location?: string
@@ -59,17 +58,17 @@ function workspaceOf(rootCwd: string, cwd: string): Workspace | undefined {
 export function collectMembers(
   rows: readonly MemberRow[],
   rootCwd: string,
-  snapshots: ReadonlyMap<string, MemberSnapshot>,
+  states: ReadonlyMap<string, MemberState>,
 ): RosterMember[] {
   return rows.map((row) => {
-    const snapshot = snapshots.get(row.id)
+    const state = states.get(row.id)
     const member: RosterMember = {
       row,
       displayName: row.path === undefined ? row.id.slice(0, 8) : inline(row.path),
-      status: snapshot?.status ?? 'inactive',
+      status: row.activity,
     }
-    if (snapshot === undefined) return member
-    const { pressureTokens, contextWindow, cwd } = snapshot
+    if (state === undefined) return member
+    const { pressureTokens, contextWindow, cwd } = state
     if (pressureTokens !== undefined && contextWindow !== undefined && contextWindow > 0)
       member.contextPercent = Math.round((pressureTokens / contextWindow) * 100)
     if (cwd !== undefined) {

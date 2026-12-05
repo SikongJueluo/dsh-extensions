@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import {
@@ -11,7 +12,7 @@ import {
   renderRoster,
   type InjectionRecord,
   type MemberRow,
-  type MemberSnapshot,
+  type MemberState,
 } from './roster.js'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -39,19 +40,52 @@ function rosterContext(text: string): UserMessage {
   return notice(text, 'self-review reminder')
 }
 
-function readMembers(ctx: Context, rootSession: Session, rows: readonly MemberRow[]) {
+function snapshotOf(ctx: Context, session: Session): MemberState {
+  return { cwd: ctx.workingDirectory.get(session), ...ctx.tokenMeter.contextPressure(session) }
+}
+
+async function readMemberStates(
+  ctx: Context,
+  rows: readonly MemberRow[],
+  cache: Map<SessionId, MemberState>,
+  signal: AbortSignal,
+): Promise<Map<SessionId, MemberState>> {
+  const present = new Set(rows.map((row) => row.id))
+  for (const id of cache.keys()) if (!present.has(id)) cache.delete(id)
+
+  const reads = rows.map(async (row) => {
+    if (row.activity === 'inactive') {
+      const cached = cache.get(row.id)
+      if (cached !== undefined) return cached
+    }
+    const state = await ctx.sessionQuery.inspectSession(
+      row.id,
+      (session) => snapshotOf(ctx, session),
+      signal,
+    )
+    cache.set(row.id, state)
+    return state
+  })
+  const settled = await Promise.allSettled(reads)
+  const states = new Map<SessionId, MemberState>()
+  rows.forEach((row, index) => {
+    const outcome = settled[index]
+    if (outcome?.status === 'fulfilled') states.set(row.id, outcome.value)
+    else cache.delete(row.id)
+  })
+  return states
+}
+
+async function readMembers(
+  ctx: Context,
+  rootSession: Session,
+  rows: readonly MemberRow[],
+  cache: Map<SessionId, MemberState>,
+  signal: AbortSignal,
+) {
   const rootCwd = ctx.workingDirectory.get(rootSession)
-  const snapshots = new Map<string, MemberSnapshot>()
-  for (const row of rows) {
-    const live = ctx.agents.get(row.id)
-    if (live === undefined) continue
-    snapshots.set(row.id, {
-      status: live.status === 'running' ? 'running' : 'inactive',
-      cwd: ctx.workingDirectory.get(live.session),
-      ...ctx.tokenMeter.contextPressure(live.session),
-    })
-  }
-  return collectMembers(rows, rootCwd, snapshots)
+  const states = await readMemberStates(ctx, rows, cache, signal)
+  return collectMembers(rows, rootCwd, states)
 }
 
 export function registerRosterListeners(
@@ -59,6 +93,7 @@ export function registerRosterListeners(
   log: Pick<ReturnType<Context['logger']>, 'warn'>,
 ): void {
   const records = new Map<string, InjectionRecord>()
+  const states = new Map<SessionId, MemberState>()
 
   ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
     const decision = await next()
@@ -71,11 +106,14 @@ export function registerRosterListeners(
       if (signal.aborted) return decision
       if (rows.length === 0) {
         records.delete(root.id)
+        states.clear()
         return decision
       }
       const injection = nextInjection(rows, records.get(root.id), Date.now())
       if (injection === undefined) return decision
-      const message = rosterMessage(renderRoster(readMembers(ctx, root.session, rows)))
+      const members = await readMembers(ctx, root.session, rows, states, signal)
+      if (signal.aborted) return decision
+      const message = rosterMessage(renderRoster(members))
       records.set(root.id, injection)
       return { ...decision, messages: [...decision.messages, message] }
     } catch (error) {
@@ -106,7 +144,8 @@ export function registerRosterListeners(
         root.id,
       )
       if (exec.signal.aborted) return decision
-      const members = readMembers(ctx, root.session, rows)
+      const members = await readMembers(ctx, root.session, rows, states, exec.signal)
+      if (exec.signal.aborted) return decision
       if (listing) {
         return {
           kind: 'accept',

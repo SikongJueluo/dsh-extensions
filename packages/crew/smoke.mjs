@@ -79,7 +79,7 @@ const VALID = `routes:
 check('plugin:', name === 'dsh-crew')
 check(
   'inject covers the delegation services',
-  inject.includes('tools') && inject.includes('subagents'),
+  inject.includes('tools') && inject.includes('subagents') && inject.includes('sessionQuery'),
 )
 
 const policy = parseCrewPolicy({
@@ -348,8 +348,8 @@ function makeRosterFixture() {
   const reviewerId = SessionId('session-reviewer')
   const root = { id: rootId, session: Session.create(rootId), status: 'idle' }
   const reviewer = { id: reviewerId, session: Session.create(reviewerId), status: 'inactive' }
-  const calls = { listDescendants: 0 }
-  const errorsBySource = { listDescendants: undefined }
+  const calls = { listDescendants: 0, inspectSession: 0 }
+  const errorsBySource = { listDescendants: undefined, inspectSession: undefined }
   const rows = [
     {
       kind: 'child',
@@ -376,7 +376,11 @@ function makeRosterFixture() {
       if (errorsBySource.listDescendants !== undefined) throw errorsBySource.listDescendants
       return rows
     },
-    agents: new Map([[reviewer.id, reviewer]]),
+    inspectSession: async (id, read) => {
+      calls.inspectSession += 1
+      if (errorsBySource.inspectSession !== undefined) throw errorsBySource.inspectSession
+      return read(Session.create(id))
+    },
     cwd: new Map([
       [root.id, rootCwd],
       [reviewer.id, join(rootCwd, '.agents', 'workspaces', 'w2')],
@@ -457,7 +461,12 @@ function makeApplyCtx({
       get: (toolName) => registered.get(toolName),
     },
     agents: {
-      get: (id) => roster.agents.get(id),
+      get: () => {
+        throw new Error('the roster must not read live agents')
+      },
+    },
+    sessionQuery: {
+      inspectSession: (id, read) => roster.inspectSession(id, read),
     },
     workingDirectory: {
       get: (session) => roster.cwd.get(session.id),
@@ -1003,6 +1012,61 @@ async function startRosterApp(options = {}) {
   check(
     'list_agents keeps the native value and content untouched',
     decided.value === undefined && result.value === value && result.content === content,
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const continuation = await rosterStep(app, { step: 2, messages: [] }, () => ({
+    kind: 'enter',
+    messages: [],
+  }))
+  check(
+    'the injected roster keeps the workspace of an idle member',
+    continuation.messages
+      .at(-1)
+      .content[0].text.includes('- reviewer (task reviewer) | inactive | ctx: — | ws: w2'),
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const before = app.warnings.length
+  app.roster.errorsBySource.inspectSession = new Error('member state down')
+  const value = [{ name: 'reviewer', status: 'inactive' }]
+  const content = [{ type: 'text', text: 'native list' }]
+  const result = { isError: false, value, content }
+  const decided = await rosterToolCall(app, 'list_agents', {}, result)
+  check(
+    'a failing member read still replaces the list_agents content',
+    decided.content[0].text.startsWith('[Team |') && decided.value === undefined,
+  )
+  check(
+    'a failing member read keeps the native value and logs no warning',
+    result.value === value &&
+      result.content === content &&
+      result.isError === false &&
+      app.warnings.length === before,
+  )
+}
+
+{
+  const app = await startRosterApp()
+  const continuation = await rosterStep(app, { step: 2, messages: [] }, () => ({
+    kind: 'enter',
+    messages: [],
+  }))
+  const decided = await rosterToolCall(
+    app,
+    'list_agents',
+    {},
+    { isError: false, value: { ok: true }, content: [] },
+  )
+  check(
+    'the roster renders without reading any live agent instance',
+    continuation.messages.length === 1 &&
+      continuation.messages[0].source.kind === 'roster' &&
+      decided.content[0].text.includes('ws: w2'),
   )
 }
 
