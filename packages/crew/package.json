@@ -1,6 +1,6 @@
 {
   "name": "dsh-crew",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DSH crew plugin: user-configured delegation routes plus team roster visibility and self-review reminders",
   "type": "module",
   "license": "GPL-3.0-or-later",

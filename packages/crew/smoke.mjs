@@ -386,7 +386,30 @@ function makeRosterFixture() {
       [reviewer.id, join(rootCwd, '.agents', 'workspaces', 'w2')],
     ]),
     pressure: new Map(),
+    agentTeams: makeAgentTeamsFixture(),
   }
+}
+
+function makeAgentTeamsFixture() {
+  const state = {
+    enabled: true,
+    tasks: [],
+    listError: undefined,
+    enabledError: undefined,
+    absent: false,
+  }
+  const service = {
+    state,
+    isEnabled: () => {
+      if (state.enabledError !== undefined) throw state.enabledError
+      return state.enabled
+    },
+    listTasks: () => {
+      if (state.listError !== undefined) throw state.listError
+      return state.tasks.map((task) => Object.assign({}, task))
+    },
+  }
+  return service
 }
 
 function makeApplyCtx({
@@ -419,8 +442,11 @@ function makeApplyCtx({
   }
   const ctx = {
     logger: () => log,
-    get: (serviceName) =>
-      serviceName === 'planUsage' && plan !== undefined ? { get: async () => plan } : undefined,
+    get: (serviceName) => {
+      if (serviceName === 'planUsage' && plan !== undefined) return { get: async () => plan }
+      if (serviceName === 'agentTeams' && !roster.agentTeams.state.absent) return roster.agentTeams
+      return undefined
+    },
     on: (event, listener) => {
       const subscribers = listeners.get(event) ?? []
       subscribers.push(listener)
@@ -1092,6 +1118,81 @@ async function startRosterApp(options = {}) {
     'each roster failure is logged as a warning',
     app.warnings.length === before + 2 &&
       app.warnings.at(-1).includes('team roster post-execute skipped'),
+  )
+}
+
+{
+  const app = await startRosterApp()
+  app.roster.agentTeams.state.tasks.push({
+    id: 'task-9',
+    revision: 1,
+    subject: 'probe ready row',
+    description: '',
+    status: 'pending',
+    blockedBy: [],
+    writeScopes: ['packages/crew/'],
+    ready: true,
+    writeScopeWarnings: [],
+  })
+  const continuation = await rosterStep(app, { step: 2, messages: [] }, () => ({
+    kind: 'enter',
+    messages: [],
+  }))
+  check(
+    'a ready task appears in the injected roster',
+    continuation.messages.at(-1).content[0].text.includes('task-9') &&
+      continuation.messages.at(-1).content[0].text.includes('scopes: packages/crew/'),
+  )
+}
+
+{
+  const rosterFixture = makeRosterFixture()
+  rosterFixture.agentTeams.state.absent = true
+  const app = makeApplyCtx({ roster: rosterFixture })
+  await apply(app.ctx, { provider: 'spawn', configFile: configPath })
+  const continuation = await rosterStep(app, { step: 2, messages: [] }, () => ({
+    kind: 'enter',
+    messages: [],
+  }))
+  check(
+    'the plugin mounts and the roster survives without the team service',
+    app.registered.has('subagent') &&
+      continuation.messages.length === 1 &&
+      continuation.messages[0].content[0].text.startsWith('[Team |') &&
+      !continuation.messages[0].content[0].text.includes('[Tasks'),
+  )
+}
+
+{
+  const app = await startRosterApp()
+  app.roster.agentTeams.state.tasks.push({
+    id: 'task-8',
+    revision: 1,
+    subject: 'listed',
+    description: '',
+    status: 'pending',
+    blockedBy: [],
+    writeScopes: [],
+    ready: true,
+    writeScopeWarnings: [],
+  })
+  app.roster.agentTeams.state.listError = new Error('board down')
+  const before = app.warnings.length
+  const value = { ok: true }
+  const content = []
+  const result = { isError: false, value, content }
+  const decided = await rosterToolCall(app, 'list_agents', {}, result)
+  check(
+    'a failing board read keeps list_agents replaced with the member roster',
+    decided.content[0].text.startsWith('[Team |') && !decided.content[0].text.includes('[Tasks'),
+  )
+  check(
+    'a failing board read warns once and keeps value and isError',
+    decided.value === undefined &&
+      result.value === value &&
+      result.isError === false &&
+      app.warnings.length === before + 1 &&
+      app.warnings.at(-1).includes('task board summary skipped'),
   )
 }
 

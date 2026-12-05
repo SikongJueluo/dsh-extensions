@@ -6,7 +6,10 @@ import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
 import type { ToolDefinition, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { TeamTaskId, type TeamTaskView } from '@deepseek-ai/dsh-agent-team'
 import { registerRosterListeners } from '../src/roster-context.js'
+import { inject } from '../src/index.js'
+import { summarizeTasks } from '../src/roster.js'
 import type { MemberRow, MemberState } from '../src/roster.js'
 
 const ROOT = '/repo'
@@ -67,6 +70,7 @@ function live(ctx: Context, id: SessionId, status: Agent['status'] = 'idle'): Ag
 function fixture(
   entries: SubagentDescendantListEntry[] = [member('author', 'running')],
   install = true,
+  boardAvailable = true,
 ) {
   const ctx = new Context()
   const lead = live(ctx, SessionId('lead'))
@@ -92,6 +96,13 @@ function fixture(
   ctx.provide('tokenMeter', { contextPressure })
   ctx.provide('sessionQuery', { inspectSession })
   ctx.provide('tools', { executable: () => undefined, checkGuards: () => undefined })
+  const boardTasks: TeamTaskView[] = []
+  const board = vi.fn(() => boardTasks)
+  const agentTeams = {
+    isEnabled: vi.fn(() => true),
+    listTasks: vi.fn(() => board()),
+  }
+  if (boardAvailable) ctx.provide('agentTeams', agentTeams)
   if (install) registerRosterListeners(ctx, { warn })
   return {
     ctx,
@@ -103,6 +114,8 @@ function fixture(
     getCwd,
     contextPressure,
     inspectSession,
+    boardTasks,
+    agentTeams,
     warn,
   }
 }
@@ -615,5 +628,204 @@ describe('idle member state', () => {
     host.pressure.set(beta, { pressureTokens: 60, contextWindow: 100 })
     expect(resultText(await runTool(host))).toContain('ctx: 60%')
     expect(host.inspectSession).toHaveBeenCalledTimes(3)
+  })
+})
+
+function task(n: number, fields: Partial<TeamTaskView> = {}): TeamTaskView {
+  const status = fields.status ?? 'pending'
+  return {
+    id: TeamTaskId(`task-${n}`),
+    revision: 1,
+    subject: `任务 ${n}`,
+    description: '',
+    status,
+    blockedBy: [],
+    writeScopes: [],
+    ready: status === 'pending',
+    writeScopeWarnings: [],
+    ...fields,
+  }
+}
+
+describe('task board summary', () => {
+  it('R32 renders counts and rows for a mixed board', () => {
+    const text = summarizeTasks([
+      task(1),
+      task(2),
+      task(3, { status: 'in_progress', ownerName: 'agent-2' }),
+      task(4, { ready: false, blockedBy: [TeamTaskId('task-3')] }),
+      task(5, { status: 'completed', ready: false }),
+    ])
+    expect(text).toBe(
+      [
+        '[Tasks | ready 2, claimed 1, blocked 1]',
+        '- task-1 (任务 1)',
+        '- task-2 (任务 2)',
+        '- task-3 (任务 3) → agent-2',
+      ].join('\n'),
+    )
+  })
+
+  it('renders ready scopes and extra counts', () => {
+    const text = summarizeTasks([
+      task(1, { writeScopes: ['src/board/'] }),
+      task(2, { writeScopes: ['a/', 'b/'] }),
+      task(3),
+      task(4),
+      task(5),
+    ])
+    expect(text).toBe(
+      [
+        '[Tasks | ready 5, claimed 0, blocked 0]',
+        '- task-1 (任务 1) | scopes: src/board/',
+        '- task-2 (任务 2) | scopes: a/ +1',
+        '- task-3 (任务 3)',
+        '… +2 more',
+      ].join('\n'),
+    )
+  })
+
+  it('omits completed tasks from the summary', () => {
+    expect(summarizeTasks([task(1, { status: 'completed', ready: false })])).toBeUndefined()
+  })
+
+  it('returns undefined for an empty board', () => {
+    expect(summarizeTasks([])).toBeUndefined()
+  })
+})
+
+describe('task board injection', () => {
+  it('R33 appends the task summary under the member roster', async () => {
+    const host = fixture()
+    host.boardTasks.push(
+      task(1, { writeScopes: ['packages/crew/'] }),
+      task(2, { status: 'in_progress', ownerName: 'agent-4' }),
+    )
+    const text = await push(host)
+    expect(text).toContain('[Team | 1 members, 1 running]')
+    expect(text).toContain('[Tasks | ready 1, claimed 1, blocked 0]')
+    expect(text).toContain('- task-1 (任务 1) | scopes: packages/crew/')
+    expect(text).toContain('- task-2 (任务 2) → agent-4')
+    const listed = await runTool(host, { defer: true })
+    expect(resultText(listed)).toBe(text)
+  })
+
+  it('R33 keeps the pressure notice after the task summary', async () => {
+    const host = fixture()
+    host.pressure.set(AUTHOR, { pressureTokens: 70, contextWindow: 100 })
+    host.boardTasks.push(task(1))
+    const lines = (await push(host))?.split('\n')
+    expect(lines?.at(-1)).toMatch(/^\[Team\] author \(70%\)/u)
+    expect(lines?.at(-3)).toBe('[Tasks | ready 1, claimed 0, blocked 0]')
+  })
+
+  it('omits the summary when the board is empty', async () => {
+    const host = fixture()
+    expect(await push(host)).toBe(
+      '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: — | ws: w2',
+    )
+  })
+
+  it('omits the summary when Team mode is off', async () => {
+    const host = fixture()
+    host.boardTasks.push(task(1))
+    host.agentTeams.isEnabled.mockReturnValue(false)
+    expect(await push(host)).not.toContain('[Tasks')
+    expect(host.agentTeams.listTasks).not.toHaveBeenCalled()
+  })
+
+  it('omits the summary and warns when the board read throws', async () => {
+    const host = fixture()
+    host.boardTasks.push(task(1))
+    host.agentTeams.listTasks.mockImplementation(() => {
+      throw new Error('board down')
+    })
+    const text = await push(host)
+    expect(text).toBe(
+      '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: — | ws: w2',
+    )
+    expect(text).not.toContain('[Tasks')
+    const listed = await runTool(host, { defer: true })
+    expect(resultText(listed)).toBe(text)
+    expect(listed.value).toStrictEqual(NATIVE_VALUE)
+    expect(host.warn).toHaveBeenNthCalledWith(
+      1,
+      'crew: task board summary skipped: %s',
+      'Error: board down',
+    )
+    expect(host.warn).toHaveBeenNthCalledWith(
+      2,
+      'crew: task board summary skipped: %s',
+      'Error: board down',
+    )
+    expect(host.warn).toHaveBeenCalledTimes(2)
+  })
+
+  it('omits the summary and warns when the enabled check throws', async () => {
+    const host = fixture()
+    host.boardTasks.push(task(1))
+    host.agentTeams.isEnabled.mockImplementation(() => {
+      throw new Error('team off')
+    })
+    const text = await push(host)
+    expect(text).toBe(
+      '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: — | ws: w2',
+    )
+    const listed = await runTool(host, { defer: true })
+    expect(resultText(listed)).toBe(text)
+    expect(listed.value).toStrictEqual(NATIVE_VALUE)
+    expect(host.warn).toHaveBeenNthCalledWith(
+      1,
+      'crew: task board summary skipped: %s',
+      'Error: team off',
+    )
+    expect(host.warn).toHaveBeenNthCalledWith(
+      2,
+      'crew: task board summary skipped: %s',
+      'Error: team off',
+    )
+    expect(host.warn).toHaveBeenCalledTimes(2)
+  })
+
+  it('omits the summary when the service is not provided', async () => {
+    const host = fixture([member('author', 'running')], true, false)
+    host.boardTasks.push(task(1))
+    const text = await push(host)
+    expect(text).toBe(
+      '[Team | 1 members, 1 running]\n- author (task author) | running | ctx: — | ws: w2',
+    )
+    expect(host.warn).not.toHaveBeenCalled()
+    expect(inject.includes('agentTeams')).toBe(false)
+  })
+
+  it('R33 reflects a claim on the next read', async () => {
+    const host = fixture()
+    host.boardTasks.push(task(3, { writeScopes: ['src/board/'] }))
+    const first = await runTool(host, { defer: true })
+    expect(resultText(first)).toContain('[Tasks | ready 1, claimed 0, blocked 0]')
+    expect(resultText(first)).toContain('- task-3 (任务 3) | scopes: src/board/')
+    host.boardTasks[0] = task(3, { status: 'in_progress', ownerName: 'agent-4' })
+    const second = await runTool(host, { defer: true })
+    expect(resultText(second)).toContain('[Tasks | ready 0, claimed 1, blocked 0]')
+    expect(resultText(second)).toContain('- task-3 (任务 3) → agent-4')
+  })
+
+  it('R34 task changes do not bypass the member cooldown', async () => {
+    const host = fixture()
+    vi.setSystemTime(0)
+    await push(host)
+    host.boardTasks.push(task(1))
+    vi.setSystemTime(60_000)
+    const accepted = { kind: 'enter' as const, messages: [EXISTING] }
+    expect(await step(host, undefined, () => Promise.resolve(accepted))).toBe(accepted)
+    vi.setSystemTime(180_000)
+    expect(await push(host)).toContain('[Tasks | ready 1')
+  })
+
+  it('keeps workers unlisted', async () => {
+    const host = fixture()
+    host.boardTasks.push(task(1))
+    expect(await push(host, host.author)).toBeUndefined()
+    expect(host.agentTeams.isEnabled).not.toHaveBeenCalled()
   })
 })

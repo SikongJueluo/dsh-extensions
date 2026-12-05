@@ -4,6 +4,8 @@ import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { TeamTaskView } from '@deepseek-ai/dsh-agent-team'
 import {
   collectMembers,
   continuableRows,
@@ -76,6 +78,22 @@ async function readMemberStates(
   return states
 }
 
+function readTasks(
+  ctx: Context,
+  root: Agent,
+  log: { warn(message: string, ...args: unknown[]): void },
+): TeamTaskView[] | undefined {
+  const teams = ctx.get('agentTeams')
+  if (teams === undefined) return undefined
+  try {
+    if (!teams.isEnabled(root)) return undefined
+    return teams.listTasks(root)
+  } catch (error) {
+    log.warn('crew: task board summary skipped: %s', String(error))
+    return undefined
+  }
+}
+
 async function readMembers(
   ctx: Context,
   rootSession: Session,
@@ -113,7 +131,7 @@ export function registerRosterListeners(
       if (injection === undefined) return decision
       const members = await readMembers(ctx, root.session, rows, states, signal)
       if (signal.aborted) return decision
-      const message = rosterMessage(renderRoster(members))
+      const message = rosterMessage(renderRoster(members, readTasks(ctx, root, log)))
       records.set(root.id, injection)
       return { ...decision, messages: [...decision.messages, message] }
     } catch (error) {
@@ -149,7 +167,7 @@ export function registerRosterListeners(
       if (listing) {
         return {
           kind: 'accept',
-          content: [{ type: 'text', text: renderRoster(members) }],
+          content: [{ type: 'text', text: renderRoster(members, readTasks(ctx, root, log)) }],
           ...(decision.additionalContexts === undefined
             ? {}
             : { additionalContexts: decision.additionalContexts }),

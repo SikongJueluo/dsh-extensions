@@ -1,9 +1,12 @@
 import { isAbsolute, join, relative, sep } from 'node:path'
+import type { TeamTaskView } from '@deepseek-ai/dsh-agent-team'
 import type { SubagentDescendantListEntry } from '@deepseek-ai/dsh-subagent'
 
 const COOLDOWN_MS = 3 * 60 * 1000
 const MAX_MEMBERS = 6
 const PRESSURE_THRESHOLD = 50
+const MAX_READY_LINES = 3
+const MAX_CLAIMED_LINES = 2
 
 export type MemberRow = Extract<SubagentDescendantListEntry, { kind: 'child'; mode: 'continuable' }>
 
@@ -98,7 +101,17 @@ function memberLine(member: RosterMember): string {
   return columns.join(' | ')
 }
 
-export function renderRoster(members: readonly RosterMember[]): string {
+/**
+ * Render the member roster, the task-board summary, then the pressure notice.
+ *
+ * @param members - roster members to list under [Team].
+ * @param tasks - current non-deleted task views, or undefined when unavailable.
+ * @returns the full injected text.
+ */
+export function renderRoster(
+  members: readonly RosterMember[],
+  tasks?: readonly TeamTaskView[],
+): string {
   const running = members.filter((member) => member.status === 'running').length
   const lines = [
     `[Team | ${members.length} members, ${running} running]`,
@@ -114,12 +127,49 @@ export function renderRoster(members: readonly RosterMember[]): string {
       mostPressured = member.displayName
     }
   }
-  if (mostPressured !== undefined) {
-    lines.push(
-      `[Team] ${mostPressured} (${highest}%) 已过 50% 换人区间：追改优先派给空闲且 <50% 的成员，或新起实例。`,
-    )
-  }
+  const mostPressuredLine =
+    mostPressured === undefined
+      ? undefined
+      : `[Team] ${mostPressured} (${highest}%) 已过 50% 换人区间：追改优先派给空闲且 <50% 的成员，或新起实例。`
+
+  const summary = tasks === undefined ? undefined : summarizeTasks(tasks)
+  if (summary !== undefined) lines.push(summary)
+  if (mostPressuredLine !== undefined) lines.push(mostPressuredLine)
   return lines.join('\n')
+}
+
+/**
+ * Render the task-board summary appended under the member roster.
+ *
+ * @param tasks - current non-deleted task views from the team board.
+ * @returns the summary lines, or undefined when nothing is pending or claimed.
+ */
+export function summarizeTasks(tasks: readonly TeamTaskView[]): string | undefined {
+  const ready = tasks.filter((task) => task.ready)
+  const claimed = tasks.filter((task) => task.status === 'in_progress')
+  const blocked = tasks.filter((task) => task.status === 'pending' && !task.ready)
+  if (ready.length === 0 && claimed.length === 0 && blocked.length === 0) return undefined
+  const lines = [
+    `[Tasks | ready ${ready.length}, claimed ${claimed.length}, blocked ${blocked.length}]`,
+    ...ready.slice(0, MAX_READY_LINES).map((task) => taskLine(task)),
+    ...claimed.slice(0, MAX_CLAIMED_LINES).map((task) => taskLine(task)),
+  ]
+  const rest =
+    Math.max(ready.length - MAX_READY_LINES, 0) + Math.max(claimed.length - MAX_CLAIMED_LINES, 0)
+  if (rest > 0) lines.push(`… +${rest} more`)
+  return lines.join('\n')
+}
+
+function taskLine(task: TeamTaskView): string {
+  const subject = inline(task.subject)
+  const owner = task.ownerName === undefined ? '' : ` → ${inline(task.ownerName)}`
+  if (task.status === 'in_progress') return `- ${task.id} (${subject})${owner}`
+  const first = task.writeScopes[0]
+  const scopes =
+    first === undefined
+      ? ''
+      : ` | scopes: ${inline(first)}${task.writeScopes.length > 1 ? ' +1' : ''}`
+  return `- ${task.id} (${subject})${scopes}`
 }
 
 function escapePattern(text: string): string {
