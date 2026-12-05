@@ -21,6 +21,7 @@ M1 类验收（需要「真实宿主加载新构建」的验证）之前读这�
    stat -c '%y %n' packages/<name>/lib/index.js
    ps -o lstart= -p "$(pgrep -f 'dsh.*web' | head -1)"
    ```
+   **agent 的 bash 跑在 `bwrap --unshare-pid` 里时看不到宿主进程**（`ps` 只有沙箱自己），这一步用不了，只能行为取证：找一条只有新构建才会产生的输出。花名册的现成探针是团队为空时调 `list_agents`——新构建返回 `[Team | 0 members, 0 running]`，旧构建返回宿主原生列表。
 4. 在新会话或重启后的续接会话里跑 M1 清单。重启前已存在的会话仍运行旧代码，不能拿来验收。
 5. 验收结论连同构建时间、进程启动时间、会话 id 写进对应 loop 的 Review。
 
