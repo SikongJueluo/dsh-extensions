@@ -165,3 +165,40 @@ ctx.on('agent/pre-step', async ({ agent, messages }, next) => {
 6. M1 真机跑通，把花名册（pre-step 与 `list_agents` 两种来源）和自审提醒输出贴给用户。
 7. Independent review：实现与自动化通过后，另起没参与编写的独立 agent 对照本契约评审；有阻塞就修到通过，最多 3 轮；3 轮不收敛立即停下汇报。
 8. Hand off to the loop review：独立评审通过、手动验收项交给用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+> 评审日期 2026-12-05。方式：`review` 路由独立 agent 两轮——首轮抓到两处单测没覆盖的宿主行为，修复并补单测后第二轮通过（2 轮，未达 3 轮上限）。评审原文没有单独归档，本节按执行方复盘与本轮复核记录。
+> 范围：`packages/crew` 的团队花名册与自审提醒；父层 preset-kit 无关。
+> 手动验收（M1）：**未执行**。沙箱连不上用户服务总线，无法重启正在运行的 Web 宿主；`curl 127.0.0.1:3080` 返回 401 只说明端口有服务在听。步骤与清单已固化到 [docs/decisions/host-restart-acceptance.md](../../decisions/host-restart-acceptance.md)，等用户重启后执行。
+
+### Against expectations
+
+- **Met（Endpoint，自动化面）**：三个注入面都已落地且共用 `renderRoster`。
+  - pre-step：`src/roster-context.ts` 的 `agent/pre-step` 监听，只对 root、成员为 0 不注入、3 分钟冷却、成员集合变化绕过；R7–R12 覆盖。
+  - `list_agents`：同文件 `tools/post-execute` 分支，只替换 `content`，`value` / `isError` 不动；R13 / R14 覆盖。
+  - 自审提醒：同分支的 `send_message` 处理，非阻断、保留已有 `additionalContexts`；R16–R19 覆盖（含完整 session ID）。
+  - 渲染：`src/roster.ts`，R1–R6 覆盖（筛选、ctx 百分比、50% 提示、截断、ws/cwd）。
+- **Met（自动化）**：`dsh-crew` 46 passed（`cwd.test.ts` 6 + `roster.test.ts` 40）；`typecheck`、`pnpm typecheck && pnpm build`、`format:check`、`check:comments`、`oxlint packages/crew`（0/0）、`pnpm lint`（0/0）、`crew smoke`（81 checks）全绿；`node scripts/check-quality.mjs --only=lint` ok。
+- **Met（Boundary）**：逐项核实——没有 route 列；只列 continuable，不列 root / one-shot / external / diagnostic；≤6 行 + `… +N more`；没有新工具、新配置键、patch 行或浏览器半；worker 侧不注入；`running ↔ inactive` 不绕过冷却；不改原生工具入参、`value`、`isError`。
+- **Not met（手动）**：M1 四条未跑（见上），不能由 agent 代签。
+- **Not met（首轮评审发现，已修复并复验）**：
+  1. 宿主本应跳过的「空准入」首步被花名册注入变成一次模型调用 → `roster-context.ts` 的 `decision.messages.length === 0` 守卫；单测「preserves an emptied admission…」+ smoke 两条。
+  2. 用完整 session ID 派评审漏掉自审提醒 → `findReviewTarget` 同时匹配 `row.path` 与 `row.id`；单测 + smoke。
+  - 两处都用反向变异验证过：回退守卫或 ID 匹配，smoke 恰好 4 条 FAIL。
+- **Carried（留给后续）**：
+  - M1 真机验收（等宿主重启）。
+  - loop 2 的两条旧债仍在：快照记录积压无上限、契约「每 turn 首次写」措辞未改准。
+  - `pnpm lint` 曾出现的 JSON EOF 根因未定位；当前 `pnpm lint` 与 CI 入口都通过。
+
+### Environment and harness
+
+- 新增 `docs/decisions/host-restart-acceptance.md`，并从 `AGENTS.md` 宿主边界链接：谁重启、怎么用产物 mtime 与进程启动时间确认新构建、总线不可连通时怎么办，附 M1 操作清单。
+- `AGENTS.md` 命令清单收窄：删掉重复的脚本列表与写死的 smoke 数量（原写 11，实际发现 14、排除 1），改由 `package.json` 与 `pnpm check:smoke` 自报。
+- `packages/crew/smoke.mjs` 增加 10 条宿主行为探针（空首步跳过、名字与完整 ID 各一条提醒、`list_agents` 结构化结果不变、失败隔离），接进既有 smoke 入口，不调用模型。
+- 约定：lint 报错先用 `node scripts/check-quality.mjs --only=lint` 复现再归因，不要先怀疑包装命令。
+
+### Input to the next loop
+
+- **Big circle**：stands —— 「可见性 + 一行软提示」已经落到 crew，lead 的决策权没有被插件接管。
+- **New starting point**：`dsh-crew` 0.3.0 带花名册与自审提醒；等 M1 确认真实宿主行为。下一 loop 建议从用户当前痛点切：主 agent 承担了过多串行工作、快任务排队等 lead；花名册只是「看得见」，还没有「并行派得出去」。
