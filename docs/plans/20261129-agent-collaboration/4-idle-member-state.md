@@ -128,3 +128,53 @@ await ctx.sessionQuery.inspectSession(row.id, (session) => snapshotOf(ctx, sessi
 1. 改 `packages/crew/src/roster.ts`（`MemberState`、状态取 `row.activity`）、`src/roster-context.ts`（`readMembers` 变 async、加缓存与裁剪、`Promise.allSettled`）、`src/index.ts`（inject 增 `sessionQuery`、去 `agents`）与 `package.json`（0.3.1 与依赖）；同步改单测和冒烟 fixture。自检命令见验收。
 2. 独立评审：实现与自动化验收通过后，交给一个没参与编写它的 sub-agent，对照本契约审代码与测试；发现阻塞问题就修到通过，最多 3 轮；3 轮不收敛立即停下报告，不硬改。
 3. 交接 loop review：独立评审通过、手动项交给用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+> 评审日期 2026-12-06。方式：`review` 路由独立 agent 两轮——首轮抓到两处缓存边界缺陷，修复并补单测后第二轮通过（2 轮，未达 3 轮上限）。评审 agent 未参与实现。
+> 范围：`packages/crew` 的空闲成员状态读取；本页契约正文未改。
+> 手动验收（M1）：**已执行并由用户签收**（2026-12-06 00:50–01:00，会话 `e469e958`）。宿主加载的是 00:41:44 的构建，含评审修复。
+
+### M1 实测
+
+| # | 项 | 结果 |
+| --- | --- | --- |
+| 1 | 空闲成员两列 | 8 个 inactive 成员：agent-1 `ws: m1-alpha`、agent-2 `ws: m1-beta`、agent-3 `ws: m1-alpha`、pad 成员 `cwd: .`，全部 `ctx: 3%` |
+| 2 | running 刷新 | agent-1 跑完一轮后 `ctx` 3% → 4% |
+| 3 | 红线 1：首次注入延迟 | 重启后首轮 8 个冷会话：`step/start` → 花名册消息 **13 ms**；冷却到期后全缓存命中 **1 ms**（上限 2 s） |
+| 4 | 红线 2：worker 侧不可见 | agent-1 / agent-3 的宿主会话日志中 `kind: roster` 消息 0 条；根会话日志有注入记录 |
+| 5 | `list_agents` 同文 | 与注入逐行一致 |
+| 6 | 截断与根目录 | 8 成员 → 6 行 + `… +2 more`；无 workspace 成员 `cwd: .` |
+| 7 | 未覆盖 | `value` / `isError` 模型侧不可见，由单测与 smoke 断言；从没上报 usage 的成员在真机样本里没有，`ctx: —` 分支只由 R4 / R28 覆盖；50% 提示只由 R22 覆盖 |
+
+### Against expectations
+
+- **Met（Endpoint）**：
+  - 空闲成员的行补回 `ctx` 与 `ws`，数据全部来自 session 记录（`row.activity` 定状态，`sessionQuery.inspectSession` 读 cwd 与压力）；R21 / R23 / R28 与 M1 第 1 项。
+  - 50% 换人提示对空闲成员生效：提示遍历全部成员，不看 `activity`；R22 断言。
+  - 从未上报 usage 或读取失败的成员保持 `ctx: —`：R4、R26、R27、R28。
+- **Met（Boundary）**：逐项核实——未碰并行委派与任务认领；渲染格式、6 行截断、三个注入面与冷却规则不变（M1 第 6 项仍为 6 行 + `… +2 more`）；工具入参、`value`、`isError`、工具名与 schema 未动（smoke 断言）；无配置键、patch 行、浏览器半、新工具；loop 2 两条 Carried 未碰；无 Web UI 与历史统计；未加 running → inactive 补读状态机。
+- **Met（Interface）**：状态取 `row.activity`；cwd 与压力只走 `inspectSession` 一条路径，未保留同步 store 分支；inject 增 `sessionQuery`、去 `agents`；`package.json` 0.3.1 + catalog 依赖，`cordis.patch.yml` 未动；契约排除的三种方案都未使用。
+- **Met（读取与缓存）**：每次渲染统一读一次、`Promise.allSettled`；inactive 命中缓存、running 或缺失才读、按当前成员集合裁剪、失败不入缓存。R24–R29 覆盖主路径，R30 / R31 覆盖空名单裁剪与失败重试。
+- **Met（自动化）**：`dsh-crew` 57 passed（roster 51 + cwd 6；原 40 条保留，6 条随数据源调整夹具与断言，覆盖点未减）；`smoke` 85 checks 全 ok（81 → 85，3 个探针共 4 条断言）；`typecheck`、`build`、`format:check`、`check:comments`、`oxlint packages/crew`（0/0）全绿；`pnpm lint` 通过，`node scripts/check-quality.mjs --only=lint` ok。
+- **Met（手动，M1）**：上表，用户签收。
+- **Not met**：无。
+- **Not met（首轮评审发现，已修复并复验）**：
+  1. pre-step 空名单分支直接 return，跳过缓存裁剪：`[A] → [] → [A]` 后 A 回来不重读，一直显示旧值。修法 `states.clear()`；R30 断言总读取 2 次且显示新压力。
+  2. 已有缓存成员刷新失败时未失效旧缓存：inactive 缓存 10% → 转 running 时读取失败显示 `ctx: —` → 回到 inactive 仍复用 10%，不再重试。修法在 settled 循环里失败即 `cache.delete`；R31 断言恢复后重读、总读取 3 次。
+  - 两条都在缓存边界，原单测夹具的 `inspectSession` 总是成功，覆盖不到；修复后第 2 轮复审通过。
+- **Carried**：
+  - loop 2 的两条旧债仍未处理：快照记录积压无上限、契约「每 turn 首次写」措辞未改准。留待下个 loop 裁决。
+  - 花名册对「workspace 已被删除」的成员会继续显示投影里的旧 `ws`，直到该成员下次唤醒被宿主改回项目根（本轮 `00:53:19` 两条 `working-directory/change` 实测）。显示的是 session 记录真值，不算缺陷；要「实时位置」需另立 loop。
+
+### Environment and harness
+
+- [host-restart-acceptance.md](../../decisions/host-restart-acceptance.md) 增「会话日志取证」：日志路径规则、zstd + JSONL 结构、三个配方（注入耗时、worker 是否收到花名册、cwd 变更），并写明 worker 自报上下文不可靠、以会话日志为准。
+- 同页 M1 清单补一条：验收期间保留夹具 workspace 目录；删除后成员唤醒会被宿主把 cwd 改回项目根，`ws` 断言与自审提醒随之失效。
+- [quality-gates.md](../../decisions/quality-gates.md) 第 7 节记录 `pnpm lint` 偶发 JSON EOF 输出但退出码 0 的现象与复核方式。
+- 过程事实：M1 取证时 21 条 bash 里 19 条用于摸会话日志，上面第一条修复即为消除这项成本。
+
+### Input to the next loop
+
+- **Big circle**：stands——「看得见」现在对空闲成员也成立，lead 的决策权未被插件接管。
+- **New starting point**：`dsh-crew` 0.3.1 的空闲成员状态已在真机验证，下一步切「派得出去」：主 agent 串行瓶颈（并行委派 / 任务认领）。loop 2 的两条 Carried 需要在那个 loop 里裁决并入或清掉。

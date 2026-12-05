@@ -25,6 +25,20 @@ M1 类验收（需要「真实宿主加载新构建」的验证）之前读这�
 4. 在新会话或重启后的续接会话里跑 M1 清单。重启前已存在的会话仍运行旧代码，不能拿来验收。
 5. 验收结论连同构建时间、进程启动时间、会话 id 写进对应 loop 的 Review。
 
+## 会话日志取证
+
+M1 里有些结论模型侧看不到，只能从宿主会话日志取：注入延迟、worker 是否收到某类注入、cwd 何时被改写。日志位置：
+
+```text
+~/.dsh/sessions/--<工作目录转义>--/<session-id>/session.v4.jsonl.zstd
+```
+
+目录名把工作目录的 `/` 换成 `-` 并去掉首尾斜杠；`session-<uuid>` 目录是子代理会话。文件是 zstd 压缩的 JSONL，每行一个事件，带 `type`、`seq`、毫秒时间戳 `time` 与 `data`。解压与统计放在同一次 bash 调用里完成（每次调用的 `/tmp` 是隔离的）。
+
+- **注入耗时**：找 `step/start` 与紧随其后的 `user/message`（`data.source.kind == "roster"`），两条事件的 `time` 差就是花名册组装成本，含 `listDescendants` 与全部成员状态读取。loop 4 实测：重启后 8 个冷会话 13 ms，冷却到期全缓存命中 1 ms。
+- **worker 是否收到注入**：在 worker 的 `session-<uuid>` 日志里数 `"kind":"roster"`，应为 0。**不要问 worker 自报**——它的回复会被上一轮任务上下文带偏（loop 4 两次实测都答非所问），模型自报不能当隔离证据。
+- **cwd 变更**：`working-directory/change` 事件记录投影改写。成员原来的 workspace 目录被删除后，它下次唤醒时宿主会写一条改回项目根目录的事件，花名册随之显示 `cwd: .`。
+
 ## M1 操作清单（以 loop 3 花名册为例）
 
 1. 建隔离目录并派两个 worker（一个实现、一个审查），`cwd` 指向各自的 jj workspace。
@@ -32,6 +46,8 @@ M1 类验收（需要「真实宿主加载新构建」的验证）之前读这�
 3. 让 lead 调 `list_agents`，输出应是同一份花名册文本。
 4. 让 lead 把带 `<ws>@` 的审查任务发给该 workspace 的作者：应出现一行自审提醒；改派空闲成员不应出现。
 5. 红线：不改原生工具入参、`value`、`isError`；花名册 ≤6 行 + 至多 1 行提示；worker 侧看不到花名册；不硬拦 `send_message`。
+
+验收期间保留夹具 workspace 目录。删除后，成员下次唤醒时宿主会把 cwd 改回项目根（见上节 `working-directory/change`），`ws` 断言与自审提醒随之失效；要重测就新建成员，不要复用已被改写的成员。
 
 ## 相关
 

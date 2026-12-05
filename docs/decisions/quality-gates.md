@@ -405,6 +405,7 @@ warn 级：`duplicate-export-aliases` 5（`export class X` + `export default X` 
 - Node 20 产物兼容性尚未验证（本次只跑 Node 24 的 typecheck/build/lint）。
 - 需要 profile/凭据/交互的验证（如 session-write-access 的手工 recipe）不在脚本覆盖内。
 - **已知工具误报 1 处**：`typescript/await-thenable` 对 `for (const x of await llm.listModels(…))` 报“await 非 Promise”，但 `tsc` 明确该调用返回 `Promise<…>`（删掉 `await` 会报 TS2488）。这是 tsgolint 在 for-of 头部解析上的缺陷，需要一条带理由的抑制（加入待批准项）。
+- **已知工具误报 2（偶发，来源未定位）**：`pnpm lint` 偶尔打印 `ESLint output (JSON parse failed: EOF while parsing a value …)`，但退出码为 0，复跑正常，CI 入口 `node scripts/check-quality.mjs --only=lint` 通过。看到时先复跑并核对退出码，不要据此判门禁失败。
 - 纯排版层已落地：228 个文件、+13479/-5137 行；`format:check` 现在通过。详见 5.2。
 
 ## 8. 当前状态
