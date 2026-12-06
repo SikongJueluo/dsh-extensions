@@ -24,6 +24,7 @@
     "check:quality": "node scripts/check-quality.mjs",
     "check:suppressions": "node scripts/check-suppressions.mjs",
     "check:comments": "node scripts/check-comments.mjs",
+    "check:patch-config": "node scripts/check-patch-config.mjs",
     "test:comments": "node --test scripts/check-comments.test.mjs",
     "check": "pnpm run typecheck && pnpm run build && pnpm run check:client",
     "storybook": "storybook dev -p 6006",

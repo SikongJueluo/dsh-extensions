@@ -2,6 +2,7 @@
 
 > **状态：基础门禁已接入，历史接入记录保留如下。** 当前验证快照见第 8 节；已批准的例外见第 6 节。
 > 2026-11-18 新增源码注释门禁，规范见 [源码注释规则](comment-policy.md)，接线见第 9 节。
+> 2026-12-07 新增 patch 行 config 门禁，范围与限制见第 10 节。
 > 初次扫描原始数据见 [quality-scan-baseline.md](quality-scan-baseline.md)。
 
 ## 1. 职责分离
@@ -13,6 +14,7 @@
 | `oxlint` + `oxlint-tsgolint` | 单文件正确性与类型规则（含不安全断言、浮空 Promise、hooks、a11y） | 跨文件可达性、依赖卫生、重复度 |
 | `fallow` | 跨文件图：死代码、依赖卫生、循环依赖、重复与复杂度报告 | 单文件语义规则，也不替代 `tsc` |
 | `check:comments` | 通过语言解析器检查源码注释的位置、格式、标签、行数、词数和 ASCII 字符范围 | 不能证明自然语言一定是英文，也不能完整判断说明是否有用；语义要求见 [源码注释规则](comment-policy.md) |
+| `check:patch-config` | 每个 bundle patch 行声明的 config 键必须被目标插件的 `Config` schema 声明，模块路径必须存在 | 看不到 profile 语义：不能判断“被顶掉的行里用户设过的值是否在新行重述”，也不能校验 `!!js` 表达式的运行期结果 |
 
 排版规则不从 lint 里重复；Fallow 不承担“某行是否该加分号”这种判断。
 
@@ -463,3 +465,20 @@ warn 级：`duplicate-export-aliases` 5（`export class X` + `export default X` 
 完整 `pnpm check:quality` 的 13 步中，12 步通过，仅 lint 因 33 个既有 catch 删除说明注释后触发 `no-empty` 而失败。最后修正检查器后，format、comments、comment-tests、suppressions、dead-code 的定向复验仍通过。类型、构建、包测试、smoke、客户端产物、pack 与 Storybook 已在完整运行中通过；本次未推送远端 CI。
 
 用户要求为失败增加可观察性，已撤回空 catch 的规则放宽提案；`no-empty` 继续为 error。33 个位置按实际失败语义补充日志或已有诊断输出，保留原有恢复流程和原始错误。完整门禁将在这些修改完成后重新运行。
+
+## 10. patch 行 config 门禁（2026-12-07）
+
+`pnpm check:patch-config` 扫描每个 `packages/*/cordis.patch.yml` 与 `dev.patch.yml` 里带 `config` 的行：
+目标包按 `name` 解析（npm 包名或 dev patch 的绝对模块路径），加载其 `lib/index.js` 的
+`Config`（兼容 `ConfigSchema`、默认导出的 `static Config`），取 schema 的顶层键。
+行里出现 schema 未声明的键即失败，模块路径不存在也失败；官方包（`@deepseek-ai/*`）与未构建的包记入统计但不阻塞。
+
+为什么需要它：patch 行的 config 是整体替换，顶掉一行就会静默丢掉上一层设过的字段；
+本仓靠“新行重述字段 + Config schema 声明”这个约定兜住，而这正是纯人工容易漏的一步。
+这条门禁至少保证“重述的键拼对了、schema 里确实有”。
+
+明确不覆盖：它看不到 profile 里用户设过的值，因此不能证明“某个被顶掉的字段没有丢失”；
+`!!js` 表达式的运行期结果、跨文件的层序语义都不在检查范围内。那条仍由契约评审与 flat 计划的
+`Manual` 项兜底。
+
+`check:quality` 因此变为 14 步：`patch-config` 排在 `build` 之后（它要读 `lib/`）、`tests` 之前。

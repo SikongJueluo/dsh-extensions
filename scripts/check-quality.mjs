@@ -24,6 +24,11 @@ const STEPS = [
   { name: 'dead-code', script: 'fallow', why: 'cross-file graph and dependency hygiene' },
   { name: 'types', script: 'typecheck', why: 'per-package tsc, host and client configs' },
   { name: 'build', script: 'build', why: 'lib/ output that every later step consumes' },
+  {
+    name: 'patch-config',
+    script: 'check:patch-config',
+    why: 'bundle patch config keys match each plugin Config schema',
+  },
   { name: 'tests', script: 'test', why: 'per-package Vitest and node:test suites' },
   { name: 'smoke', script: 'check:smoke', why: 'standalone smoke scripts' },
   { name: 'client', script: 'check:client', why: 'client bundle wrapper and slots' },

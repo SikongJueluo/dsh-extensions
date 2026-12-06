@@ -16,6 +16,8 @@ pnpm check:smoke    # 可无人值守的 smoke（数量与被排除项由脚本�
 pnpm clean
 ```
 
+只重建一个包用 `pnpm -C packages/<name> run build`（快，不动别人）；`pnpm --filter <pkg> run build` 会触发整仓 `prepare`。
+
 其余脚本（lint / format / fallow / comments / client / pack / storybook 等）及其参数以 `package.json` 的 `scripts` 为准，本文件不再重复维护。
 
 质量门禁的职责划分、类型感知覆盖方式与已批准的例外清单一律以
@@ -48,6 +50,12 @@ dsh --profile <profile> --dump-config   # 应出现 "# == dsh-<name>" 层
 ```
 
 插件按 profile 安装，多个 profile 需分别 `add`。`dsh plugin` 本质是在 profile 目录里转发 pnpm 并对账 `dsh.profile.bundles`。
+
+判断“运行时到底加载了什么”，不要读 `~/.dsh/profiles/<name>`：那里只是源，本仓的包通常不在其中。
+运行时 profile 是 `/run/user/<uid>/dsh/profile-<hash>/`，以 `cordis_inspect_query`
+（`platform=host`、`provider=Config`、`method=listConfigs`）读到的实时投影为准——它同时给出每行的
+`patchId`、包名、schema 状态与投影出的 Config。加载层由 NixOS 声明式管理；运行中的 host 也可以经
+Plugin Manager 启停或升级插件，但**改仓库里的 `*.patch.yml` 不会热生效**，要重启 dsh。
 
 ## 宿主边界（dsh 归 nix 管）
 
