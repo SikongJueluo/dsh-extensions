@@ -1,13 +1,20 @@
 /**
- * Pinned-layout tests for the bwrap splice: the exact stock profile shape both confined modes must have, where grant binds land, and every way a non-stock layout fails closed instead of being edited.
- * @module dsh-toolchain-access/bwrap.test
+ * Pinned-layout tests for the bwrap splice: the exact stock profile shape both confined modes must have, where mounts
+ * land, the frozen gold standard from the pre-compositor implementation, and every way a non-stock layout fails closed.
+ * @module dsh-bwrap-compositor/splice.test
  */
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { GrantArgvError, expectedStockProfileArgs, insertGrantBinds } from '../src/bwrap.js'
-import type { GrantBindSpec } from '../src/bwrap.js'
+import { GOLDEN_CASES } from './fixtures/golden-argv.js'
+import {
+  GrantArgvError,
+  MountSpecError,
+  expectedStockProfileArgs,
+  insertMounts,
+} from '../src/splice.js'
+import type { SandboxMount } from '../src/types.js'
 
 const POLICY = {
   mode: 'workspace-write',
@@ -40,7 +47,7 @@ function stockConfined(
   return ['bwrap', ...expectedStockProfileArgs(policy), '--', ...command]
 }
 
-const BIND: GrantBindSpec = { source: '/home/u/.cache/uv', destination: '/home/u/.cache/uv' }
+const MOUNT: SandboxMount = { source: '/home/u/.cache/uv', target: '/home/u/.cache/uv' }
 
 describe('expectedStockProfileArgs', () => {
   it('workspace-write appends tmpfs and the canonical workspace bind', () => {
@@ -52,7 +59,7 @@ describe('expectedStockProfileArgs', () => {
   })
 })
 
-const scratch = mkdtempSync(join(tmpdir(), 'toolchain-bwrap-'))
+const scratch = mkdtempSync(join(tmpdir(), 'compositor-bwrap-'))
 const extraRoot = join(scratch, 'extra')
 const secondRoot = join(scratch, 'second')
 const workspaceRoot = join(scratch, 'ws')
@@ -117,11 +124,11 @@ describe('expectedStockProfileArgs with policy extra roots', () => {
   })
 })
 
-describe('insertGrantBinds', () => {
-  it('splices binds after the stock profile, before the separator', () => {
+describe('insertMounts', () => {
+  it('splices mounts after the stock profile, before the separator', () => {
     const command = ['cargo', 'build']
     const confined = stockConfined(POLICY, command)
-    expect(insertGrantBinds(confined, command, POLICY, [BIND])).toEqual([
+    expect(insertMounts(confined, command, POLICY, [MOUNT])).toEqual([
       'bwrap',
       ...HEAD,
       ...WS_TAIL,
@@ -134,19 +141,19 @@ describe('insertGrantBinds', () => {
     ])
   })
 
-  it('keeps multiple binds in order', () => {
+  it('keeps multiple mounts in contribution order', () => {
     const command = ['true']
-    const result = insertGrantBinds(stockConfined(POLICY, command), command, POLICY, [
-      { source: '/a', destination: '/a' },
-      { source: '/b', destination: '/b' },
+    const result = insertMounts(stockConfined(POLICY, command), command, POLICY, [
+      { source: '/a', target: '/a' },
+      { source: '/b', target: '/b' },
     ])
     expect(result.slice(-8)).toEqual(['--bind', '/a', '/a', '--bind', '/b', '/b', '--', 'true'])
   })
 
-  it('a private-state shadow mounts its source at a different destination', () => {
+  it('a private-state shadow mounts its source at a different target', () => {
     const command = ['semgrep', 'scan']
-    const result = insertGrantBinds(stockConfined(POLICY, command), command, POLICY, [
-      { source: '/home/u/.cache/semgrep-state', destination: '/home/u/.semgrep' },
+    const result = insertMounts(stockConfined(POLICY, command), command, POLICY, [
+      { source: '/home/u/.cache/semgrep-state', target: '/home/u/.semgrep' },
     ])
     expect(result).toEqual([
       'bwrap',
@@ -161,10 +168,28 @@ describe('insertGrantBinds', () => {
     ])
   })
 
+  it('a whole-target replacement of /tmp mounts after the stock tmpfs', () => {
+    const command = ['bash', '-c', 'echo hi > /tmp/x']
+    const mount: SandboxMount = { source: '/tmp/dsh-scratch/session-0123456789ab', target: '/tmp' }
+    const stock = stockConfined(POLICY, command)
+    const result = insertMounts(stock, command, POLICY, [mount])
+    const profileEnd = 1 + expectedStockProfileArgs(POLICY).length
+    expect(result).toEqual([
+      ...stock.slice(0, profileEnd),
+      '--bind',
+      mount.source,
+      mount.target,
+      ...stock.slice(profileEnd),
+    ])
+    expect(result.indexOf('/tmp/dsh-scratch/session-0123456789ab')).toBeGreaterThan(
+      result.indexOf('--tmpfs'),
+    )
+  })
+
   it('a command argument containing "--" cannot move the splice point', () => {
     const command = ['printf', '--', '--ro-bind', '/etc', '/etc']
     const confined = stockConfined(POLICY, command)
-    const result = insertGrantBinds(confined, command, POLICY, [BIND])
+    const result = insertMounts(confined, command, POLICY, [MOUNT])
     expect(result).toEqual([
       'bwrap',
       ...HEAD,
@@ -183,7 +208,7 @@ describe('insertGrantBinds', () => {
 
   it('read-only stock wraps splice identically (position is layout-driven)', () => {
     const command = ['true']
-    const result = insertGrantBinds(stockConfined(READ_ONLY, command), command, READ_ONLY, [BIND])
+    const result = insertMounts(stockConfined(READ_ONLY, command), command, READ_ONLY, [MOUNT])
     expect(result).toEqual([
       'bwrap',
       ...HEAD,
@@ -195,10 +220,22 @@ describe('insertGrantBinds', () => {
     ])
   })
 
-  it('empty binds return the argv unchanged without layout assumptions', () => {
+  it('no mounts return the argv unchanged without layout assumptions', () => {
     const weird = ['/some/wrapper', '--whatever']
-    expect(insertGrantBinds(weird, [], READ_ONLY, [])).toEqual(weird)
+    expect(insertMounts(weird, [], READ_ONLY, [])).toEqual(weird)
   })
+})
+
+describe('gold standard from the pre-compositor implementation', () => {
+  for (const testCase of GOLDEN_CASES) {
+    it(`${testCase.name}: reproduces the frozen argv element for element`, () => {
+      const policy = { mode: testCase.policy.mode, workspaceRoot: testCase.policy.workspaceRoot }
+      const confined = ['bwrap', ...expectedStockProfileArgs(policy), '--', ...testCase.command]
+      const argv = insertMounts(confined, testCase.command, policy, testCase.mounts)
+      expect(argv).toEqual(testCase.expectedArgv)
+      expect(argv.length).toBe(testCase.expectedArgv.length)
+    })
+  }
 })
 
 describe('fail-closed on non-stock layouts', () => {
@@ -206,8 +243,8 @@ describe('fail-closed on non-stock layouts', () => {
 
   it('a runnerCommand wrapper prefix is refused', () => {
     const wrapped = ['/opt/bwrap-shim', ...expectedStockProfileArgs(POLICY), '--', ...command]
-    expect(() => insertGrantBinds(wrapped, command, POLICY, [BIND])).toThrow(GrantArgvError)
-    expect(() => insertGrantBinds(wrapped, command, POLICY, [BIND])).toThrow(
+    expect(() => insertMounts(wrapped, command, POLICY, [MOUNT])).toThrow(GrantArgvError)
+    expect(() => insertMounts(wrapped, command, POLICY, [MOUNT])).toThrow(
       /runner is "\/opt\/bwrap-shim"/u,
     )
   })
@@ -215,17 +252,17 @@ describe('fail-closed on non-stock layouts', () => {
   it('a mutated profile element is refused with its index', () => {
     const mutated = stockConfined(POLICY, command)
     mutated[3] = '/dev/null'
-    expect(() => insertGrantBinds(mutated, command, POLICY, [BIND])).toThrow(/profile argument 2/u)
+    expect(() => insertMounts(mutated, command, POLICY, [MOUNT])).toThrow(/profile argument 2/u)
   })
 
   it('an extra profile argument shifts the separator and is refused', () => {
     const extra = ['bwrap', ...expectedStockProfileArgs(POLICY), '--new-flag', '--', ...command]
-    expect(() => insertGrantBinds(extra, command, POLICY, [BIND])).toThrow(/"--" separator/u)
+    expect(() => insertMounts(extra, command, POLICY, [MOUNT])).toThrow(/"--" separator/u)
   })
 
   it('a missing separator is refused', () => {
     const noSep = ['bwrap', ...expectedStockProfileArgs(POLICY), ...command]
-    expect(() => insertGrantBinds(noSep, command, POLICY, [BIND])).toThrow(/separator/u)
+    expect(() => insertMounts(noSep, command, POLICY, [MOUNT])).toThrow(/separator/u)
   })
 
   it('a tail that differs from the caller argv is refused', () => {
@@ -237,11 +274,59 @@ describe('fail-closed on non-stock layouts', () => {
       'build',
       '--release',
     ]
-    expect(() => insertGrantBinds(swapped, command, POLICY, [BIND])).toThrow(/caller argv/u)
+    expect(() => insertMounts(swapped, command, POLICY, [MOUNT])).toThrow(/caller argv/u)
   })
 
   it('the Landlock launcher is not the stock runner and is refused', () => {
     const landlock = ['/usr/lib/landlock-run', '--ro', '/', '--', ...command]
-    expect(() => insertGrantBinds(landlock, command, POLICY, [BIND])).toThrow(GrantArgvError)
+    expect(() => insertMounts(landlock, command, POLICY, [MOUNT])).toThrow(GrantArgvError)
+  })
+
+  it('a refused layout never yields an executable argv', () => {
+    const wrapped = ['/opt/bwrap-shim', ...expectedStockProfileArgs(POLICY), '--', ...command]
+    let returned: string[] | undefined
+    try {
+      returned = insertMounts(wrapped, command, POLICY, [MOUNT])
+    } catch (error) {
+      expect(error).toBeInstanceOf(GrantArgvError)
+    }
+    expect(returned).toBeUndefined()
+  })
+})
+
+describe('mount specification validation', () => {
+  const command = ['true']
+
+  it('a relative source is refused before the layout is trusted', () => {
+    expect(() =>
+      insertMounts(stockConfined(POLICY, command), command, POLICY, [
+        { source: 'relative/cache', target: '/cache' },
+      ]),
+    ).toThrow(MountSpecError)
+  })
+
+  it('a relative target is refused', () => {
+    expect(() =>
+      insertMounts(stockConfined(POLICY, command), command, POLICY, [
+        { source: '/cache', target: 'tmp' },
+      ]),
+    ).toThrow(/has target "tmp", which is not absolute/u)
+  })
+
+  it('a newline in a path is refused (no argument injection)', () => {
+    expect(() =>
+      insertMounts(stockConfined(POLICY, command), command, POLICY, [
+        { source: '/cache\n--dev', target: '/cache' },
+      ]),
+    ).toThrow(/control character/u)
+  })
+
+  it('the error names the offending mount and its role', () => {
+    expect(() =>
+      insertMounts(stockConfined(POLICY, command), command, POLICY, [
+        { source: '/ok', target: '/ok' },
+        { source: '/bad', target: 'not-absolute' },
+      ]),
+    ).toThrow(/mount 1 \("\/bad"\) has target/u)
   })
 })

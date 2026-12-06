@@ -1,7 +1,3 @@
-- id: sandbox
-  name: '@deepseek-ai/dsh-sandbox-local'
-  disabled: true
-
 - insert:
     - id: toolchain-sandbox
       name: '/home/sikongjueluo/Projects/dsh-extensions/packages/toolchain-access/lib/index.js'

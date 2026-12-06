@@ -1,0 +1,8 @@
+- id: sandbox
+  name: '@deepseek-ai/dsh-sandbox-local'
+  disabled: true
+
+- insert:
+    - id: bwrap-compositor
+      name: '/home/sikongjueluo/Projects/dsh-extensions/packages/bwrap-compositor/lib/index.js'
+      config: {}

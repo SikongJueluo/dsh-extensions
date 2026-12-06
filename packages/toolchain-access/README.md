@@ -4,19 +4,21 @@ DSH 沙箱的**窄目录授权**：让 `workspace-write` 下的命令可以写�
 （uv、Typst、Cargo、pnpm、Gradle、Maven、nix 客户端）与 Semgrep 的私有 state，而不需要每次撞
 EROFS 后申请 Full access。
 
-原理：替换 profile 里的 `sandbox` 行，挂一个 `LocalSandboxProvider` 子类。
-`confine()` 仍由官方实现完成 runner 选择/探测、enforcement/denial/runner-failure
-元数据与 fail-closed；子类只在**钉版验证过的 stock bwrap 布局**上，于
-`--ro-bind / /` 之后、`--` 之前追加精确的 `--bind <路径> <原路径>`。同一模式
-正是官方 workspace bind 本身（本机已实测：追加 bind 使该子树可写，父目录与
-邻居仍 EROFS）。
+原理：本插件是 [dsh-bwrap-compositor](../bwrap-compositor/) 的**挂载贡献者**。
+`sandbox` 行由合成器独占，runner 选择/探测、钉版 bwrap 布局校验与 `--bind` 拼接
+都在那里做一次；本插件只交出算好的 `{source,target}` 清单（`order: 100`），由合成器
+落到 `--ro-bind / /` 之后、`--` 之前。任何一条授权无法满足时抛错，合成器原样冒泡，
+命令不跑。
+
+**必须与 `dsh-bwrap-compositor` 同时安装**：本包不再提供 `sandbox` 行，单独安装时
+没有行提供该服务，dsh 起不来。
 
 ```text
 可信行配置 + 内置预设        （grants.ts：推导/realpath/校验/去重，fail-closed）
         ↓
-精确可写 bind 清单            （bwrap.ts：钉版布局验证 + 拼接）
+精确可写挂载清单 {source,target}
         ↓
-sandbox adapter               （super.confine() 官方行为原样保留）
+compositor 贡献者接缝         （order 100；异常原样冒泡 = 这条命令不跑）
         ↓
 命令仍在沙箱内运行 —— 只是多了这几个确切子树可写
 ```
@@ -134,16 +136,17 @@ settings.yml 在沙箱内不可见；不授 state 目录时启动即崩（settin
 
 ## 后端限制
 
-- 只编辑 **Linux / stock bwrap** 布局（钉版 `dsh-sandbox-local` 0.2.2-rc.1 的
-  profile 形状，见 [src/bwrap.ts](src/bwrap.ts)）。该形状里的 `--bind` 列表由
+- 只适用于 **Linux / stock bwrap** 布局。布局校验与 `--bind` 拼接已移到
+  [dsh-bwrap-compositor](../bwrap-compositor/)（钉版 `expectedStockProfileArgs` +
+  `insertMounts`）；本包只声明挂载清单，不碰 argv。该布局里的 `--bind` 列表由
   `workspaceWritableRoots()`（canonical workspace + policy 的
   `additionalWritableRoots`）推导，所以策略多给的 root 属于 stock 布局而非漂移；
   授权路径若已被这些 root 覆盖，只记 note、不重复挂载。需要授权的调用在以下情形
   **明确失败**（`GrantArgvError`），不猜 unfamiliar 布局、不静默去掉授权：非
-  Linux 平台（在 super.confine 之前拒绝，不产生其他后端如 windows-acl 的副作
-  用）、链路选中 Landlock/Seatbelt/ACL、配置了**形状非 stock** 的
-  `runnerCommand`（恰好等于裸 `['bwrap']` 的 wrapper 与 stock 不可区分、可正
-  常拼接）。升级 dsh 后跑本包测试即可暴露布局漂移。
+  Linux 平台（在 compositor 的 preflight 阶段、`super.confine()` 之前拒绝，所以不会产生
+  windows-acl 的 ACE/私有临时目录等副作用）、
+  runner 不是裸 `bwrap`（配置了 `runnerCommand` wrapper 即不 stock）。布局漂移
+  由合成器 fail-closed，本包不重复校验；升级 dsh 后跑两个包的测试即可暴露漂移。
 - 单文件 bind（如 `.package-cache`、`semgrep_version`）绑定的是当前 inode；
   宿主侧删除重建会造成 inode 分叉。目录 bind 无此问题（目录内容动态可见）。
   Cargo 与 semgrep 都以截断方式（`open("w")`）复用原文件、不删除重建，预设按
@@ -181,14 +184,16 @@ auto-permit 的缓存上限清单不含 `~/.semgrep`，但启用预设后这条�
 ## 开发
 
 ```sh
-pnpm -C packages/toolchain-access test    # grants / bwrap / provider / patch-config
+pnpm -C packages/toolchain-access test    # grants / contributor / patch-config
 pnpm build && pnpm check
 ```
 
 - dev overlay：`dsh --profile web --patch $PWD/packages/toolchain-access/dev.patch.yml --no-open --port <端口>`
   （dev.patch.yml 省略 `presets`，走十项默认；要显式定制就在其 config 里写
   `presets: [...]`，`[]` = 全关，改后重启 dsh）。
-- 装进 profile：`dsh plugin --profile <profile> add ./packages/toolchain-access`，
+- 装进 profile：先装合成器，再装本包（本包不再提供 `sandbox` 行）：
+  `dsh plugin --profile <profile> add ./packages/bwrap-compositor`
+  `dsh plugin --profile <profile> add ./packages/toolchain-access`，
   未配置 `presets` 时十项缓存/state 即默认开启；Settings 的 `toolchain-sandbox`
   分区可缩减或关闭授权。本机 Nix overlay 优先于 Settings，需按上述接入计划删除
   旧的 `presets = [];` 后部署并重启。

@@ -1,7 +1,7 @@
 {
   "name": "dsh-toolchain-access",
-  "version": "0.2.0",
-  "description": "DSH toolchain-access plugin: LocalSandboxProvider subclass that grants exact writable binds (uv / Typst / Cargo / pnpm / Gradle / Maven caches, shared lock dirs, a private Semgrep state dir) inside the stock bwrap sandbox — pinned-layout verified, fail-closed, never a full-access escalation",
+  "version": "0.3.0",
+  "description": "DSH toolchain-access plugin: a dsh-bwrap-compositor contributor that grants exact writable binds (uv / Typst / Cargo / pnpm / Gradle / Maven caches, shared lock dirs, a private Semgrep state dir) inside the stock bwrap sandbox — pinned-layout verified by the compositor, fail-closed, never a full-access escalation",
   "type": "module",
   "license": "GPL-3.0-or-later",
   "main": "./lib/index.js",
@@ -36,15 +36,15 @@
     "@deepseek-ai/cordis": "^4.1.0",
     "@deepseek-ai/dsh-llm": "^0.2.2-rc.5",
     "@deepseek-ai/dsh-sandbox": "^0.2.2-rc.5",
-    "@deepseek-ai/dsh-sandbox-local": "^0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "^3.19.0"
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "dsh-bwrap-compositor": "^0.1.0"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
     "@deepseek-ai/dsh-sandbox": "catalog:",
-    "@deepseek-ai/dsh-sandbox-local": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
+    "dsh-bwrap-compositor": "workspace:*",
     "vitest": "^3.2.4"
   }
 }

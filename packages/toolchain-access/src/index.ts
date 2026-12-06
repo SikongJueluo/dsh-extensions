@@ -8,11 +8,9 @@ import { dirname } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import type { Context } from '@deepseek-ai/cordis'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
-import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
-import type { Config as LocalSandboxConfig } from '@deepseek-ai/dsh-sandbox-local'
-import type { ConfinedArgv, SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import { workspaceWritableRoots } from '@deepseek-ai/dsh-sandbox'
-import { GrantArgvError, insertGrantBinds } from './bwrap.js'
+import { mountsOf } from 'dsh-bwrap-compositor'
+import type { SandboxMount, SandboxMountContributor } from 'dsh-bwrap-compositor'
 import { PRESET_IDS, resolveGrants } from './grants.js'
 import type {
   GrantEnv,
@@ -23,8 +21,6 @@ import type {
   PresetId,
 } from './grants.js'
 
-export { insertGrantBinds, expectedStockProfileArgs, GrantArgvError } from './bwrap.js'
-export type { GrantBindSpec } from './bwrap.js'
 export { PRESET_IDS, defaultBaseTrees, pathCovers, resolveGrants } from './grants.js'
 export type {
   GrantBind,
@@ -52,6 +48,16 @@ export class ToolchainGrantError extends HarnessError {
   }
 }
 
+/** Fail-closed refusal: the selected platform or runner cannot carry this contributor's directory grants. */
+export class GrantArgvError extends Error {
+  constructor(detail: string) {
+    super(
+      `toolchain-access: refusing to add directory grants — the confined argv is not the pinned stock bwrap layout (${detail}); fail closed instead of editing an unfamiliar sandbox layout`,
+    )
+    this.name = 'GrantArgvError'
+  }
+}
+
 /** Explicit per-anchor path overrides (`paths` in the row config). */
 export interface PathsConfig {
   uvCache?: string
@@ -66,8 +72,8 @@ export interface PathsConfig {
   semgrepVersionCache?: string
 }
 
-/** Row configuration: the stock sandbox-local knobs plus the grant fields. */
-export interface Config extends LocalSandboxConfig {
+/** Row configuration: this contributor's own fields. The stock sandbox knobs live on the compositor row. */
+export interface Config {
   presets: readonly PresetId[]
   paths: Readonly<PathsConfig>
 }
@@ -86,21 +92,6 @@ export const DEFAULT_PRESETS = [
 ] as const satisfies readonly PresetId[]
 
 export const configFields = {
-  runnerCommand: Schema.array(Schema.string())
-    .default([])
-    .description(
-      'Override the runner argv (stock sandbox-local field restated; bwrap-compatible profile arguments are appended). The verdict for directory grants is on the FINAL argv layout: a wrapper whose resulting layout is not the pinned stock bwrap shape fails closed, while one indistinguishable from stock (a bare [bwrap]) is spliced normally.',
-    ),
-  runnerFailureSignatures: Schema.array(Schema.string())
-    .default([])
-    .description(
-      'Case-insensitive stderr substrings for a configured runnerCommand refusing its profile (stock sandbox-local field restated; required with runnerCommand, rejected without it).',
-    ),
-  probeTimeoutMs: Schema.natural()
-    .default(5000)
-    .description(
-      'Positive timeout in ms for each functional runner probe (stock sandbox-local field restated).',
-    ),
   presets: Schema.array(Schema.union([...PRESET_IDS]))
     .default([...DEFAULT_PRESETS])
     .description(
@@ -207,79 +198,94 @@ export function nodeGrantFs(): GrantFs {
   }
 }
 
-/** The sandbox provider: `LocalSandboxProvider` with exact directory grants spliced into its stock bwrap wraps. Mount this row in place of the base composition's `sandbox` row (the bundle patch disables that row and appends this one - patch layers cannot rename a row). */
-export class ToolchainAccessSandboxProvider extends LocalSandboxProvider {
-  static Config = Config
+/** Resolve the current plan for `workspaceRoots`. `prepare` allows the controlled creation of missing implicit-default paths (confine time only - plugin load passes false so mounting stays side-effect-free). */
+function planFor(
+  presets: readonly PresetId[],
+  paths: Readonly<GrantOverrides>,
+  env: GrantEnv,
+  fs: GrantFs,
+  workspaceRoots: readonly string[],
+  prepare: boolean,
+): GrantPlan {
+  return resolveGrants({ presets, overrides: paths, env, workspaceRoots, fs, prepare })
+}
 
-  grantPresets: readonly PresetId[]
-  grantPaths: Readonly<GrantOverrides>
-  grantEnv: GrantEnv
-  grantFs: GrantFs
-
-  constructor(ctx: Context, config: Config) {
-    super(ctx, config)
-    this.grantPresets = config.presets
-    this.grantPaths = config.paths
-    this.grantEnv = grantEnvFrom(homedir(), process.getuid?.() ?? -1, process.env)
-    this.grantFs = nodeGrantFs()
-    this.logPlan(ctx, this.plan([], false))
+/** Log one plan: issues as warnings, coverage notes as info, and the writable set when non-empty. */
+function logPlan(ctx: Context, plan: GrantPlan): void {
+  for (const issue of plan.issues) ctx.logger.warn('toolchain-access: %s', issue.message)
+  for (const note of plan.notes) {
+    ctx.logger.info(
+      'toolchain-access: grant %s (%s) adds nothing — covered by %s',
+      note.path,
+      note.preset,
+      note.covered,
+    )
   }
-
-  /** Resolve the current plan for `workspaceRoots`. `prepare` allows the controlled creation of missing implicit-default paths (confine time only - plugin load passes false so mounting stays side-effect-free). */
-  private plan(workspaceRoots: readonly string[], prepare: boolean): GrantPlan {
-    return resolveGrants({
-      presets: this.grantPresets,
-      overrides: this.grantPaths,
-      env: this.grantEnv,
-      workspaceRoots,
-      fs: this.grantFs,
-      prepare,
-    })
-  }
-
-  private logPlan(ctx: Context, plan: GrantPlan): void {
-    for (const issue of plan.issues) ctx.logger.warn('toolchain-access: %s', issue.message)
-    for (const note of plan.notes) {
-      ctx.logger.info(
-        'toolchain-access: grant %s (%s) adds nothing — covered by %s',
-        note.path,
-        note.preset,
-        note.covered,
-      )
-    }
-    if (plan.binds.length > 0) {
-      ctx.logger.info(
-        'toolchain-access: workspace-write commands may write: %s',
-        plan.binds.map((bind) => bind.source).join(', '),
-      )
-    }
-  }
-
-  override async confine(
-    argv: readonly string[],
-    policy: SandboxPolicy,
-    signal?: AbortSignal,
-  ): Promise<ConfinedArgv> {
-    if (
-      this.grantPresets.length > 0 &&
-      policy.mode === 'workspace-write' &&
-      process.platform !== 'linux'
-    ) {
-      throw new GrantArgvError(
-        `directory grants are only implemented for the stock Linux bwrap backend, not ${process.platform}`,
-      )
-    }
-    const base = await super.confine(argv, policy, signal)
-    if (this.grantPresets.length === 0) return base
-    if (policy.mode !== 'workspace-write') return base
-    const plan = this.plan(workspaceWritableRoots(policy), true)
-    if (plan.issues.length > 0) throw new ToolchainGrantError(plan.issues)
-    if (plan.binds.length === 0) return base
-    return {
-      ...base,
-      argv: insertGrantBinds(base.argv, argv, policy, plan.binds),
-    }
+  if (plan.binds.length > 0) {
+    ctx.logger.info(
+      'toolchain-access: workspace-write commands may write: %s',
+      plan.binds.map((bind) => bind.source).join(', '),
+    )
   }
 }
 
-export default ToolchainAccessSandboxProvider
+/** Quote the selected runner for the refusal message; an empty argv element spells `<empty>` as the pinned layout contract does. */
+function runnerLabel(runner: string): string {
+  return JSON.stringify(runner === '' ? '<empty>' : runner)
+}
+
+/**
+ * Build this plugin's contribution to the compositor registry.
+ * @param config - the row configuration.
+ * @param env - ambient host facts grants derive from.
+ * @param fs - the filesystem slice grants validate against.
+ * @param platform - the host platform; only the stock Linux bwrap backend can carry grants.
+ * @returns the contributor the compositor collects mounts from.
+ */
+export function toolchainContributor(
+  config: Config,
+  env: GrantEnv,
+  fs: GrantFs,
+  platform: NodeJS.Platform = process.platform,
+): SandboxMountContributor {
+  const { presets, paths } = config
+  return {
+    name: 'toolchain-access',
+    order: 100,
+    preflight: ({ policy }): void => {
+      if (presets.length === 0 || policy.mode !== 'workspace-write') return
+      if (platform !== 'linux') {
+        throw new GrantArgvError(
+          `directory grants are only implemented for the stock Linux bwrap backend, not ${platform}`,
+        )
+      }
+    },
+    mounts: ({ policy, runner }): readonly SandboxMount[] => {
+      if (presets.length === 0 || policy.mode !== 'workspace-write') return []
+      const plan = planFor(presets, paths, env, fs, workspaceWritableRoots(policy), true)
+      if (plan.issues.length > 0) throw new ToolchainGrantError(plan.issues)
+      if (plan.binds.length === 0) return []
+      if (runner !== 'bwrap') {
+        throw new GrantArgvError(
+          `runner is ${runnerLabel(runner)}, not the stock "bwrap" — a configured runnerCommand wrapper or a non-bwrap backend cannot carry directory grants`,
+        )
+      }
+      return plan.binds.map((bind) => ({ source: bind.source, target: bind.destination }))
+    },
+  }
+}
+
+export const name = 'toolchain-access'
+export const inject = ['sandbox']
+
+/**
+ * Mount the contributor on the compositor's registry.
+ * @param ctx - the plugin context; `sandbox` must be the compositor provider.
+ * @param config - the row configuration.
+ */
+export function apply(ctx: Context, config: Config): void {
+  const env = grantEnvFrom(homedir(), process.getuid?.() ?? -1, process.env)
+  const fs = nodeGrantFs()
+  logPlan(ctx, planFor(config.presets, config.paths, env, fs, [], false))
+  ctx.effect(() => mountsOf(ctx).contribute(toolchainContributor(config, env, fs)))
+}
