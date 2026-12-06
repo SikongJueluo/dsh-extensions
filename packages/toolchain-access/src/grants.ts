@@ -10,6 +10,7 @@ export const PRESET_IDS = [
   'cargo-cache',
   'pnpm-store',
   'pnpm-runtime-locks',
+  'just-runtime',
   'pnpm-engine',
   'gradle-cache',
   'gradle-jdks',
@@ -19,6 +20,13 @@ export const PRESET_IDS = [
 
 /** One enabled preset. */
 export type PresetId = (typeof PRESET_IDS)[number]
+
+const RUNTIME_DIR_PRESETS = [
+  'pnpm-runtime-locks',
+  'just-runtime',
+] as const satisfies readonly PresetId[]
+
+const RUNTIME_DIR_PRESET_SET: ReadonlySet<string> = new Set(RUNTIME_DIR_PRESETS)
 
 /** Ambient host facts the defaults derive from (validated, never trusted blindly). */
 export interface GrantEnv {
@@ -401,6 +409,12 @@ function derivePaths(
         }
         break
       }
+      case 'just-runtime': {
+        if (env.xdgRuntimeDir !== undefined && env.xdgRuntimeDir !== '') {
+          push(preset, joinDir(env.xdgRuntimeDir, 'just'), false, env.xdgRuntimeDir, 'lock-dir')
+        }
+        break
+      }
       case 'pnpm-engine': {
         const override = overrides.pnpmHome
         if (override !== undefined && override !== '') push(preset, override, true, '', 'none')
@@ -586,6 +600,31 @@ function stripSlashes(path: string): string {
   return stripped === '' ? '/' : stripped
 }
 
+/** Message for a runtime-dir preset with XDG_RUNTIME_DIR unset. `just` takes its tempdir from the same runtime dir; the message explains why the tool cannot be redirected by any plugin knob. */
+function runtimeDirUnsetMessage(preset: PresetId): string {
+  if (preset === 'just-runtime') {
+    return 'just-runtime needs a valid XDG_RUNTIME_DIR on the host: just would otherwise create its tempdir under /tmp, which inside the sandbox is a private per-call tmpfs — recipe temp files then never reach the host. just derives the directory from XDG_RUNTIME_DIR only; disable the preset or fix the runtime dir.'
+  }
+  return 'pnpm-runtime-locks needs a valid XDG_RUNTIME_DIR on the host: pnpm otherwise locks /tmp, which inside the sandbox is a private per-call tmpfs (split lock domain). Setting paths.pnpmRuntimeLocks cannot redirect pnpm — fix the runtime dir instead.'
+}
+
+/** Message for a runtime-dir preset whose XDG_RUNTIME_DIR fails the runtime-root conditions the tool itself applies. */
+function runtimeDirUnusableMessage(
+  preset: PresetId,
+  runtimeDir: string,
+  uid: number,
+  exists: boolean,
+): string {
+  if (preset === 'just-runtime') {
+    return exists
+      ? `just-runtime: ${runtimeDir} fails the runtime-root conditions (directory, uid ${uid}, owner write+search, group/other not writable); just would fall back to a private /tmp tempdir inside the sandbox — fix the runtime dir itself, just cannot be redirected from it`
+      : `just-runtime: ${runtimeDir} does not exist — just would fall back to a private /tmp tempdir inside the sandbox; fix the runtime dir itself`
+  }
+  return exists
+    ? `pnpm-runtime-locks: ${runtimeDir} fails pnpm's runtime-root conditions (directory, uid ${uid}, owner write+search, group/other not writable); pnpm would fall back to a private /tmp lock dir inside the sandbox (split lock domain) — fix the runtime dir itself, an explicit paths.pnpmRuntimeLocks cannot redirect pnpm`
+    : `pnpm-runtime-locks: ${runtimeDir} does not exist — pnpm would fall back to a private /tmp lock dir inside the sandbox (split lock domain); an explicit paths.pnpmRuntimeLocks cannot redirect pnpm`
+}
+
 export function resolveGrants(input: {
   presets: readonly PresetId[]
   overrides: Readonly<GrantOverrides>
@@ -629,55 +668,54 @@ export function resolveGrants(input: {
 
   let runtimeDirBroken = false
   let pnpmLockCanonical: string | undefined
-  const runtimePresetEnabled = presets.includes('pnpm-runtime-locks')
-  if (runtimePresetEnabled) {
+  for (const preset of RUNTIME_DIR_PRESETS) {
+    if (!presets.includes(preset)) continue
     if (env.xdgRuntimeDir === undefined) {
       runtimeDirBroken = true
       issues.push({
-        preset: 'pnpm-runtime-locks',
+        preset,
         path: '<unset>',
         reason: 'runtime-dir-unset',
-        message:
-          'pnpm-runtime-locks needs a valid XDG_RUNTIME_DIR on the host: pnpm otherwise locks /tmp, which inside the sandbox is a private per-call tmpfs (split lock domain). Setting paths.pnpmRuntimeLocks cannot redirect pnpm — fix the runtime dir instead.',
+        message: runtimeDirUnsetMessage(preset),
       })
-    } else {
-      try {
-        const runtimeStat = fs.stat(env.xdgRuntimeDir)
-        const pnpmUsable =
-          runtimeStat.isDirectory &&
-          runtimeStat.uid === env.uid &&
-          (runtimeStat.mode & 0o300) === 0o300 &&
-          (runtimeStat.mode & 0o022) === 0
-        if (!pnpmUsable) {
-          runtimeDirBroken = true
-          issues.push({
-            preset: 'pnpm-runtime-locks',
-            path: env.xdgRuntimeDir,
-            reason: 'runtime-dir-unwritable',
-            message: `pnpm-runtime-locks: ${env.xdgRuntimeDir} fails pnpm's runtime-root conditions (directory, uid ${env.uid}, owner write+search, group/other not writable); pnpm would fall back to a private /tmp lock dir inside the sandbox (split lock domain) — fix the runtime dir itself, an explicit paths.pnpmRuntimeLocks cannot redirect pnpm`,
-          })
-        } else {
-          const lockName = `pnpm-store-operation-locks-${env.uid}`
-          const derived = joinDir(env.xdgRuntimeDir, lockName)
-          try {
-            pnpmLockCanonical = fs.realpath(derived)
-          } catch {
-            try {
-              pnpmLockCanonical = joinDir(fs.realpath(env.xdgRuntimeDir), lockName)
-            } catch {
-              pnpmLockCanonical = derived
-            }
-          }
-        }
-      } catch {
+      continue
+    }
+    try {
+      const runtimeStat = fs.stat(env.xdgRuntimeDir)
+      const usable =
+        runtimeStat.isDirectory &&
+        runtimeStat.uid === env.uid &&
+        (runtimeStat.mode & 0o300) === 0o300 &&
+        (runtimeStat.mode & 0o022) === 0
+      if (!usable) {
         runtimeDirBroken = true
         issues.push({
-          preset: 'pnpm-runtime-locks',
+          preset,
           path: env.xdgRuntimeDir,
           reason: 'runtime-dir-unwritable',
-          message: `pnpm-runtime-locks: ${env.xdgRuntimeDir} does not exist — pnpm would fall back to a private /tmp lock dir inside the sandbox (split lock domain); an explicit paths.pnpmRuntimeLocks cannot redirect pnpm`,
+          message: runtimeDirUnusableMessage(preset, env.xdgRuntimeDir, env.uid, true),
         })
+      } else if (preset === 'pnpm-runtime-locks') {
+        const lockName = `pnpm-store-operation-locks-${env.uid}`
+        const derived = joinDir(env.xdgRuntimeDir, lockName)
+        try {
+          pnpmLockCanonical = fs.realpath(derived)
+        } catch {
+          try {
+            pnpmLockCanonical = joinDir(fs.realpath(env.xdgRuntimeDir), lockName)
+          } catch {
+            pnpmLockCanonical = derived
+          }
+        }
       }
+    } catch {
+      runtimeDirBroken = true
+      issues.push({
+        preset,
+        path: env.xdgRuntimeDir,
+        reason: 'runtime-dir-unwritable',
+        message: runtimeDirUnusableMessage(preset, env.xdgRuntimeDir, env.uid, false),
+      })
     }
   }
 
@@ -692,7 +730,7 @@ export function resolveGrants(input: {
   const shadows: ShadowResolved[] = []
 
   for (const entry of named) {
-    if (runtimeDirBroken && entry.preset === 'pnpm-runtime-locks') {
+    if (runtimeDirBroken && RUNTIME_DIR_PRESET_SET.has(entry.preset)) {
       continue
     }
     if (!isAbsolute(entry.path)) {

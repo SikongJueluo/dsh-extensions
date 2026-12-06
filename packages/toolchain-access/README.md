@@ -31,6 +31,7 @@ sandbox adapter               （super.confine() 官方行为原样保留）
 | `pnpm-store` | 开 | pnpm home 下 `store/` | 共享包 store（本仓这类 store 在 workspace 内的项目会自动按「已覆盖」扣除） |
 | `pnpm-runtime-locks` | 开 | `$XDG_RUNTIME_DIR/pnpm-store-operation-locks-<uid>` | pnpm 12 的 operation lock 域。**必须**绑定宿主原目录：绑到私有 `/tmp` 会拆散共享锁域。要求 `$XDG_RUNTIME_DIR` 满足 pnpm 自己的条件（本 uid 目录、属主可写可搜索、group/other 不可写——0775 会被 pnpm 拒绝回退 `/tmp`）；未设置或不合格时预设拒绝，且 **`paths.pnpmRuntimeLocks` 不能代为修复/迁移**（pnpm 的锁目录只由 `XDG_RUNTIME_DIR` 决定，override 只允许换拼写、不允许换位置）。`/run/user` 是 tmpfs，重启清空——confine 时受控自建 0700 锁目录 |
 | `pnpm-engine` | opt-in | 整个 pnpm home（`~/.local/share/pnpm`） | 冷装其他版本 pnpm 需要写 `package-manager-store/`、`global/v11`、`_tmp`。**含可执行 engine 副本**，属单独信任决定，永不默认；热缓存场景不需要它 |
+| `just-runtime` | 开 | `$XDG_RUNTIME_DIR/just` | just 1.x 的 recipe 临时目录根（`ExecutionContext::tempdir()`：runtime dir 下建 `just/`，再在其中建每次调用唯一的 `just<随机>` 子目录）。沙箱内 `/tmp` 是每次调用私有的 tmpfs，回退意味着临时文件出不了沙箱；绑定宿主 `just/` 后配方临时文件落在宿主 runtime dir。只授该子目录，父目录 `/run/user/<uid>`（SSH agent、Podman socket 等会话节点所在）与邻居保持只读；`/run/user` 是 tmpfs，重启清空——confine 时受控自建 0700 根。`XDG_RUNTIME_DIR` 未设置或不满足私有性条件（本 uid 目录、属主可写可搜索、group/other 不可写）时预设 fail-closed；just 的 tempdir 只由 `XDG_RUNTIME_DIR` 决定（`--tempdir` 是 per-invocation 配置，插件无从代答），无 `paths` 覆盖项。Podman 要写 `/run/user/<uid>/libpod`，不在本预设授权面 |
 | `gradle-cache` | 开 | `GRADLE_USER_HOME`/`~/.gradle` 下 `caches/`、`wrapper/`、`daemon/`、`native/`、`workers/`、`notifications/`、`kotlin-dsl/`、`.tmp/` | 构建缓存与全部文件锁、wrapper 发行版、daemon 注册表/日志、file-watching 状态、kotlin-dsl 编译缓存、临时区（`.tmp` 实测必需：根只读时构建失败在创建它）。**根目录保持只读**：`gradle.properties` 常含签名密码/仓库 token，本机还是 home-manager 的 nix store 符号链接 |
 | `gradle-jdks` | opt-in | `~/.gradle/jdks/` | Gradle 工具链自动下载的 JDK（tarball 中转 + 解包）。**含可执行内容**，与 pnpm-engine 同类的单独信任决定，永不默认，不在 gradle-cache 内 |
 | `maven-cache` | 开 | `~/.m2` 下 `repository/`、`wrapper/` | 本地仓库（依赖缓存、`.lastUpdated`、resolver 元数据）与 mvnw 发行版。**`settings.xml` 保持只读**（服务器凭据）；Maven 无标准环境变量，自定义位置用 `paths.mavenHome`（settings.xml 的 `<localRepository>` 迁移同样须显式配置） |
@@ -40,16 +41,16 @@ sandbox adapter               （super.confine() 官方行为原样保留）
 
 行配置对 `presets` 键的处理：
 
-- **省略**（不写这个键）：默认开启上表标「开」的八项常规缓存/state 预设
+- **省略**（不写这个键）：默认开启上表标「开」的九项常规缓存/state 预设
   （`uv-cache`、`typst-cache`、`cargo-cache`、`pnpm-store`、`pnpm-runtime-locks`、
-  `gradle-cache`、`maven-cache`、`semgrep-state`）。本包的 bundle/dev patch
-  都按此省略，由插件 schema 默认生效。
+  `just-runtime`、`gradle-cache`、`maven-cache`、`semgrep-state`）。本包的
+  bundle/dev patch 都按此省略，由插件 schema 默认生效。
 - **`presets: []`**：全部关闭，行为与官方 stock sandbox 逐字节一致。
 - **显式列表**：**精确替换**默认（不与默认叠加）；`pnpm-engine`（整个 pnpm
   home）与 `gradle-jdks`（自动下载的 JDK）是**整套工具链安装**，维持单独
   opt-in，永不默认。
 
-默认授权的含义：这八项**确切子树**对沙箱内**所有进程**可写（缓存本身也可含
+默认授权的含义：这九项**确切子树**对沙箱内**所有进程**可写（缓存本身也可含
 可执行内容，如构建脚本、wrapper 发行版）——不是打开 `~/.cache`、`~/.gradle`
 或任何父目录整体；父目录与邻居仍只读，`gradle.properties`、`settings.xml`、
 credentials 仍只读。`semgrep-state` 是唯一的**影子挂载**：宿主可写的只有
@@ -57,7 +58,7 @@ credentials 仍只读。`semgrep-state` 是唯一的**影子挂载**：宿主可
 只是前者的挂载点；宿主 `~/.semgrep/settings.yml`（可能含 token）既不可写也
 不可见。
 
-默认**不做可用性筛选**：任一启用的预设（含默认八项）无法兑现时，整个
+默认**不做可用性筛选**：任一启用的预设（含默认九项）无法兑现时，整个
 confined 命令 fail-closed，不会静默漏掉预设换取运行成功——典型如
 `pnpm-runtime-locks` 在 `$XDG_RUNTIME_DIR` 缺失或不合格时拒绝；非 Linux 平台
 或非 stock bwrap 布局（形状不同的 `runnerCommand`、Landlock/Seatbelt rung）下
@@ -104,7 +105,7 @@ settings.yml 在沙箱内不可见；不授 state 目录时启动即崩（settin
 - 缺失目录**不会**放宽父目录来迁就；也不会用 `--bind-try` 静默漏挂。要么在
   宿主准备好目录（见下），要么关预设。
 - `read-only` 模式不加任何写授权；显式 `presets: []` 时行为与官方逐字节一致
-  （省略 `presets` 则为八项默认，见上）。
+  （省略 `presets` 则为九项默认，见上）。
 
 ## 宿主准备（缺失目录怎么办）
 
@@ -182,9 +183,9 @@ pnpm build && pnpm check
 ```
 
 - dev overlay：`dsh --profile web --patch $PWD/packages/toolchain-access/dev.patch.yml --no-open --port <端口>`
-  （dev.patch.yml 省略 `presets`，走八项默认；要显式定制就在其 config 里写
+  （dev.patch.yml 省略 `presets`，走九项默认；要显式定制就在其 config 里写
   `presets: [...]`，`[]` = 全关，改后重启 dsh）。
 - 装进 profile：`dsh plugin --profile <profile> add ./packages/toolchain-access`，
-  未配置 `presets` 时八项缓存/state 即默认开启；Settings 的 `toolchain-sandbox`
+  未配置 `presets` 时九项缓存/state 即默认开启；Settings 的 `toolchain-sandbox`
   分区可缩减或关闭授权。本机 Nix overlay 优先于 Settings，需按上述接入计划删除
   旧的 `presets = [];` 后部署并重启。

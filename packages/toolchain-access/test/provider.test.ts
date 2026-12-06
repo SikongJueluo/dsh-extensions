@@ -72,6 +72,7 @@ const DEFAULT_ENTRIES: Record<string, FakeEntry> = {
   '/home/u/.cargo/.global-cache': { file: true, mode: 0o644 },
   '/home/u/.local/share/pnpm/store': { dir: true },
   '/run/user/1000': { dir: true, mode: 0o700 },
+  '/run/user/1000/just': { dir: true, mode: 0o700 },
   ...Object.fromEntries(
     ['caches', 'wrapper', 'daemon', 'native', 'workers', 'notifications', 'kotlin-dsl', '.tmp'].map(
       (sub) => [`/home/u/.gradle/${sub}`, { dir: true }],
@@ -97,6 +98,7 @@ const DEFAULT_BINDS: [source: string, destination: string][] = [
     '/run/user/1000/pnpm-store-operation-locks-1000',
     '/run/user/1000/pnpm-store-operation-locks-1000',
   ],
+  ['/run/user/1000/just', '/run/user/1000/just'],
   ['/home/u/.gradle/caches', '/home/u/.gradle/caches'],
   ['/home/u/.gradle/wrapper', '/home/u/.gradle/wrapper'],
   ['/home/u/.gradle/daemon', '/home/u/.gradle/daemon'],
@@ -372,13 +374,14 @@ describe('ToolchainAccessSandboxProvider.confine', () => {
 })
 
 describe('config default presets', () => {
-  it('omitting presets enables the eight ordinary cache/state presets, never the whole-toolchain presets', () => {
+  it('omitting presets enables the nine ordinary cache/state presets, never the whole-toolchain presets', () => {
     expect(DEFAULT_PRESETS).toEqual([
       'uv-cache',
       'typst-cache',
       'cargo-cache',
       'pnpm-store',
       'pnpm-runtime-locks',
+      'just-runtime',
       'gradle-cache',
       'maven-cache',
       'semgrep-state',
@@ -398,7 +401,7 @@ describe('config default presets', () => {
     ])
   })
 
-  it('the schema default reaches confine: binds for exactly the eight presets', async () => {
+  it('the schema default reaches confine: binds for exactly the nine presets', async () => {
     const provider = mountedProvider(Config({}), DEFAULT_ENTRIES)
     const result = await provider.confine(COMMAND, WS_POLICY)
     expect(result.enforcement).toBe('full')
@@ -450,7 +453,10 @@ describe('config default presets', () => {
     provider.grantEnv = grantEnvFrom('/home/u', 1000, {})
     await expect(provider.confine(COMMAND, WS_POLICY)).rejects.toMatchObject({
       code: 'TOOLCHAIN_GRANT_UNAVAILABLE',
-      issues: [{ preset: 'pnpm-runtime-locks', reason: 'runtime-dir-unset' }],
+      issues: [
+        { preset: 'pnpm-runtime-locks', reason: 'runtime-dir-unset' },
+        { preset: 'just-runtime', reason: 'runtime-dir-unset' },
+      ],
     })
   })
 })

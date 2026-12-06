@@ -199,6 +199,60 @@ describe('default derivation', () => {
     expect(result.issues[0]?.reason).toBe('runtime-dir-unset')
   })
 
+  it('just-runtime binds exactly $XDG_RUNTIME_DIR/just and prepares it 0700 at confine time', () => {
+    const standard = plan(['just-runtime'], {
+      '/run/user/1000': { dir: true, mode: 0o700 },
+      '/run/user/1000/just': dir({ mode: 0o700 }),
+    })
+    expect(standard.issues).toEqual([])
+    expect(standard.binds).toEqual([
+      { source: '/run/user/1000/just', destination: '/run/user/1000/just', preset: 'just-runtime' },
+    ])
+
+    const missing = plan(
+      ['just-runtime'],
+      { '/run/user/1000': { dir: true, mode: 0o700 } },
+      {
+        prepare: true,
+      },
+    )
+    expect(missing.issues).toEqual([])
+    expect(missing.binds.map((bind) => bind.source)).toEqual(['/run/user/1000/just'])
+    expect(missing.ensured).toEqual([{ path: '/run/user/1000/just', kind: 'lock-dir' }])
+  })
+
+  it('just-runtime fails closed when the runtime dir is unset, missing, or not private', () => {
+    const unset = plan(['just-runtime'], {}, { env: { xdgRuntimeDir: undefined } })
+    expect(unset.binds).toEqual([])
+    expect(unset.issues[0]?.reason).toBe('runtime-dir-unset')
+
+    const groupWritable = plan(['just-runtime'], { '/run/user/1000': { dir: true, mode: 0o775 } })
+    expect(groupWritable.binds).toEqual([])
+    expect(groupWritable.issues[0]?.reason).toBe('runtime-dir-unwritable')
+
+    const missingDir = plan(['just-runtime'], {})
+    expect(missingDir.binds).toEqual([])
+    expect(missingDir.issues[0]?.reason).toBe('runtime-dir-unwritable')
+
+    const foreign = plan(['just-runtime'], { '/run/user/1000': { dir: true, mode: 0o700, uid: 0 } })
+    expect(foreign.binds).toEqual([])
+    expect(foreign.issues[0]?.reason).toBe('runtime-dir-unwritable')
+  })
+
+  it('a broken runtime dir poisons both runtime-dir presets together (no partial grants)', () => {
+    const result = plan(['pnpm-runtime-locks', 'just-runtime'], {
+      '/run/user/1000': { dir: true, mode: 0o775 },
+      '/run/user/1000/pnpm-store-operation-locks-1000': { dir: true, mode: 0o700 },
+      '/run/user/1000/just': { dir: true, mode: 0o700 },
+    })
+    expect(result.binds).toEqual([])
+    expect(result.issues.map((issue) => issue.preset)).toEqual([
+      'pnpm-runtime-locks',
+      'just-runtime',
+    ])
+    expect(result.issues.every((issue) => issue.reason === 'runtime-dir-unwritable')).toBe(true)
+  })
+
   it('an explicit lock-dir override does NOT skip the runtime-root validation', () => {
     const groupWritable = plan(
       ['pnpm-runtime-locks'],
