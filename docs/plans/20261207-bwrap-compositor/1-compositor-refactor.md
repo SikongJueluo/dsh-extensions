@@ -120,7 +120,9 @@ bwrap 沙箱从"一个 provider 行"变成合成器：argv 装配与 stock 布�
 - 模型侧：`ctx.shellEnv.register` 提供 `DSH_SCRATCH`；一条 `systemPrompt.context` 说明"bash 的 `/tmp` 就是这个目录、文件工具用真实路径"。
 - 贡献者 `order: 200`，`target: '/tmp'`。（第 2 环开工时重新过一遍 loop-discuss，这条只是备忘，不构成契约。）
 
-## 独立评审记录
+## Review
+
+### 独立评审过程（2 轮）
 
 评审者未参与实现，基线为本契约全文，对照迁移前 revision `svulwwkzpzkm` 与两包实现。共 2 轮。
 
@@ -142,3 +144,29 @@ bwrap 沙箱从"一个 provider 行"变成合成器：argv 装配与 stock 布�
 评审独立复现：启用预设 + workspace-write 时 `baseCalls=0`、`aclPreparationCalls=0` 且不返回 argv；`presets: []` 与 read-only 正常进入 stock confine。金标准独立执行生成过程，3/3 案例与当前夹具一致。七项门禁复跑全部退出 0，两包测试 63/63 与 82/82。无阻塞项、无新增建议。
 
 手工宿主验收（缓存可写性、`git status`、`--dump-config` 行字段）未由评审代做，仍按「Acceptance / Manual」交用户确认。
+
+### Against expectations
+
+- Met：
+  - 合成器独占 `sandbox` 行：运行时 Inspect 显示 `bwrap-compositor` = `schema`，stock `@deepseek-ai/dsh-sandbox-local` = `inactive`。
+  - toolchain-access 降为贡献者：`toolchain-sandbox` = `schema`，投影出的 Config 只有 `presets` / `paths`；合成器行只有 stock 三字段。契约 Interface 第 7 条在真实宿主上成立。
+  - 迁移前后 argv 逐字一致：金标准夹具由旧实现生成并 3/3 复现，另有一条真实 contributor→compositor 的完整 argv 断言。
+  - 缓存授权行为不变：uv / cargo / nix / gradle / maven / just 六个路径实测 WRITABLE；`/etc` 仍 EROFS，未放宽别处。
+  - 边界全部守住：会话 `/tmp` 未动（沙箱内 `ls -A /tmp` 为空、marker 跨调用消失）、无第二个贡献者、`dsh-sandbox-local` 未改、`grants.ts` 与迁移前哈希一致。
+  - 自动化验收 6 条与门禁：`typecheck` 25 包、`build`、`test` 19 包（compositor 63 / toolchain-access 82）、`format:check`、`lint`、`check:comments`、`check:suppressions`、`check:client`、`check:pack`、`check:smoke` 全过。
+- Not met：无。
+- Carried（下一环之外，已单独记计划）：[宿主侧修复计划](../20261207-host-side-repairs.md) 的三项（`--dump-config` 只读模式、Inspect `fieldsOnly`、rustup shim 指向已 GC 的 glibc）。
+
+手测第 3 项用 Inspect Config 替代了 `dsh --profile web --dump-config`（后者在会话内 EROFS），替代理由与等价性已向用户说明并获接受。
+
+### Environment and harness
+
+- 新增 `pnpm check:patch-config`：扫描各 bundle 的 `cordis.patch.yml` / `dev.patch.yml`，要求带 `config` 的行只声明目标插件 `Config` schema 声明过的键，模块路径必须存在。已接线进 `check:quality`（第 14 步，排在 `build` 之后）并在 [quality-gates.md](../../decisions/quality-gates.md) 第 10 节记录范围与限制：它挡的是“键拼错 / schema 无此字段”，挡不住“被顶掉的行里用户设过的值没重述”。
+- [AGENTS.md](../../../AGENTS.md) 补两条指针：运行时 profile 在 `/run/user/<uid>/dsh/profile-<hash>/`，判断实际加载以 Cordis Inspect 的 Config 投影为准（`~/.dsh/profiles/<name>` 只是源）；只重建一个包用 `pnpm -C packages/<name> run build`。
+- 委派代理上下文耗尽（agent-3）的处理结论：直接换一个重派，不新增委派约定；该类重构仍可分发。
+- 未采纳：给 `cordis_inspect_query` 加 `fieldsOnly`（属上游范围，已进宿主侧修复计划）。
+
+### Input to the next loop
+
+- Big circle：不变。bwrap 沙箱已是可扩展的合成器，下一个能力是会话级 `/tmp` 贡献者。
+- New starting point：贡献者接缝已含 `preflight` 与 `mounts` 两段，`order` 显式；会话 `/tmp` 只需注册一个 `order: 200`、`target: '/tmp'` 的贡献者，不需要再碰 provider。设计备忘见本契约末节「下一环的输入」，开工前按 `loop-discuss` 重新过一遍。
