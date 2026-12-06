@@ -16,6 +16,7 @@ export const PRESET_IDS = [
   'gradle-jdks',
   'maven-cache',
   'semgrep-state',
+  'nix-cache',
 ] as const
 
 /** One enabled preset. */
@@ -39,6 +40,7 @@ export interface GrantEnv {
   cargoHome?: string
   pnpmHome?: string
   uvCache?: string
+  nixCacheHome?: string
   gradleUserHome?: string
   semgrepLogFile?: string
   semgrepVersionCache?: string
@@ -47,6 +49,7 @@ export interface GrantEnv {
 /** Explicit path overrides from the plugin row's `paths` config. */
 export interface GrantOverrides {
   uvCache?: string
+  nixCache?: string
   cargoHome?: string
   pnpmHome?: string
   pnpmStore?: string
@@ -352,6 +355,17 @@ function derivePaths(
       case 'typst-cache':
         push(preset, joinDir(cacheBase, 'typst'), false, cacheBase, 'cache-dir')
         break
+      case 'nix-cache': {
+        const nixHome = pickAnchor(overrides.nixCache, env.nixCacheHome)
+        push(
+          preset,
+          nixHome === undefined ? joinDir(cacheBase, 'nix') : joinDir(nixHome, 'nix'),
+          nixHome !== undefined,
+          nixHome === undefined ? cacheBase : joinDir(nixHome, 'nix'),
+          nixHome === undefined ? 'cache-dir' : 'none',
+        )
+        break
+      }
       case 'cargo-cache': {
         const cargoHome =
           overrides.cargoHome !== undefined && overrides.cargoHome !== ''
@@ -652,6 +666,9 @@ export function resolveGrants(input: {
     ...(input.env.cargoHome === undefined ? {} : { cargoHome: stripSlashes(input.env.cargoHome) }),
     ...(input.env.pnpmHome === undefined ? {} : { pnpmHome: stripSlashes(input.env.pnpmHome) }),
     ...(input.env.uvCache === undefined ? {} : { uvCache: stripSlashes(input.env.uvCache) }),
+    ...(input.env.nixCacheHome === undefined
+      ? {}
+      : { nixCacheHome: stripSlashes(input.env.nixCacheHome) }),
     ...(input.env.gradleUserHome === undefined
       ? {}
       : { gradleUserHome: stripSlashes(input.env.gradleUserHome) }),

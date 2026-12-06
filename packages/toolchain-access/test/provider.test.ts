@@ -83,6 +83,7 @@ const DEFAULT_ENTRIES: Record<string, FakeEntry> = {
   '/home/u/.cache/semgrep-state': { dir: true },
   '/home/u/.cache/semgrep_version': { file: true, mode: 0o644 },
   '/home/u/.semgrep': { dir: true },
+  '/home/u/.cache/nix': { dir: true },
 }
 
 const DEFAULT_BINDS: [source: string, destination: string][] = [
@@ -110,6 +111,7 @@ const DEFAULT_BINDS: [source: string, destination: string][] = [
   ['/home/u/.m2/repository', '/home/u/.m2/repository'],
   ['/home/u/.m2/wrapper', '/home/u/.m2/wrapper'],
   ['/home/u/.cache/semgrep_version', '/home/u/.cache/semgrep_version'],
+  ['/home/u/.cache/nix', '/home/u/.cache/nix'],
   ['/home/u/.cache/semgrep-state', '/home/u/.semgrep'],
 ]
 
@@ -374,7 +376,7 @@ describe('ToolchainAccessSandboxProvider.confine', () => {
 })
 
 describe('config default presets', () => {
-  it('omitting presets enables the nine ordinary cache/state presets, never the whole-toolchain presets', () => {
+  it('omitting presets enables the ten ordinary cache/state presets, never the whole-toolchain presets', () => {
     expect(DEFAULT_PRESETS).toEqual([
       'uv-cache',
       'typst-cache',
@@ -385,6 +387,7 @@ describe('config default presets', () => {
       'gradle-cache',
       'maven-cache',
       'semgrep-state',
+      'nix-cache',
     ])
     expect(Config({}).presets).toEqual(DEFAULT_PRESETS)
     expect(Config().presets).toEqual(DEFAULT_PRESETS)
@@ -401,7 +404,7 @@ describe('config default presets', () => {
     ])
   })
 
-  it('the schema default reaches confine: binds for exactly the nine presets', async () => {
+  it('the schema default reaches confine: binds for exactly the ten presets', async () => {
     const provider = mountedProvider(Config({}), DEFAULT_ENTRIES)
     const result = await provider.confine(COMMAND, WS_POLICY)
     expect(result.enforcement).toBe('full')
@@ -470,6 +473,8 @@ describe('grantEnvFrom', () => {
         CARGO_HOME: 'relative/path',
         PNPM_HOME: '',
         UV_CACHE_DIR: '/data/uv',
+        NIX_CACHE_HOME: '/data/nix-home',
+        NIX_STATE_HOME: '',
         SEMGREP_LOG_FILE: '/data/logs/semgrep.log',
         SEMGREP_VERSION_CACHE_PATH: 'relative/cache',
       }),
@@ -479,6 +484,7 @@ describe('grantEnvFrom', () => {
       xdgRuntimeDir: '/run/user/1000',
       xdgConfigHome: '/home/u/.config',
       uvCache: '/data/uv',
+      nixCacheHome: '/data/nix-home',
       semgrepLogFile: '/data/logs/semgrep.log',
     })
   })

@@ -338,6 +338,49 @@ describe('typst-cache', () => {
   })
 })
 
+describe('nix-cache', () => {
+  it.each([
+    [undefined, undefined, '/home/u/.cache/nix'],
+    [undefined, '/data/nix-cache', '/data/nix-cache/nix'],
+    ['/data/moved', undefined, '/data/moved/nix'],
+  ])(
+    'binds exactly the nix client cache for NIX_CACHE_HOME=%s, XDG_CACHE_HOME=%s',
+    (nixCacheHome, xdgCacheHome, cache) => {
+      const result = plan(
+        ['nix-cache'],
+        { [cache]: dir() },
+        { env: { nixCacheHome, xdgCacheHome } },
+      )
+      expect(result.issues).toEqual([])
+      expect(result.binds).toEqual([{ source: cache, destination: cache, preset: 'nix-cache' }])
+    },
+  )
+
+  it('prepares only the missing nix cache at confine time (never an explicit anchor)', () => {
+    const missing = plan(['nix-cache'], {}, { prepare: true })
+    expect(missing.issues).toEqual([])
+    expect(missing.ensured).toEqual([{ path: '/home/u/.cache/nix', kind: 'cache-dir' }])
+
+    const explicit = plan(
+      ['nix-cache'],
+      {},
+      { env: { nixCacheHome: '/data/nix-base' }, prepare: true },
+    )
+    expect(explicit.binds).toEqual([])
+    expect(explicit.ensured).toEqual([])
+    expect(explicit.issues[0]?.reason).toBe('missing')
+
+    const existingUnderEnv = plan(
+      ['nix-cache'],
+      { '/data/nix-base/nix': dir() },
+      { env: { nixCacheHome: '/data/nix-base' } },
+    )
+    expect(existingUnderEnv.issues).toEqual([])
+    expect(existingUnderEnv.binds.map((bind) => bind.source)).toEqual(['/data/nix-base/nix'])
+    expect(existingUnderEnv.ensured).toEqual([])
+  })
+})
+
 describe('fail-closed validation', () => {
   it('reports a missing path with the preset named', () => {
     const result = plan(['uv-cache'], {})

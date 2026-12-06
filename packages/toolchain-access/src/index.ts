@@ -55,6 +55,7 @@ export class ToolchainGrantError extends HarnessError {
 /** Explicit per-anchor path overrides (`paths` in the row config). */
 export interface PathsConfig {
   uvCache?: string
+  nixCache?: string
   cargoHome?: string
   pnpmHome?: string
   pnpmStore?: string
@@ -81,6 +82,7 @@ export const DEFAULT_PRESETS = [
   'gradle-cache',
   'maven-cache',
   'semgrep-state',
+  'nix-cache',
 ] as const satisfies readonly PresetId[]
 
 export const configFields = {
@@ -102,11 +104,14 @@ export const configFields = {
   presets: Schema.array(Schema.union([...PRESET_IDS]))
     .default([...DEFAULT_PRESETS])
     .description(
-      "Enabled writable-directory presets; the per-preset grant paths are in the package README. Omitted: the nine ordinary cache/state presets default on (uv-cache, typst-cache, cargo-cache, pnpm-store, pnpm-runtime-locks, just-runtime, gradle-cache, maven-cache, semgrep-state). presets: [] turns every preset off (stock sandbox); a non-empty list replaces the default exactly. pnpm-engine and gradle-jdks are whole toolchain installs and stay opt-in only, never default. Each enabled preset makes its exact directories writable for EVERY process in the sandbox under workspace-write, never a parent tree; semgrep-state instead mounts a private writable state directory over semgrep's data folder, so its credential-bearing settings.yml never becomes writable. A preset that cannot be honored (missing/invalid path, missing/invalid XDG_RUNTIME_DIR, non-stock backend) fails the confined command with a reason instead of being silently skipped.",
+      "Enabled writable-directory presets; the per-preset grant paths are in the package README. Omitted: the ten ordinary cache/state presets default on (uv-cache, typst-cache, cargo-cache, pnpm-store, pnpm-runtime-locks, just-runtime, gradle-cache, maven-cache, semgrep-state, nix-cache). presets: [] turns every preset off (stock sandbox); a non-empty list replaces the default exactly. pnpm-engine and gradle-jdks are whole toolchain installs and stay opt-in only, never default. Each enabled preset makes its exact directories writable for EVERY process in the sandbox under workspace-write, never a parent tree; semgrep-state instead mounts a private writable state directory over semgrep's data folder, so its credential-bearing settings.yml never becomes writable. A preset that cannot be honored (missing/invalid path, missing/invalid XDG_RUNTIME_DIR, non-stock backend) fails the confined command with a reason instead of being silently skipped.",
     ),
   paths: Schema.object({
     uvCache: Schema.string().description(
       'Explicit uv cache directory (default: paths from UV_CACHE_DIR, else <XDG_CACHE_HOME|~/.cache>/uv).',
+    ),
+    nixCache: Schema.string().description(
+      'Explicit nix client cache-base anchor for nix-cache (default: $NIX_CACHE_HOME, else <XDG_CACHE_HOME|~/.cache>; the grant is the nix subdirectory inside it). nix only creates the nix subdirectory; pre-create the anchor itself when it does not exist yet.',
     ),
     cargoHome: Schema.string().description(
       'Explicit CARGO_HOME anchor for cargo-cache (default: $CARGO_HOME, else ~/.cargo).',
@@ -162,6 +167,7 @@ export function grantEnvFrom(
     cargoHome: absolute(env.CARGO_HOME),
     pnpmHome: absolute(env.PNPM_HOME),
     uvCache: absolute(env.UV_CACHE_DIR),
+    nixCacheHome: absolute(env.NIX_CACHE_HOME),
     gradleUserHome: absolute(env.GRADLE_USER_HOME),
     semgrepLogFile: absolute(env.SEMGREP_LOG_FILE),
     semgrepVersionCache: absolute(env.SEMGREP_VERSION_CACHE_PATH),

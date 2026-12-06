@@ -1,7 +1,7 @@
 # dsh-toolchain-access
 
 DSH 沙箱的**窄目录授权**：让 `workspace-write` 下的命令可以写工具链共享缓存
-（uv、Typst、Cargo、pnpm、Gradle、Maven）与 Semgrep 的私有 state，而不需要每次撞
+（uv、Typst、Cargo、pnpm、Gradle、Maven、nix 客户端）与 Semgrep 的私有 state，而不需要每次撞
 EROFS 后申请 Full access。
 
 原理：替换 profile 里的 `sandbox` 行，挂一个 `LocalSandboxProvider` 子类。
@@ -36,21 +36,22 @@ sandbox adapter               （super.confine() 官方行为原样保留）
 | `gradle-jdks` | opt-in | `~/.gradle/jdks/` | Gradle 工具链自动下载的 JDK（tarball 中转 + 解包）。**含可执行内容**，与 pnpm-engine 同类的单独信任决定，永不默认，不在 gradle-cache 内 |
 | `maven-cache` | 开 | `~/.m2` 下 `repository/`、`wrapper/` | 本地仓库（依赖缓存、`.lastUpdated`、resolver 元数据）与 mvnw 发行版。**`settings.xml` 保持只读**（服务器凭据）；Maven 无标准环境变量，自定义位置用 `paths.mavenHome`（settings.xml 的 `<localRepository>` 迁移同样须显式配置） |
 | `semgrep-state` | 开 | `<cache>/semgrep-state` **bind 到**沙箱内 `~/.semgrep`（`XDG_CONFIG_HOME` 为已存在目录时为 `$XDG_CONFIG_HOME/.semgrep`）；另授 `<cache>/semgrep_version` 文件 | semgrep 每次启动都会**原子重写 settings.yml**（`mkstemp` 在数据目录内建临时文件 + rename），只读目录会在扫描开始前以 EROFS 崩溃（1.182.1 实测；Python 只 catch `PermissionError`，EROFS 是普通 `OSError`）。数据目录里的 `settings.yml` 可能含 API token，因此**宿主目录本身不授权**：私有 state 目录被挂到该路径，沙箱只写副本，宿主 settings.yml 在沙箱内不可见也不可写。版本检查缓存位于数据目录之外，单独授文件；不授它时 semgrep 会在版本检查阶段以同样方式崩掉。**登录态不跨沙箱**：`semgrep ci` 需 `SEMGREP_APP_TOKEN`（普通 `scan`、`--config=auto` 不需要） |
+| `nix-cache` | 开 | `$NIX_CACHE_HOME/nix`，否则 `$XDG_CACHE_HOME`/`~/.cache` 下 `nix/` | **nix 客户端**缓存根（fetcher-cache-v4/narinfo/binary-cache sqlite、flake-registry.json、eval-cache、tarball-cache、gitv3 等）。nix 是 daemon 架构：`nix build` 的实际构建由沙箱外的 nix daemon 执行，`/nix/store` 保持只读 bind、daemon socket 照常工作——客户端只缺这片缓存可写（不授时 `nix build nixpkgs#hello` 直接报 `unable to open database file`）。授权位置由 `NIX_CACHE_HOME`/宿主 XDG 缓存环境决定（nix 2.35 `getCacheDir()` 语义），重定位到别处只会继续 EROFS；nix 只自建 `nix` 子目录本身，confine 时受控自建 0755，锚点目录缺失时 nix 同样无法创建——须宿主预置 |
 
 ### `presets` 的默认语义（三种写法）
 
 行配置对 `presets` 键的处理：
 
-- **省略**（不写这个键）：默认开启上表标「开」的九项常规缓存/state 预设
+- **省略**（不写这个键）：默认开启上表标「开」的十项常规缓存/state 预设
   （`uv-cache`、`typst-cache`、`cargo-cache`、`pnpm-store`、`pnpm-runtime-locks`、
-  `just-runtime`、`gradle-cache`、`maven-cache`、`semgrep-state`）。本包的
+  `just-runtime`、`gradle-cache`、`maven-cache`、`semgrep-state`、`nix-cache`）。本包的
   bundle/dev patch 都按此省略，由插件 schema 默认生效。
 - **`presets: []`**：全部关闭，行为与官方 stock sandbox 逐字节一致。
 - **显式列表**：**精确替换**默认（不与默认叠加）；`pnpm-engine`（整个 pnpm
   home）与 `gradle-jdks`（自动下载的 JDK）是**整套工具链安装**，维持单独
   opt-in，永不默认。
 
-默认授权的含义：这九项**确切子树**对沙箱内**所有进程**可写（缓存本身也可含
+默认授权的含义：这十项**确切子树**对沙箱内**所有进程**可写（缓存本身也可含
 可执行内容，如构建脚本、wrapper 发行版）——不是打开 `~/.cache`、`~/.gradle`
 或任何父目录整体；父目录与邻居仍只读，`gradle.properties`、`settings.xml`、
 credentials 仍只读。`semgrep-state` 是唯一的**影子挂载**：宿主可写的只有
@@ -58,7 +59,7 @@ credentials 仍只读。`semgrep-state` 是唯一的**影子挂载**：宿主可
 只是前者的挂载点；宿主 `~/.semgrep/settings.yml`（可能含 token）既不可写也
 不可见。
 
-默认**不做可用性筛选**：任一启用的预设（含默认九项）无法兑现时，整个
+默认**不做可用性筛选**：任一启用的预设（含默认十项）无法兑现时，整个
 confined 命令 fail-closed，不会静默漏掉预设换取运行成功——典型如
 `pnpm-runtime-locks` 在 `$XDG_RUNTIME_DIR` 缺失或不合格时拒绝；非 Linux 平台
 或非 stock bwrap 布局（形状不同的 `runnerCommand`、Landlock/Seatbelt rung）下
@@ -66,17 +67,19 @@ confined 命令 fail-closed，不会静默漏掉预设换取运行成功——�
 `presets: []`；要收敛授权面，显式写出保留项的完整列表。后续层按 id 覆盖本行
 时 config 整体替换，`presets`/`paths` 都需按需重述。
 
-`paths` 可显式覆盖各锚点（`uvCache` / `cargoHome` / `pnpmHome` / `pnpmStore` /
-`pnpmRuntimeLocks` / `gradleUserHome` / `mavenHome` / `semgrepState` /
+`paths` 可显式覆盖各锚点（`uvCache` / `nixCache` / `cargoHome` / `pnpmHome` /
+`pnpmStore` / `pnpmRuntimeLocks` / `gradleUserHome` / `mavenHome` / `semgrepState` /
 `semgrepVersionCache`）；未覆盖时依次取宿主导出变量（`UV_CACHE_DIR`、
-`CARGO_HOME`、`PNPM_HOME`、`GRADLE_USER_HOME`、`XDG_*`、`SEMGREP_LOG_FILE`、
-`SEMGREP_VERSION_CACHE_PATH`）→ 内置默认。Java 侧实测：gradle 8.8 冷缓存
+`NIX_CACHE_HOME`、`CARGO_HOME`、`PNPM_HOME`、`GRADLE_USER_HOME`、`XDG_*`、
+`SEMGREP_LOG_FILE`、`SEMGREP_VERSION_CACHE_PATH`）→ 内置默认。Java 侧实测：gradle 8.8 冷缓存
 `help` 构建授权组成功、只读对照失败，并发双构建共享 `daemon/<v>/registry.bin`
 锁域；maven 预设按标准布局与 `~/.m2` 实际结构实现（本机无 mvn 二进制，未做
 真实构建验证）。Semgrep 侧实测（1.182.1）：`semgrep scan --config=auto` 在可写
 state 下成功；影子挂载下本地规则扫描退出 0 并找到 1 条 finding，宿主
 settings.yml 在沙箱内不可见；不授 state 目录时启动即崩（settings 原子写），不授
-版本缓存时扫描结束前崩。
+版本缓存时扫描结束前崩。nix 侧实测（2.35.6）：沙箱内 `nix build nixpkgs#hello
+--no-link` 直接报 `unable to open database file`（fetcher-cache-v4.sqlite），只授
+缓存子树后成功、`nix store ping` 照常走 daemon。
 
 ## 信任语义（使用默认授权前请读）
 
@@ -105,7 +108,7 @@ settings.yml 在沙箱内不可见；不授 state 目录时启动即崩（settin
 - 缺失目录**不会**放宽父目录来迁就；也不会用 `--bind-try` 静默漏挂。要么在
   宿主准备好目录（见下），要么关预设。
 - `read-only` 模式不加任何写授权；显式 `presets: []` 时行为与官方逐字节一致
-  （省略 `presets` 则为九项默认，见上）。
+  （省略 `presets` 则为十项默认，见上）。
 
 ## 宿主准备（缺失目录怎么办）
 
@@ -183,9 +186,9 @@ pnpm build && pnpm check
 ```
 
 - dev overlay：`dsh --profile web --patch $PWD/packages/toolchain-access/dev.patch.yml --no-open --port <端口>`
-  （dev.patch.yml 省略 `presets`，走九项默认；要显式定制就在其 config 里写
+  （dev.patch.yml 省略 `presets`，走十项默认；要显式定制就在其 config 里写
   `presets: [...]`，`[]` = 全关，改后重启 dsh）。
 - 装进 profile：`dsh plugin --profile <profile> add ./packages/toolchain-access`，
-  未配置 `presets` 时九项缓存/state 即默认开启；Settings 的 `toolchain-sandbox`
+  未配置 `presets` 时十项缓存/state 即默认开启；Settings 的 `toolchain-sandbox`
   分区可缩减或关闭授权。本机 Nix overlay 优先于 Settings，需按上述接入计划删除
   旧的 `presets = [];` 后部署并重启。
