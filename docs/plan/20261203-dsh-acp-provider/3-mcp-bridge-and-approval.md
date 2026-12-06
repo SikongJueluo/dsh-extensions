@@ -141,3 +141,36 @@ approvalEvidence(req: ApprovalRequest): ExternalCommandApprovalEvidence | undefi
 1. 在 `pnpm-workspace.yaml` 与 `packages/acp-provider` 引入 `@modelcontextprotocol/sdk` 与所需 DSH peer/dev 类型，落地本地回环 HTTP MCP 桥（`Server` + `StreamableHTTPServerTransport` + per-session Bearer token + 作用域工具过滤 + 无 `log` `ToolExecutionPipeline` 执行 + `session/resume` 重连）与 `session/request_permission` → `ctx.approval.request()` 审批桥，并完成 `packages/cmd-permit`、`packages/auto-permit` 的弱耦合适配、自动化单测与 `smoke.mjs` 升级；变更稳定后跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- **Met**：
+  - 核心变更已随 commit `nuzlwskm` 合入 `main`，交付基于 `@modelcontextprotocol/sdk@1.24.3` 的本地回环 HTTP MCP 桥（[mcp.ts](../../../packages/acp-provider/src/mcp.ts)）、`session/request_permission` → `ctx.approval.request()` 原生审批桥（[approval.ts](../../../packages/acp-provider/src/approval.ts)、[client.ts](../../../packages/acp-provider/src/client.ts)、[runtime.ts](../../../packages/acp-provider/src/runtime.ts)）以及 `packages/cmd-permit`、[packages/auto-permit](../../../packages/auto-permit/src/external.ts) 的零包依赖弱耦合适配。
+  - 边界基本守住：保持纯 Host 包、未建客户端工具卡片、维持 `inputModalities: ['text']`、未改 `auto-permit` 系统提示词、未改 `~/.dsh` / Nix flake / `pkgs.dsh-spinejit`。需如实备注两处细节：
+    1. 源码仅用 `node:http` 且打包产物 `lib/index.js` 不含 `express`，但依赖树经 `@modelcontextprotocol/sdk@1.24.3` 间接引入了 `express@5.3.0` 与 `express-rate-limit@7.5.1`；
+    2. 提交 `nuzlwskm` 误带入了无关计划文档 `docs/plans/20261204-preset-kit-model-menu-compat/1-host-menu-and-slot-parity.md`。
+  - 6 项自动化验收逐条实测通过（`dsh-acp-provider` 60 项单测 + `smoke.mjs` + `typecheck`、`dsh-cmd-permit` 19 项单测 + `typecheck`、`dsh-auto-permit` 356 项单测 + `notice-order.mjs` + `typecheck`，以及 `oxlint`、`oxfmt --check`、`check:comments`、`check:suppressions`、`fallow` 均通过）：
+    1. HTTP MCP 鉴权（`404` / `401` / `-32601`）、作用域工具过滤、`allow`/`deny` 覆盖、16k token 阈值告警、空列表 `mcpServers: []` 及后续回合动态补挂（`bridge.test.mjs`）；
+    2. 经 `ToolExecutionPipeline`（无 `log`）执行工具并透传 guard 拒绝，断言无 `tool/call` & `tool/result`、`deriveMessages()` 仅为 `['user', 'assistant']`、非活跃 turn 拒跑、abort 同步取消与清理排空、`session/close` 吊销旧 token 返回 `401`；
+    3. 子进程重启后 `session/resume` 换新端口与新 token 完成 `tools/list` + `tools/call`，旧 token 返回 `401`；
+    4. 原生审批桥覆盖 5 种 outcome 与缺 `allow_once`、原样保留字符串/数字 `id`、无审批服务与非活跃 turn fail-closed、abort 取消审批及 `approval/asked` / `approval/decided` 审计；
+    5. `cmd-permit` 与 `auto-permit` 复用命令证据并跳过 `agent.inject()`（`injected`/`appended` 均为空），`danger-full-access` 与非命令类退回人工，原生 `bash` 路径零回归；
+    6. `packages/acp-provider/smoke.mjs` 实跑覆盖模型发现、真实回环 HTTP MCP 调用与原生审批审计。
+- **Carried**：
+  - Loop 3 及前两轮的真实隔离 Web 人工验收红线尚未逐项签收，继续带入后续联调确认。
+  - 过程信号：仓库内无 Loop 3 独立审查的落盘记录（含 Loop 2 复盘约定的 `Round N · change-id <id>` 格式），且 `nuzlwskm` 误混入了另一条线的计划文档。
+  - 真实使用新发现的缺口：`web` profile 将 Host 全局层的 `@deepseek-ai/dsh-skill-filesystem` 设为 `disabled: true`、改由各 preset 自行挂载，而 `acp` preset 以 `plugins: []` 注册，导致 `acp` 会话缺少 depth 1 一级 skill、项目根目录 skill 与 preset 内置 skill（界面仅剩全局 `dsh-recursive-skills` 扫出的嵌套 skill 与全局 runtime skill）；并入下一轮修复。
+
+### Environment and harness
+
+- 按用户确认，以下环境与流程项不在本轮修改，一并带入下一轮处理：
+  - 修复 [scripts/check-quality.mjs](../../../scripts/check-quality.mjs) 的 `--only=` 解析，使其支持逗号分隔步骤名（并兼容重复传多个 `--only=`）。
+  - 计划目录路径说明：`docs/plan/20261203-dsh-acp-provider/` 保持原位不挪，避免打断既有相对链接。
+  - 流程约定：合入前以 `jj --no-pager show --stat` 核对变更文件边界，并在 `loop-iterate` 时同步记录独立审查轮次与结论。
+
+### Input to the next loop
+
+- **Big circle**：大圈目标不变。
+- **New starting point**：Loop 1–3 核心 Host 能力（`preset-kit`、`acp-provider` MVP、本地 HTTP MCP 桥、原生审批与 `cmd-permit` / `auto-permit` 复用）均已在 `main` 就绪。下一轮切 **Loop 4（纯 Host 闭环）**：在 `acp` preset 补齐 `skill-filesystem` 挂载 + 打通图片识别与文件上传透传（读取后端 `promptCapabilities`，映射 DSH `image` / `file` 内容块）+ `scripts/check-quality.mjs` 逗号参数小修；自定义工具卡片（新增客户端半插件与事件模型）留作独立的 **Loop 5**。
