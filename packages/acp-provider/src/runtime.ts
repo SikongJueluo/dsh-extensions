@@ -7,10 +7,12 @@ import { AcpClient, isRecord } from './client.js'
 import { SessionControls } from './config-options.js'
 import { parseCatalog } from './dialect.js'
 import { AcpMcpBridge } from './mcp.js'
+import { z } from 'zod'
 import type {
   AcpBackendSpec,
   AcpCatalog,
   AcpMode,
+  AcpPromptCapabilities,
   ActivePrompt,
   AcpTurn,
   ExternalCommandApprovalEvidence,
@@ -35,6 +37,7 @@ interface Generation {
   prompts: Map<string, ActivePrompt>
   mcp: McpGeneration
   catalog?: AcpCatalog
+  promptCapabilities?: AcpPromptCapabilities
 }
 
 interface Lease {
@@ -49,6 +52,33 @@ function sessionId(response: unknown): string {
     throw new LlmError('ACP session/new returned no sessionId', 'MALFORMED_RESPONSE')
   }
   return response.sessionId
+}
+
+const promptCapabilitiesWire = z.object({
+  agentCapabilities: z
+    .object({
+      promptCapabilities: z
+        .object({
+          image: z.boolean().nullish(),
+          embeddedContext: z.boolean().nullish(),
+        })
+        .nullish(),
+    })
+    .nullish(),
+})
+
+function promptCapabilities(initialized: unknown): AcpPromptCapabilities | undefined {
+  const parsed = promptCapabilitiesWire.parse(initialized)
+  const capabilities = parsed.agentCapabilities?.promptCapabilities
+  if (!capabilities) return undefined
+  return {
+    ...(capabilities.image !== null && capabilities.image !== undefined
+      ? { image: capabilities.image }
+      : {}),
+    ...(capabilities.embeddedContext !== null && capabilities.embeddedContext !== undefined
+      ? { embeddedContext: capabilities.embeddedContext }
+      : {}),
+  }
 }
 
 function aborted(signal: AbortSignal): void {
@@ -101,7 +131,9 @@ export class AcpRuntime {
             await this.closeSession(gen.client, id)
           }
         }
-        return gen.catalog
+        return gen.promptCapabilities
+          ? { ...gen.catalog, promptCapabilities: gen.promptCapabilities }
+          : gen.catalog
       }),
     )
   }
@@ -148,7 +180,7 @@ export class AcpRuntime {
           'session/prompt',
           {
             sessionId: id,
-            prompt: [{ type: 'text', text: turn.text }],
+            prompt: turn.prompt,
           },
           finish,
         )
@@ -389,6 +421,7 @@ export class AcpRuntime {
       if (!isRecord(initialized) || initialized.protocolVersion !== 1) {
         throw new LlmError('ACP backend did not negotiate protocol version 1', 'INVALID_RESPONSE')
       }
+      gen.promptCapabilities = promptCapabilities(initialized)
       return gen
     } catch (cause) {
       gen.client.stop()

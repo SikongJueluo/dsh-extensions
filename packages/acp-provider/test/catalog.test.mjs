@@ -26,7 +26,11 @@ const user = (text) => ({ id: text, role: 'user', content: [{ type: 'text', text
 const source = () => ({
   cwd: '/work',
   mode: 'plan',
-  admitted: new Set(['second', 'third', 'system reminder', 'image-ask']),
+  inputs: new Map([
+    ['second', user('second')],
+    ['third', user('third')],
+    ['image-ask', user('image-ask')],
+  ]),
 })
 
 describe('ACP adapter boundary', () => {
@@ -50,7 +54,11 @@ describe('ACP adapter boundary', () => {
       {
         catalog: async () => antigravityDialect.parseCatalog(wire),
         async prompt(turn, update) {
-          expect(turn.text).toBe('second\nthird')
+          expect(turn.prompt).toEqual([
+            { type: 'text', text: 'second' },
+            { type: 'text', text: '\n' },
+            { type: 'text', text: 'third' },
+          ])
           update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 't' } })
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a' } })
           update({ sessionUpdate: 'tool_call_update', toolCallId: 'foo', status: 'completed' })
@@ -106,6 +114,7 @@ describe('ACP adapter boundary', () => {
     const adapter = new AcpLlmAdapter(
       {},
       {
+        catalog: async () => antigravityDialect.parseCatalog(wire),
         async prompt(turn) {
           mode = 'plan'
           expect(turn.mode).toBe('plan')
@@ -122,6 +131,7 @@ describe('ACP adapter boundary', () => {
     const adapter = new AcpLlmAdapter(
       {},
       {
+        catalog: async () => antigravityDialect.parseCatalog(wire),
         async prompt(turn, update) {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'live' } })
           turn.signal.addEventListener('abort', cancelled.resolve, { once: true })
@@ -145,10 +155,11 @@ describe('ACP adapter boundary', () => {
       await returned
     }
   })
-  it('does not send title, missing-session, mixed-media or stale prompts to ACP', async () => {
+  it('does not send title, missing-session or stale prompts to ACP', async () => {
     const adapter = new AcpLlmAdapter(
       {},
       {
+        catalog: async () => antigravityDialect.parseCatalog(wire),
         prompt() {
           throw new Error('unexpected call')
         },
@@ -158,7 +169,54 @@ describe('ACP adapter boundary', () => {
     for (const changes of [
       { purpose: 'title' },
       { sessionId: undefined },
+      { messages: [user('old'), { role: 'assistant', content: [] }] },
+    ]) {
+      await expect(
+        Array.fromAsync(adapter.stream({ ...options, ...changes })),
+      ).rejects.toMatchObject({ name: 'LlmError' })
+    }
+  })
+  it('projects image blocks into text-only placeholders for a text-only backend', async () => {
+    const sent = []
+    const adapter = new AcpLlmAdapter(
+      {},
       {
+        catalog: async () => antigravityDialect.parseCatalog(wire),
+        async prompt(turn) {
+          sent.push(...turn.prompt)
+          return { stopReason: 'end_turn' }
+        },
+      },
+      () => ({
+        cwd: '/work',
+        mode: 'plan',
+        inputs: new Map([
+          [
+            'image-ask',
+            {
+              id: 'image-ask',
+              role: 'user',
+              content: [
+                { type: 'text', text: 'describe' },
+                {
+                  type: 'image',
+                  attachment: {
+                    attachmentId: 'sha256:0123feed',
+                    mediaType: 'image/png',
+                    bytes: 3,
+                    width: 8,
+                    height: 8,
+                  },
+                },
+              ],
+            },
+          ],
+        ]),
+      }),
+    )
+    await Array.fromAsync(
+      adapter.stream({
+        ...options,
         messages: [
           {
             id: 'image-ask',
@@ -166,13 +224,12 @@ describe('ACP adapter boundary', () => {
             content: [{ type: 'text', text: 'describe' }, { type: 'image' }],
           },
         ],
-      },
-      { messages: [user('old'), { role: 'assistant', content: [] }] },
-    ]) {
-      await expect(
-        Array.fromAsync(adapter.stream({ ...options, ...changes })),
-      ).rejects.toMatchObject({ name: 'LlmError' })
-    }
+      }),
+    )
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toEqual({ type: 'text', text: 'describe' })
+    expect(sent[1].type).toBe('text')
+    expect(sent[1].text).toContain('image omitted because this model accepts text only')
   })
 })
 

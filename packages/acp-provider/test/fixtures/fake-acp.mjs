@@ -165,9 +165,18 @@ for await (const line of lines) {
   const sessionId = params?.sessionId
   if (method === 'initialize') {
     assert.equal(params.protocolVersion, 1)
+    const promptCapabilities =
+      behavior === 'image-capable'
+        ? { image: true, audio: false, embeddedContext: true }
+        : behavior === 'no-capabilities'
+          ? undefined
+          : { image: false, audio: false, embeddedContext: true }
     result(id, {
       protocolVersion: 1,
-      agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } },
+      agentCapabilities: {
+        sessionCapabilities: { resume: {}, close: {} },
+        ...(promptCapabilities ? { promptCapabilities } : {}),
+      },
     })
   } else if (method === 'session/new') {
     const created = `acp-${process.pid}-${++serial}`
@@ -246,7 +255,7 @@ for await (const line of lines) {
     }
   } else if (method === 'session/prompt') {
     assert.ok(sessions.has(sessionId))
-    const text = params.prompt.map((block) => block.text).join('')
+    const text = params.prompt.map((block) => (block.type === 'text' ? block.text : '')).join('')
     update(sessionId, { sessionUpdate: 'usage_update', used: 16, size: 1048576 })
     if (text !== 'hold') {
       update(sessionId, {

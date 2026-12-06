@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, projectFilesToText } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { SessionStore } from '@deepseek-ai/dsh-session'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
@@ -17,6 +17,62 @@ import { z } from 'zod'
 
 const fake = fileURLToPath(new URL('./fake-acp.mjs', import.meta.url))
 const route = 'acp-antigravity'
+
+/**
+ * Structural AttachmentStore double: records request-image reads, serves
+ * prepared bytes, and exposes configurable host paths.
+ */
+export function makeAttachmentStore() {
+  return {
+    imageLimits: {
+      maxImageBytes: 2 ** 30,
+      maxImagesPerMessage: 8,
+      maxMessageImageBytes: 2 ** 31,
+      maxImagePixels: 100_000_000,
+      maxImageDimension: 16_384,
+      mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
+    },
+    imageRequests: [],
+    nextResult: undefined,
+    nextError: undefined,
+    hideFiles: false,
+    hideImages: false,
+    async validateImage() {},
+    async saveImage() {
+      throw new Error('double store cannot save images')
+    },
+    async readImage() {
+      throw new Error('double store cannot read images')
+    },
+    imageHostPath(ref) {
+      return this.hideImages
+        ? undefined
+        : `/tmp/fake-images/${String(ref.attachmentId).replaceAll(':', '')}`
+    },
+    fileHostPath(ref) {
+      return this.hideFiles
+        ? undefined
+        : `/tmp/fake-files/${String(ref.attachmentId).replaceAll(':', '')}/${ref.name}`
+    },
+    async readImageRequest(ref, target, signal) {
+      this.imageRequests.push({ ref, target, signal })
+      if (this.nextError) throw this.nextError
+      const result = this.nextResult ?? {
+        variantId: `variant:${ref.attachmentId}:1`,
+        attachment: ref,
+        data: Buffer.from(`png-bytes:${ref.attachmentId}`),
+        mediaType: 'image/png',
+        bytes: 20,
+        width: target.width,
+        height: target.height,
+        depth: 'uchar',
+        space: 'srgb',
+        hasAlpha: false,
+      }
+      return structuredClone(result)
+    },
+  }
+}
 
 async function readJournal(path) {
   let contents
@@ -44,6 +100,7 @@ export async function makeHost(plugin, options = {}) {
     systemPromptAppend: 'Fixture appendix',
     ...options.backend,
   }
+  const attachments = options.attachments ?? makeAttachmentStore()
   const adapters = new Map()
   const presets = new Map()
   const agents = new Map()
@@ -91,6 +148,7 @@ export async function makeHost(plugin, options = {}) {
       }
     },
   })
+  if (options.attachments !== null) root.provide('attachments', attachments)
   root.provide('storageDomain', {
     open: async (spec) => {
       assert.equal(spec.name, 'acp_provider')
@@ -169,6 +227,7 @@ export async function makeHost(plugin, options = {}) {
     presets,
     directory,
     backend,
+    attachments,
     trace,
     audit: () => readJournal(auditJournal),
     cleanup,
@@ -213,23 +272,30 @@ export async function makeHost(plugin, options = {}) {
     },
     async turn(sessionId, text, overrides = {}) {
       const agent = agents.get(sessionId)
-      const { session } = agent
-      const position = { turn: root.agents.turnBoundaryOf(session).lastTurn + 1, step: 1 }
-      session.append('turn/start', { turn: position.turn })
-      session.append('step/start', position)
-      const selected = {
+      const { projectFiles = false, ...selected } = {
         provider: route,
         model: 'gemini-4-neon',
         reasoningEffort: 'high',
         ...overrides,
       }
+      const requestMessages = () => {
+        const messages = agent.session.deriveMessages()
+        return projectFiles
+          ? projectFilesToText(messages, (ref) => attachments.fileHostPath(ref))
+          : messages
+      }
+      const { session } = agent
+      const position = { turn: root.agents.turnBoundaryOf(session).lastTurn + 1, step: 1 }
+      session.append('turn/start', { turn: position.turn })
+      session.append('step/start', position)
       const signal = selected.signal ?? new AbortController().signal
       let toolSet
       let reason = { kind: 'interrupted' }
       try {
         for (const part of Array.isArray(text) ? text : [text]) {
+          const content = typeof part === 'string' ? [{ type: 'text', text: part }] : part
           const message = createUserMessage({
-            content: [{ type: 'text', text: part }],
+            content,
             source: { kind: 'user' },
           })
           session.append('user/message', message, { surfaceOp: 'append' })
@@ -248,7 +314,7 @@ export async function makeHost(plugin, options = {}) {
           ...selected,
           signal,
           sessionId,
-          messages: session.deriveMessages(),
+          messages: requestMessages(),
         }))
           chunks.push(chunk)
         reason = chunks.at(-1)?.reason ?? reason

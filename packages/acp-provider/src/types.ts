@@ -1,6 +1,11 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 
+export interface AcpPromptCapabilities {
+  readonly image?: boolean
+  readonly embeddedContext?: boolean
+}
+
 export interface AcpCatalogModel {
   readonly id: string
   readonly name: string
@@ -13,6 +18,12 @@ export interface AcpCatalog {
   readonly defaultModel?: string
   readonly defaultEffort?: string
   readonly contextWindow?: number
+  readonly promptCapabilities?: AcpPromptCapabilities
+}
+
+export interface AcpPromptBlock {
+  readonly type: 'text' | 'image' | 'resource_link'
+  readonly [key: string]: unknown
 }
 
 export interface AcpToolsConfig {
@@ -21,6 +32,15 @@ export interface AcpToolsConfig {
   readonly deny?: readonly string[]
   readonly serverName?: string
   readonly warnTokenThreshold?: number
+}
+
+export interface AcpSkillsConfig {
+  readonly enabled?: boolean
+  readonly customSkillDirs?: readonly string[]
+}
+
+export interface AcpCapabilitiesOverride {
+  readonly image?: boolean
 }
 
 export interface ExternalCommandApprovalEvidence {
@@ -50,6 +70,8 @@ export interface AcpBackendSpec {
   readonly idleShutdownMs?: number
   readonly dialect?: AcpDialect
   readonly tools?: AcpToolsConfig
+  readonly skills?: AcpSkillsConfig
+  readonly capabilities?: AcpCapabilitiesOverride
 }
 
 export interface SessionMapping {
@@ -72,7 +94,7 @@ export interface AcpTurn {
   mode: AcpMode
   model: string
   effort?: string
-  text: string
+  prompt: readonly AcpPromptBlock[]
   agent: Agent
   signal: AbortSignal
   toolSet?: ResolvedToolSet

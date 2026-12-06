@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict'
 import plugin from './lib/index.js'
-import { makeHost } from './test/fixtures/host.mjs'
+import { makeAttachmentStore, makeHost } from './test/fixtures/host.mjs'
 import { registerTool, verdictInput } from './test/fixtures/tools.mjs'
 
-const host = await makeHost(plugin, { tools: true, approval: true })
+const store = makeAttachmentStore()
+const host = await makeHost(plugin, {
+  tools: true,
+  approval: true,
+  fixtureBehavior: 'image-capable',
+  attachments: store,
+})
 try {
   assert.equal(host.presets.get('acp').policy.models.exclusive, true)
+  assert.deepEqual(host.presets.get('acp').plugins, [
+    { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+  ])
   const models = await host.adapter.listModels('acp-antigravity')
   assert.ok(models.some(({ id }) => id === 'gemini-4-neon'))
+  assert.deepEqual(models[0].inputModalities, ['text', 'image'])
   const { agent } = host.addSession('smoke')
   registerTool(
     agent.ctx,
@@ -42,8 +52,41 @@ try {
     (await host.audit()).map(({ type }) => type),
     ['approval/asked', 'approval/decided'],
   )
+
+  host.addSession('attachments')
+  await host.turn(
+    'attachments',
+    [
+      [
+        { type: 'text', text: '看图读文件' },
+        {
+          type: 'image',
+          attachment: {
+            attachmentId: 'sha256:smoke01',
+            mediaType: 'image/png',
+            bytes: 12,
+            width: 512,
+            height: 256,
+          },
+        },
+        {
+          type: 'file',
+          attachment: { attachmentId: 'sha256:smoke02', name: 'brief.md', bytes: 77 },
+        },
+      ],
+    ],
+    { projectFiles: true },
+  )
+  const prompt = rows
+    .concat(await host.trace())
+    .findLast(({ method }) => method === 'session/prompt').params.prompt
+  assert.ok(prompt.some((block) => block.type === 'image' && block.mimeType === 'image/png'))
+  const link = prompt.find((block) => block.type === 'resource_link')
+  assert.match(link.uri, /^file:\/\//u)
+  assert.equal(link.name, 'brief.md')
+  assert.equal(store.imageRequests.length, 1)
   console.log(
-    'dsh-acp-provider smoke: discovered models, called a tool over HTTP MCP, and audited a native approval',
+    'dsh-acp-provider smoke: discovered models, mounted skills, called a tool over HTTP MCP, audited a native approval, and relayed image plus file blocks',
   )
 } finally {
   await host.cleanup()

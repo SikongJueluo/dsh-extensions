@@ -35,7 +35,8 @@ const argv = process.argv.slice(2)
 const failFast = argv.includes('--fail-fast')
 const only = argv
   .filter((arg) => arg.startsWith('--only='))
-  .map((arg) => arg.slice('--only='.length))
+  .flatMap((arg) => arg.slice('--only='.length).split(','))
+  .filter((name) => name !== '')
 
 if (argv.includes('--list')) {
   for (const step of STEPS)

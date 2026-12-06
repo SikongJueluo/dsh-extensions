@@ -1,6 +1,11 @@
 import Schema from '@deepseek-ai/schemastery'
 import { antigravityDialect } from './dialect.js'
-import type { AcpBackendSpec, AcpToolsConfig } from './types.js'
+import type {
+  AcpBackendSpec,
+  AcpCapabilitiesOverride,
+  AcpSkillsConfig,
+  AcpToolsConfig,
+} from './types.js'
 
 export interface BackendConfig {
   enabled?: boolean
@@ -13,6 +18,8 @@ export interface BackendConfig {
   maxActiveSessions?: number
   idleShutdownMs?: number
   tools?: AcpToolsConfig
+  skills?: AcpSkillsConfig
+  capabilities?: AcpCapabilitiesOverride
 }
 
 export interface Config {
@@ -37,6 +44,13 @@ export const Config = Schema.object({
         deny: Schema.array(Schema.string()),
         serverName: Schema.string().default('dsh'),
         warnTokenThreshold: Schema.natural().default(16_000),
+      }),
+      skills: Schema.object({
+        enabled: Schema.boolean().default(true),
+        customSkillDirs: Schema.union([Schema.never(), Schema.array(Schema.string())]),
+      }),
+      capabilities: Schema.object({
+        image: Schema.boolean(),
       }),
     }),
   ).default({}),

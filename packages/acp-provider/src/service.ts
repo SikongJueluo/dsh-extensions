@@ -1,6 +1,8 @@
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type {} from '@deepseek-ai/dsh-session-projection'
@@ -70,35 +72,52 @@ export class AcpProviderService extends Service {
     const provider = `acp-${spec.id}`
     const presetId = spec.presetId ?? provider
     const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence)
-    const stepInputs = new WeakMap<Agent['session'], Set<string>>()
+    const stepInputs = new WeakMap<Agent['session'], Map<string, UserMessage>>()
     const stepTools = new WeakMap<Agent['session'], { signal: AbortSignal; set: ResolvedToolSet }>()
     const readMode = (session: Agent['session']) =>
       modeFor(
         ctx.sessionProjections.snapshot(session, ['permissions']).values.permissions?.currentValue,
       )
-    const adapter = new AcpLlmAdapter(spec, runtime, (id, signal) => {
-      const agent = ctx.agents.get(id)
-      if (!agent) throw new LlmError(`No live DSH session ${id}`, 'INVALID_REQUEST')
-      if (ctx.presetKit.presetForAgent(agent) !== presetId)
-        throw new LlmError(`Provider ${provider} requires preset ${presetId}`, 'INVALID_REQUEST')
-      const { session } = agent
-      const cwd = ctx.get('workingDirectory')?.get(session) ?? session.header.cwd
-      if (!cwd) throw new LlmError('ACP requires a session working directory', 'INVALID_REQUEST')
-      const step = stepTools.get(session)
-      return {
-        agent,
-        cwd,
-        mode: readMode(session),
-        admitted: stepInputs.get(session),
-        toolSet: step && step.signal === signal ? step.set : undefined,
-      }
-    })
+    const adapter = new AcpLlmAdapter(
+      spec,
+      runtime,
+      (id, signal) => {
+        const agent = ctx.agents.get(id)
+        if (!agent) throw new LlmError(`No live DSH session ${id}`, 'INVALID_REQUEST')
+        if (ctx.presetKit.presetForAgent(agent) !== presetId)
+          throw new LlmError(`Provider ${provider} requires preset ${presetId}`, 'INVALID_REQUEST')
+        const { session } = agent
+        const cwd = ctx.get('workingDirectory')?.get(session) ?? session.header.cwd
+        if (!cwd) throw new LlmError('ACP requires a session working directory', 'INVALID_REQUEST')
+        const step = stepTools.get(session)
+        return {
+          agent,
+          cwd,
+          mode: readMode(session),
+          inputs: stepInputs.get(session),
+          toolSet: step && step.signal === signal ? step.set : undefined,
+        }
+      },
+      () => ctx.get('attachments') satisfies AttachmentStore | undefined,
+    )
+    const skillPlugin =
+      spec.skills?.enabled === false
+        ? []
+        : [
+            {
+              id: 'skill-filesystem',
+              name: '@deepseek-ai/dsh-skill-filesystem',
+              ...(spec.skills?.customSkillDirs?.length
+                ? { config: { customSkillDirs: [...spec.skills.customSkillDirs] } }
+                : {}),
+            },
+          ]
     return ctx.effect(async function* () {
       yield () => runtime.dispose()
       yield await ctx.presetKit.definePreset({
         id: presetId,
         name: spec.displayName,
-        plugins: [],
+        plugins: skillPlugin,
         policy: {
           models: { allowProviders: [provider], exclusive: true },
           features: {
@@ -119,12 +138,13 @@ export class AcpProviderService extends Service {
         if (event.type === 'step/start') {
           const agent = ctx.agents.get(session.id)
           if (agent?.session === session && ctx.presetKit.presetForAgent(agent) === presetId)
-            stepInputs.set(session, new Set())
+            stepInputs.set(session, new Map())
         } else if (event.type === 'step/end' || event.type === 'turn/end') {
           stepInputs.delete(session)
           stepTools.delete(session)
         } else if (event.type === 'user/message' && event.surfaceOp === 'append') {
-          stepInputs.get(session)?.add(event.data.id)
+          const inputs = stepInputs.get(session)
+          if (inputs !== undefined) inputs.set(event.data.id, event.data)
         } else if (
           event.type === 'permission/preset' ||
           event.type === 'sandbox/mode' ||

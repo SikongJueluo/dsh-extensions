@@ -1,17 +1,32 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { LlmAdapter, LlmError, ReasoningEffortId, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { longEdgeDimensions } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import {
+  LlmAdapter,
+  LlmError,
+  ReasoningEffortId,
+  fileHandleText,
+  offloadedImageText,
+  requestImageHandleText,
+  resolveRetryPolicy,
+  textOnlyImageText,
+} from '@deepseek-ai/dsh-llm'
 import type {
+  ContentBlock,
   GenerateOptions,
+  ImageAttachmentAccess,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
   StreamChunk,
   TokenUsage,
+  UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import type { AcpRuntime } from './runtime.js'
-import type { AcpBackendSpec, AcpCatalogModel, AcpMode } from './types.js'
+import type { AcpBackendSpec, AcpCatalogModel, AcpMode, AcpPromptBlock } from './types.js'
 
 const count = z.number().int().nonnegative()
 const optionalCount = count.nullish().transform((value) => value ?? undefined)
@@ -52,33 +67,212 @@ function isUserInput(message: { role: string; source?: { kind: string } }): bool
   return message.role === 'user' && message.source?.kind !== 'runtime-context'
 }
 
-function promptText(
-  messages: GenerateOptions['messages'],
-  admitted: ReadonlySet<string> | undefined,
-): string {
-  const text = messages
-    .filter(
-      (message) => message.id !== undefined && admitted?.has(message.id) && isUserInput(message),
-    )
-    .map((message) =>
-      message.content
-        .map((block) => {
-          if (block.type !== 'text')
-            throw new LlmError(
-              `ACP supports text input only, not ${block.type}`,
-              'UNSUPPORTED_CONTENT',
-            )
-          return block.text
-        })
-        .join(''),
-    )
-    .join('\n')
-  if (!text.trim()) throw new LlmError('No new user text for ACP session/prompt', 'INVALID_REQUEST')
-  return text
+const REQUEST_IMAGE_LONG_EDGE = 2048
+const REQUEST_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+
+type RequestImageVersion = Awaited<ReturnType<AttachmentStore['readImageRequest']>>
+
+function imageAccess(
+  attachments: AttachmentStore,
+  ref: ImageAttachmentRef,
+): ImageAttachmentAccess | undefined {
+  const hostPath = attachments.imageHostPath(ref)
+  return hostPath === undefined ? undefined : { readonlyPath: hostPath }
 }
 
-function info(provider: string, model: AcpCatalogModel): LlmModelInfo {
-  return { provider, id: model.id, name: model.name, inputModalities: ['text'] }
+function offloadedImageIndexes(
+  message: GenerateOptions['messages'][number],
+): Set<number> | undefined {
+  if (message.id === undefined) return undefined
+  const indexes = new Set<number>()
+  let index = 0
+  for (const block of message.content) {
+    if (block.type !== 'image') continue
+    if (block.offloaded === true) indexes.add(index)
+    index++
+  }
+  return indexes.size > 0 ? indexes : undefined
+}
+
+/** Latest per-occurrence offload marks keyed by message id, from the derived request messages. */
+function offloadedByMessage(messages: GenerateOptions['messages']): Map<string, Set<number>> {
+  const marks = new Map<string, Set<number>>()
+  for (const message of messages) {
+    const indexes = offloadedImageIndexes(message)
+    if (indexes !== undefined && message.id !== undefined) marks.set(message.id, indexes)
+  }
+  return marks
+}
+
+async function readImageVersions(
+  refs: readonly ImageAttachmentRef[],
+  attachments: AttachmentStore,
+  signal: AbortSignal,
+): Promise<Map<string, RequestImageVersion>> {
+  const versions = new Map<string, RequestImageVersion>()
+  await Promise.all(
+    refs.map(async (ref) => {
+      versions.set(
+        ref.attachmentId,
+        await attachments.readImageRequest(
+          ref,
+          {
+            ...longEdgeDimensions(ref.width, ref.height, REQUEST_IMAGE_LONG_EDGE),
+            maxBytes: REQUEST_IMAGE_MAX_BYTES,
+          },
+          signal,
+        ),
+      )
+    }),
+  )
+  return versions
+}
+
+function addFileBlock(
+  prompt: AcpPromptBlock[],
+  block: Extract<ContentBlock, { type: 'file' }>,
+  attachments: AttachmentStore | undefined,
+): void {
+  const ref = block.attachment
+  const hostPath = attachments?.fileHostPath(ref)
+  if (hostPath !== undefined)
+    prompt.push({
+      type: 'resource_link',
+      uri: pathToFileURL(hostPath).href,
+      name: ref.name,
+      size: ref.bytes,
+    })
+  prompt.push({ type: 'text', text: fileHandleText(ref, hostPath) })
+}
+
+interface PromptSources {
+  readonly originals: ReadonlyMap<string, UserMessage>
+  readonly messages: GenerateOptions['messages']
+  readonly supportsImage: boolean
+  readonly attachments: AttachmentStore | undefined
+  readonly signal: AbortSignal
+}
+
+/** Latest per-occurrence offload state and live refs for one admitted message. */
+interface AdmittedMessage {
+  readonly original: UserMessage
+  readonly offloaded: ReadonlySet<number> | undefined
+  readonly liveImages: readonly ImageAttachmentRef[]
+}
+
+/**
+ * Assemble the new-turn prompt from the original user messages, taking the
+ * latest per-occurrence offload marks from the derived request messages.
+ */
+async function promptBlocks(sources: PromptSources): Promise<AcpPromptBlock[]> {
+  const { originals, messages, supportsImage, signal } = sources
+  const attachments = sources.attachments
+  const marks = offloadedByMessage(messages)
+  const admitted: AdmittedMessage[] = messages.flatMap((message) => {
+    const original = message.id === undefined ? undefined : originals.get(message.id)
+    if (!original || !isUserInput(message)) return []
+    const offloaded = message.id === undefined ? undefined : marks.get(message.id)
+    let imageIndex = -1
+    const liveImages: ImageAttachmentRef[] = []
+    for (const block of original.content) {
+      if (block.type !== 'image') continue
+      imageIndex++
+      if (block.offloaded !== true && offloaded?.has(imageIndex) !== true)
+        liveImages.push(block.attachment)
+    }
+    return [{ original, offloaded, liveImages: dedupeRefs(liveImages) }]
+  })
+  const needsBytes = supportsImage && admitted.some(({ liveImages }) => liveImages.length > 0)
+  if (needsBytes && !attachments)
+    throw new LlmError(
+      'the attachment service is unavailable; cannot read request images',
+      'UNSUPPORTED_CONTENT',
+    )
+  const versions: Map<string, RequestImageVersion> =
+    needsBytes && attachments
+      ? await readImageVersions(
+          admitted.flatMap(({ liveImages }) => liveImages),
+          attachments,
+          signal,
+        )
+      : new Map<string, RequestImageVersion>()
+  const prompt: AcpPromptBlock[] = []
+  for (const { original, offloaded } of admitted) {
+    if (prompt.length > 0) prompt.push({ type: 'text', text: '\n' })
+    let imageIndex = -1
+    for (const block of original.content) {
+      if (block.type === 'text') {
+        if (block.text.length > 0) prompt.push({ type: 'text', text: block.text })
+        continue
+      }
+      if (block.type === 'image') {
+        imageIndex++
+        const ref = block.attachment
+        const access = attachments ? imageAccess(attachments, ref) : undefined
+        if (block.offloaded === true || offloaded?.has(imageIndex) === true) {
+          prompt.push({ type: 'text', text: offloadedImageText(ref, access) })
+          continue
+        }
+        if (!supportsImage) {
+          prompt.push({ type: 'text', text: textOnlyImageText(ref) })
+          continue
+        }
+        const version = versions.get(ref.attachmentId)
+        if (version === undefined)
+          throw new LlmError(
+            `no request image prepared for attachment ${ref.attachmentId}`,
+            'INVALID_REQUEST',
+          )
+        prompt.push(
+          { type: 'text', text: requestImageHandleText(ref, version, access) },
+          {
+            type: 'image',
+            mimeType: version.mediaType,
+            data: Buffer.from(version.data).toString('base64'),
+          },
+        )
+        continue
+      }
+      if (block.type === 'file') {
+        addFileBlock(prompt, block, attachments)
+        continue
+      }
+      throw new LlmError(
+        `ACP prompt cannot represent one ${block.type} block of the new user input`,
+        'UNSUPPORTED_CONTENT',
+      )
+    }
+  }
+  if (prompt.length === 0)
+    throw new LlmError('No new user content for ACP session/prompt', 'INVALID_REQUEST')
+  return prompt
+}
+
+function dedupeRefs(refs: readonly ImageAttachmentRef[]): ImageAttachmentRef[] {
+  const seen = new Set<string>()
+  const unique: ImageAttachmentRef[] = []
+  for (const ref of refs) {
+    if (seen.has(ref.attachmentId)) continue
+    seen.add(ref.attachmentId)
+    unique.push(ref)
+  }
+  return unique
+}
+
+function modalities(
+  spec: AcpBackendSpec,
+  catalog: Awaited<ReturnType<AcpRuntime['catalog']>>,
+): readonly ('text' | 'image')[] {
+  const image = spec.capabilities?.image ?? catalog.promptCapabilities?.image ?? false
+  return image ? ['text', 'image'] : ['text']
+}
+
+function info(
+  provider: string,
+  model: AcpCatalogModel,
+  inputModalities: readonly ('text' | 'image')[],
+): LlmModelInfo {
+  return { provider, id: model.id, name: model.name, inputModalities }
 }
 
 async function waitFor<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -135,9 +329,10 @@ export class AcpLlmAdapter extends LlmAdapter {
       agent: Agent
       cwd: string
       mode: AcpMode
-      admitted: ReadonlySet<string> | undefined
+      inputs: ReadonlyMap<string, UserMessage> | undefined
       toolSet?: ResolvedToolSet
     },
+    private readonly attachments: () => AttachmentStore | undefined = () => undefined,
   ) {
     super()
   }
@@ -151,7 +346,9 @@ export class AcpLlmAdapter extends LlmAdapter {
   }
 
   override async listModels(provider: string): Promise<LlmModelInfo[]> {
-    return (await this.runtime.catalog()).models.map((model) => info(provider, model))
+    const catalog = await this.runtime.catalog()
+    const inputModalities = modalities(this.spec, catalog)
+    return catalog.models.map((model) => info(provider, model, inputModalities))
   }
 
   override async resolveModel(
@@ -165,6 +362,7 @@ export class AcpLlmAdapter extends LlmAdapter {
     if (!entry) throw new LlmError(`Unknown ACP model ${model}`, 'UNKNOWN_MODEL')
     const contextWindow = this.windows.get(model) ?? catalog.contextWindow
     const defaultEffort = entry.defaultEffort ?? catalog.defaultEffort
+    const inputModalities = modalities(this.spec, catalog)
     const reasoning = entry.efforts?.length
       ? {
           efforts: entry.efforts.map((e) => ({ ...e, id: ReasoningEffortId(e.id) })),
@@ -174,7 +372,7 @@ export class AcpLlmAdapter extends LlmAdapter {
         }
       : undefined
     return {
-      ...info(provider, entry),
+      ...info(provider, entry, inputModalities),
       ...(contextWindow !== undefined ? { context: { contextWindow } } : {}),
       ...(reasoning ? { reasoning } : {}),
     }
@@ -192,8 +390,18 @@ export class AcpLlmAdapter extends LlmAdapter {
       )
     const sessionId = options.sessionId
     const readSession = this.sessionFor
-    const { agent, cwd, admitted, toolSet } = readSession(sessionId, options.signal)
-    const text = promptText(options.messages, admitted)
+    const { agent, cwd, inputs, toolSet } = readSession(sessionId, options.signal)
+    if (inputs === undefined || inputs.size === 0)
+      throw new LlmError(`No live step inputs for DSH session ${sessionId}`, 'INVALID_REQUEST')
+    const catalog = await waitFor(this.runtime.catalog(), options.signal)
+    const supportsImage = modalities(this.spec, catalog).includes('image')
+    const prompt = await promptBlocks({
+      originals: inputs,
+      messages: options.messages,
+      supportsImage,
+      attachments: this.attachments(),
+      signal: options.signal ?? new AbortController().signal,
+    })
     const stop = new AbortController()
     const signal = options.signal ? AbortSignal.any([options.signal, stop.signal]) : stop.signal
     const turn = {
@@ -206,7 +414,7 @@ export class AcpLlmAdapter extends LlmAdapter {
       },
       model: options.model,
       effort: options.reasoningEffort,
-      text,
+      prompt,
       signal,
     }
     let result: unknown
