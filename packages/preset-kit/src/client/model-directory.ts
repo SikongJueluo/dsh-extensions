@@ -54,6 +54,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const CATALOG_RETRY_DELAY_MS = 300
+const DIAGNOSTICS_URL = '/dsh-preset-kit/diagnostics'
+
+const TRANSIENT_CATALOG_CODES: ReadonlySet<string> = new Set([
+  'gateway/service-unavailable',
+  'gateway/context-unavailable',
+])
+
+function catalogFailureCode(error: unknown): string | undefined {
+  return isRecord(error) && typeof error.code === 'string' ? error.code : undefined
+}
+
+export function isTransientCatalogFailure(error: unknown): boolean {
+  const code = catalogFailureCode(error)
+  return code !== undefined && TRANSIENT_CATALOG_CODES.has(code)
+}
+
+function postDiagnostic(body: Record<string, unknown>): void {
+  fetch(DIAGNOSTICS_URL, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }).catch(() => {})
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/** The client connection generation, read for diagnostics only. */
+function connectionGeneration(value: unknown): number {
+  if (!isRecord(value)) return 0
+  const generation = value.generation
+  if (!isRecord(generation) || typeof generation.getSnapshot !== 'function') return 0
+  const snapshot: unknown = Reflect.apply(generation.getSnapshot, generation, [])
+  return isRecord(snapshot) && typeof snapshot.id === 'number' ? snapshot.id : 0
+}
+
 function isPolicy(value: unknown): value is ResolvedPresetPolicy {
   if (!isRecord(value)) return false
   if (value.features !== undefined) {
@@ -253,7 +294,11 @@ export class ModelDirectory {
       return this.store.getSnapshot()
     } catch (error) {
       if (!this.disposed && generation === this.catalogGeneration) {
-        this.updateCatalog({ status: 'error', error: errorMessage(error) })
+        this.updateCatalog(
+          isTransientCatalogFailure(error)
+            ? { status: 'idle', error: null }
+            : { status: 'error', error: errorMessage(error) },
+        )
       }
       throw error
     }
@@ -411,6 +456,7 @@ export class ModelDirectoryResolver extends Service implements ModelDirectoryAcc
   private catalog: ModelCatalog | undefined
   private catalogRequest: Promise<ModelCatalog> | undefined
   private catalogGeneration = 0
+  private catalogFailures = 0
   private snapshotRequest: Promise<PresetKitSnapshotWire> | undefined
 
   constructor(ctx: Context) {
@@ -428,6 +474,7 @@ export class ModelDirectoryResolver extends Service implements ModelDirectoryAcc
       for (const directory of this.directories.values()) {
         directory.resetConnected()
         void directory.load().catch((error: unknown) => {
+          if (isTransientCatalogFailure(error)) return
           this.ctx.logger('dsh-preset-kit').warn('model catalog reconnect failed', {
             error: errorMessage(error),
           })
@@ -468,21 +515,62 @@ export class ModelDirectoryResolver extends Service implements ModelDirectoryAcc
     if (this.catalog !== undefined) return Promise.resolve(this.catalog)
     if (this.catalogRequest !== undefined) return this.catalogRequest
     const generation = this.catalogGeneration
-    const request = this.ctx.remote.session
-      .modelCatalog()
-      .then((result: RemoteResult<ModelCatalog>) => {
-        if (!result.ok) throw result.error
-        if (!isModelCatalog(result.value)) throw new TypeError('invalid model catalog response')
+    const request = this.requestCatalog(generation)
+      .then((value) => {
         if (generation === this.catalogGeneration && this.catalogRequest === request) {
-          this.catalog = result.value
+          this.catalog = value
+          this.catalogFailures = 0
         }
-        return result.value
+        return value
       })
       .finally(() => {
         if (this.catalogRequest === request) this.catalogRequest = undefined
       })
     this.catalogRequest = request
     return request
+  }
+
+  /** One catalog read, retried once when the Host reports the provider service is being rebuilt. */
+  private async requestCatalog(generation: number): Promise<ModelCatalog> {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const result: RemoteResult<ModelCatalog> = await this.ctx.remote.session.modelCatalog()
+        if (!result.ok) throw result.error
+        if (!isModelCatalog(result.value)) throw new TypeError('invalid model catalog response')
+        return result.value
+      } catch (error) {
+        const transient = isTransientCatalogFailure(error)
+        const superseded = generation !== this.catalogGeneration
+        if (!transient || attempt >= 2 || superseded) {
+          if (transient && !superseded) this.reportCatalogFailure(error, attempt)
+          throw error
+        }
+        await wait(CATALOG_RETRY_DELAY_MS)
+        if (generation !== this.catalogGeneration) throw error
+      }
+    }
+  }
+
+  /** Report an exhausted catalog read to the Host best effort; a dropped report never affects the read. */
+  private reportCatalogFailure(error: unknown, attempt: number): void {
+    this.catalogFailures += 1
+    const code = catalogFailureCode(error) ?? 'unknown'
+    const generation = connectionGeneration(this.ctx.get('connection'))
+    this.ctx.logger('dsh-preset-kit').warn('model catalog load failed', {
+      code,
+      attempt,
+      generation,
+      failures: this.catalogFailures,
+    })
+    const body: Record<string, unknown> = {
+      event: 'catalog-load-failed',
+      code,
+      attempt,
+      generation,
+      failures: this.catalogFailures,
+      at: new Date().toISOString(),
+    }
+    postDiagnostic(body)
   }
 
   private loadPresetKit(): Promise<PresetKitSnapshotWire> {
@@ -510,6 +598,7 @@ export class ModelDirectoryResolver extends Service implements ModelDirectoryAcc
     this.invalidateCatalog()
     for (const directory of this.directories.values()) {
       void directory.load().catch((error: unknown) => {
+        if (isTransientCatalogFailure(error)) return
         this.ctx.logger('dsh-preset-kit').warn('model catalog refresh failed', {
           error: errorMessage(error),
         })

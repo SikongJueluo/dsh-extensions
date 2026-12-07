@@ -105,6 +105,7 @@ async function handle(
   presetKit: PresetKitService,
   req: IncomingMessage,
   res: ServerResponse,
+  state: DiagnosticsState,
 ): Promise<void> {
   const rejection = ctx.connection.requestRejection(req)
   if (rejection !== undefined) {
@@ -116,6 +117,10 @@ async function handle(
   const endpoint = url.pathname.slice(BASE.length + 1)
   if (endpoint === 'snapshot' && req.method === 'GET') {
     respond(res, 200, presetKit.snapshot())
+    return
+  }
+  if (endpoint === 'diagnostics') {
+    await readDiagnostic(ctx, req, res, state)
     return
   }
   if (endpoint !== 'select-model' || req.method !== 'POST') {
@@ -163,13 +168,131 @@ async function handle(
   }
 }
 
+const DIAGNOSTIC_MIN_INTERVAL_MS = 10_000
+const DIAGNOSTIC_CODE_PATTERN = /^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/u
+const DIAGNOSTIC_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u
+const DIAGNOSTIC_FIELDS = ['event', 'code', 'attempt', 'generation', 'failures', 'at'] as const
+
+/** One client-observed model catalog failure; every field is client-supplied and only logged. */
+export interface CatalogDiagnostic {
+  readonly event: 'catalog-load-failed'
+  readonly code: string
+  readonly attempt: number
+  readonly generation: number
+  readonly failures: number
+  readonly at: string
+}
+
+/** Per-route-instance state; the rate limit must outlive one request but not the plugin. */
+export interface DiagnosticsState {
+  lastDiagnosticAt: number
+}
+
+function boundedInteger(value: unknown, max: number): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max
+    ? value
+    : undefined
+}
+
+/** Strict whitelist: any unknown or missing field rejects the report instead of logging it. */
+export function parseDiagnostic(value: unknown): CatalogDiagnostic | undefined {
+  if (!isRecord(value)) return undefined
+  if (Object.keys(value).length !== DIAGNOSTIC_FIELDS.length) return undefined
+  for (const field of DIAGNOSTIC_FIELDS) if (!Object.hasOwn(value, field)) return undefined
+  if (value.event !== 'catalog-load-failed') return undefined
+  if (
+    typeof value.code !== 'string' ||
+    value.code.length > 64 ||
+    !DIAGNOSTIC_CODE_PATTERN.test(value.code)
+  )
+    return undefined
+  if (typeof value.at !== 'string' || value.at.length > 40) return undefined
+  const at = new Date(value.at)
+  if (!DIAGNOSTIC_AT_PATTERN.test(value.at) || Number.isNaN(at.getTime())) return undefined
+  if (at.toISOString() !== value.at) return undefined
+  const attempt = boundedInteger(value.attempt, 2)
+  const generation = boundedInteger(value.generation, Number.MAX_SAFE_INTEGER)
+  const failures = boundedInteger(value.failures, Number.MAX_SAFE_INTEGER)
+  if (attempt === undefined || attempt < 1) return undefined
+  if (generation === undefined || failures === undefined || failures < 1) return undefined
+  return {
+    event: 'catalog-load-failed',
+    code: value.code,
+    attempt,
+    generation,
+    failures,
+    at: value.at,
+  }
+}
+
+function noContent(res: ServerResponse): void {
+  res.writeHead(204)
+  res.end()
+}
+
+async function readDiagnostic(
+  ctx: Context,
+  req: IncomingMessage,
+  res: ServerResponse,
+  state: DiagnosticsState,
+): Promise<void> {
+  if (req.method !== 'POST') {
+    respond(res, 404, { ok: false, error: { code: 'not_found', message: 'endpoint not found' } })
+    return
+  }
+  if (
+    (req.headers['content-type'] ?? '').split(';', 1)[0]?.trim().toLowerCase() !==
+    'application/json'
+  ) {
+    respond(res, 415, {
+      ok: false,
+      error: { code: 'unsupported_media_type', message: 'expected application/json' },
+    })
+    return
+  }
+  let body: unknown
+  try {
+    body = await readJson(req)
+  } catch (error) {
+    const tooLarge = error instanceof RangeError
+    respond(res, tooLarge ? 413 : 400, {
+      ok: false,
+      error: { code: tooLarge ? 'body_too_large' : 'invalid_json', message: String(error) },
+    })
+    return
+  }
+  const diagnostic = parseDiagnostic(body)
+  if (diagnostic === undefined) {
+    respond(res, 400, {
+      ok: false,
+      error: { code: 'invalid_request', message: 'invalid catalog diagnostic' },
+    })
+    return
+  }
+  const now = Date.now()
+  if (now - state.lastDiagnosticAt < DIAGNOSTIC_MIN_INTERVAL_MS) {
+    noContent(res)
+    return
+  }
+  state.lastDiagnosticAt = now
+  const line = `dsh-preset-kit: model catalog load failed code=${
+    diagnostic.code
+  } attempt=${String(diagnostic.attempt)}/2 generation=${String(
+    diagnostic.generation,
+  )} failures=${String(diagnostic.failures)} at=${diagnostic.at}`
+  ctx.logger.warn(line)
+  console.warn(line)
+  noContent(res)
+}
+
 export function registerPresetKitRoutes(ctx: Context, presetKit: PresetKitService): void {
+  const state: DiagnosticsState = { lastDiagnosticAt: 0 }
   ctx.effect(
     () =>
       ctx.webServer.register({
         kind: 'prefix',
         path: BASE,
-        handler: (req, res) => handle(ctx, presetKit, req, res),
+        handler: (req, res) => handle(ctx, presetKit, req, res, state),
       }),
     'dsh-preset-kit: HTTP routes',
   )

@@ -14,7 +14,7 @@ import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { ModelSelect } from './model-select.js'
 import type { ModelSelectInjected } from './model-select.js'
-import { ModelDirectoryResolver } from './model-directory.js'
+import { ModelDirectoryResolver, isTransientCatalogFailure } from './model-directory.js'
 import type { ModelDirectoryState } from './model-directory.js'
 import { en, zh, type ModelKey } from './locales.js'
 import { createOverlayTarget } from './overlay-target.js'
@@ -160,6 +160,7 @@ export function apply(ctx: Context & DshClientContext): void {
             .directoryFor(sessionId)
             .load()
             .catch((error: unknown) => {
+              if (isTransientCatalogFailure(error)) return
               ctx.logger('dsh-preset-kit').warn('model directory load failed', {
                 sessionId,
                 error: error instanceof Error ? error.message : String(error),
