@@ -11,7 +11,7 @@ pnpm install        # 各包 prepare 自动完成首次构建
 pnpm build          # 宿主 tsdown → lib/index.js；客户端 Vite → lib/client.js
 pnpm typecheck      # 各包 tsc --noEmit（含 src/client 的 DOM/JSX 检查）
 pnpm check          # 旧聚合：typecheck + build + client 产物检查
-pnpm check:quality  # 全部门禁
+pnpm check:quality  # 全部门禁（迭代期可用 --only=format,comments,lint,types,tests 快速收敛，交付前跑全量）
 pnpm check:smoke    # 可无人值守的 smoke（数量与被排除项由脚本打印）
 pnpm clean
 ```
@@ -54,7 +54,7 @@ dsh --profile <profile> --dump-config   # 应出现 "# == dsh-<name>" 层
 判断“运行时到底加载了什么”，不要读 `~/.dsh/profiles/<name>`：那里只是源，本仓的包通常不在其中。
 运行时 profile 是 `/run/user/<uid>/dsh/profile-<hash>/`，以 `cordis_inspect_query`
 （`platform=host`、`provider=Config`、`method=listConfigs`）读到的实时投影为准——它同时给出每行的
-`patchId`、包名、schema 状态与投影出的 Config。加载层由 NixOS 声明式管理；运行中的 host 也可以经
+`patchId`、包名、schema 状态与投影出的 Config。不要用 `listService` 静态服务目录判断第三方插件是否加载（也避免无参列目录，防止 ~60KB 输出触发 spill）。加载层由 NixOS 声明式管理；运行中的 host 也可以经
 Plugin Manager 启停或升级插件，但**改仓库里的 `*.patch.yml` 不会热生效**，要重启 dsh。
 
 ## 宿主边界（dsh 归 nix 管）

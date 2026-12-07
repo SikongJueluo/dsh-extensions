@@ -24,6 +24,6 @@ backends:
 
 **MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。
 
-在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。
+在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
 
 **隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题。

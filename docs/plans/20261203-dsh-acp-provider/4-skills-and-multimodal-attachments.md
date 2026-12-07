@@ -145,3 +145,33 @@ pnpm check:quality --only=format --only=comments --only=lint
 1. 修改 [scripts/check-quality.mjs](../../../scripts/check-quality.mjs) 支持 `--only=` 逗号分隔并验证；在 `packages/acp-provider` 中引入 `@deepseek-ai/dsh-attachment` 类型依赖（peer/dev），落地 `skills` 预设挂载、`initialize` `promptCapabilities` 缓存与 `capabilities.image` 覆写、多模态 `AcpPromptBlock`（`text` / `image` / `resource_link`）组装与 `smoke.mjs` / 单测升级，同步更新 `packages/acp-provider/README.md`；完成后跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- **Met**：
+  - 核心变更随 commit `svulwwkz` 合入 `main`（14 文件），完整交付 `acp` preset 默认挂载 `@deepseek-ai/dsh-skill-filesystem`、基于 `initialize.agentCapabilities.promptCapabilities` 的图片能力协商与覆写、图片（`2048px / 10 MiB`）与文件（`resource_link` + 宿主机路径句柄）多模态透传（含纯图/纯文件无文字消息），以及 [scripts/check-quality.mjs](../../../scripts/check-quality.mjs) 的 `--only=` 逗号分隔支持。
+  - Boundary 全部守住：未改 `src/mcp.ts`（MCP 工具结果图片/文件保持文本占位）、未引入浏览器半插件、未动 Session statistics、未做 `embeddedContext` 自动全文内联、未挂载 `@deepseek-ai/dsh-tool-skill`、未修改 `~/.dsh` 或 Nix flake。
+  - 5 组自动化验收全部通过（复盘独立实跑 `dsh-acp-provider` 77/77 单测 + `smoke.mjs` + `typecheck`，`scripts/check-quality.mjs --only=format,comments,lint,suppressions` 与未知步骤名退出码 `2` 均通过；执行期另经真实 `agy acp` 端到端验证识图、文件读回、MCP 调用与审批）。
+  - 独立审查 2 轮收敛（Round 1 `rework` 捕获 2 个逻辑缺陷：图片 offload 状态跨 occurrence 污染、文件透传测试未经过真实 `projectFilesToText()` 投影 → 修复并补齐回归用例 → Round 2 `pass`），未超过 3 轮上限。
+  - 4 条真机 Manual 红线（`/` 技能列表补全、图片识别、文件读取、MCP + 审批零回归）已由用户全部正式签收为 **Met**。
+- **Carried**：
+  - `scripts/check-quality.mjs` 的 `--only=` 参数解析暂无持久化单测回归用例，留待后续需要改门禁时一并补齐。
+  - 两条有意延后的跨闭环遗留债带入后续讨论：
+    1. **Session statistics 偏差**：Context window 占用因整轮多步累计 `promptResult.usage` 与 `usage_update.used` 语义冲突常顶到 100%；TPS 因单 step 挂钟包含外部工具与审批等待而偏低。
+    2. **MCP 工具结果多模态块**：`src/mcp.ts` 回传给 ACP 的 `image` / `file` 块目前仍降级为纯文本占位符。
+
+### Environment and harness
+
+- 已将本系列契约目录从 `docs/plan/` 统一迁入 `docs/plans/20261203-dsh-acp-provider/`。
+- 已落地以下文档与约定小修（均为本轮暴露的真实摩擦）：
+  - [AGENTS.md](../../../AGENTS.md)：在 `cordis_inspect_query` 说明旁补充「不要用 `listService` 静态目录判断第三方插件是否加载，也避免无参列目录以防 ~60KB spill」；在命令段补充迭代期可用 `pnpm check:quality --only=format,comments,lint,types,tests` 快速收敛、交付前跑全量。
+  - [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)：补充 adapter 测试约定——涉及文件或图片的用例必须先经宿主核心 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter。
+  - [docs/decisions/quality-gates.md](../../decisions/quality-gates.md)：在 §4.1 记录 Fallow 对 `*.test.mjs` 的边界（新增纯测试 fixture 导出须由 `smoke.mjs` 等已识别入口消费或收拢为非导出）。
+- 注：执行期反馈的 `/tmp` 跨调用隔离问题已由后续 `session-tmp` 提交（`qrpkptoq`）在底层解决，无需在文档中标记 `/tmp` 不可用。
+
+### Input to the next loop
+
+- **Big circle**：大圈目标不变。
+- **New starting point**：Loop 1–4 全部 Host 侧能力（Preset 隔离、ACP 多路复用引擎、本地 HTTP MCP 工具桥、原生审批与 `cmd-permit`/`auto-permit` 复用、Skill 补全、图片识别与文件上传透传）均已通过自动与真机验收并在 `main` 就绪。下一轮进入 **Loop 5：自定义工具卡片（`dsh-acp-provider` 升级为双半插件，增加浏览器半插件渲染 ACP 内部工具调用卡片）**，同时在 `loop-discuss` 决定是否顺带处理或继续排除 Session statistics 与 MCP 结果多模态块。

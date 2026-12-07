@@ -259,6 +259,7 @@ TS/TSX 没有一个落空。分布（`OXC_LOG=debug` 的分配日志）：
   `vite.client.config.ts` / `tsdown.config.ts` 入口跟到 `tooling/`，`tooling/client/index.ts`
   的导出仍报 unused-export（`scripts/check-client.mjs` 未导入它），属真实可清理项。
 - `cordis.patch.yml` 被当入口，避免把 bundle 清单误判为死文件。
+- `*.test.mjs` 里的纯测试导入不被视作生产或 smoke 消费方：新增只在测试里使用的 fixture 导出会触发 `unused-exports` 门禁失败，须由对应包的 `smoke.mjs`（或其他已识别入口）消费，或收拢为非导出内部辅助。
 
 ### 4.2 运行时合同建模
 
