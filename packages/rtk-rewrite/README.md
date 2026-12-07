@@ -30,6 +30,18 @@ tracking DB 写入被拒时静默降级无报错噪音。要完整 recall/tracki
 返回 1，与其文档（0/2/3）不符，stdout 是唯一跨版本稳定信号。查询结果按
 命令串 memo（256 条 LRU），重复命令零额外开销；首次查询约 10ms。
 
+**包管理器保护**：改写结果若丢掉了原命令的包管理器前缀（`pnpm` / `npm` /
+`npx` / `yarn` / `bun`），本次改写被拒绝、原样执行。rtk 会把
+`pnpm run lint` 映射成它自己的 `rtk lint`（期望 ESLint JSON，直接跑会失败），
+丢掉 `pnpm` 就等于静默换掉了要跑的脚本。
+
+## 排障
+
+改写后的输出是 rtk 的压缩形式；觉得输出不对或解析失败时，先看 rtk 自己留的
+原始记录：`~/.local/share/rtk/tee/*.log`（按命令存的输出副本）与
+`~/.local/share/rtk/history.db`。会话里第一次发生改写后，宿主会往该会话的
+运行时上下文注入一行同样的提示，之后不再重复。
+
 ## 行序与安装
 
 本 bundle 的 patch 禁用 `auto-env` 行并追加 `rtk-rewrite` 行（同时兜底

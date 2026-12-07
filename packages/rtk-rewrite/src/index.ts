@@ -4,11 +4,21 @@
  */
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type { ToolExecution } from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-tools'
 import { AutoEnvBashExecutor, configFields } from 'dsh-auto-env'
 import type { Config as AutoEnvConfig } from 'dsh-auto-env'
-import { RewriteCache, rewrittenFromStdout } from './rewrite.js'
+import { RewriteCache, rewriteKeepsRunner, rewrittenFromStdout } from './rewrite.js'
 
-export { RewriteCache, rewrittenFromStdout } from './rewrite.js'
+export { RewriteCache, rewriteKeepsRunner, rewrittenFromStdout } from './rewrite.js'
+
+const RTK_LOG_HINT =
+  'Some bash commands run through `rtk`, which prints a compact form of the output. When a command\'s output looks wrong or unparsable, read the original in `~/.local/share/rtk/tee/` and `~/.local/share/rtk/history.db` before concluding the command failed.'
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
 type ShellExecSpec = Parameters<AutoEnvBashExecutor['execute']>[0]
 type ShellExecution = Awaited<ReturnType<AutoEnvBashExecutor['execute']>>
@@ -114,8 +124,14 @@ export class CommandRewriter {
     }
 
     const rewritten = rewrittenFromStdout(text)
-    this.cache.set(command, rewritten ?? null)
-    return rewritten
+    const accepted = rewritten !== undefined && rewriteKeepsRunner(command, rewritten)
+    this.cache.set(command, accepted ? rewritten : null)
+    return accepted ? rewritten : undefined
+  }
+
+  /** Whether the cached answer for this exact command is a rewrite. */
+  wasRewritten(command: string): boolean {
+    return typeof this.cache.get(command) === 'string'
   }
 }
 
@@ -127,6 +143,8 @@ export class RtkBashExecutor extends AutoEnvBashExecutor {
   readonly rewrite: Volatile<boolean>
   readonly rewriter: CommandRewriter
 
+  private readonly hinted = new Set<string>()
+
   constructor(ctx: Context, config: Config) {
     super(ctx, config)
     this.rewrite = config.rewrite
@@ -134,6 +152,31 @@ export class RtkBashExecutor extends AutoEnvBashExecutor {
       rtkPath: config.rtkPath,
       timeoutMs: config.rewriteTimeoutMs,
     })
+    ctx.on('tools/post-execute', async (exec, result, next) => {
+      const decision = await next()
+      this.noteRewrite(exec)
+      return decision
+    })
+    ctx.inject(['systemPrompt'], (scope) => {
+      scope.systemPrompt.context({
+        name: 'rtk:rewrite-hint',
+        order: scope.systemPrompt.getContextOrder('SANDBOX_POLICY') + 1,
+        text: (context) => {
+          const session = context.agent?.session
+          return session !== undefined && this.hinted.has(session.id) ? RTK_LOG_HINT : ''
+        },
+      })
+    })
+  }
+
+  /** Remember the first rewritten bash command of each session so its prompt can carry the log pointer. */
+  private noteRewrite(exec: Readonly<ToolExecution>): void {
+    const agent = exec.agent
+    if (agent === undefined || exec.name !== 'bash') return
+    const args: unknown = exec.arguments
+    const command = isRecord(args) ? args['command'] : undefined
+    if (typeof command !== 'string' || !this.rewriter.wasRewritten(command)) return
+    this.hinted.add(agent.session.id)
   }
 
   override async execute(spec: ShellExecSpec): Promise<ShellExecution> {

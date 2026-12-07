@@ -1,4 +1,10 @@
-import { RtkBashExecutor, Config, RewriteCache, rewrittenFromStdout } from './lib/index.js'
+import {
+  RtkBashExecutor,
+  Config,
+  RewriteCache,
+  rewriteKeepsRunner,
+  rewrittenFromStdout,
+} from './lib/index.js'
 
 let failed = 0
 function check(name, ok) {
@@ -8,6 +14,9 @@ function check(name, ok) {
 
 check('plain stdout is the rewrite', rewrittenFromStdout('rtk git status') === 'rtk git status')
 check('trailing newline trimmed', rewrittenFromStdout('rtk git status\n') === 'rtk git status')
+check('package runner kept', rewriteKeepsRunner('pnpm run lint', 'rtk pnpm run lint'))
+check('dropped package runner refused', !rewriteKeepsRunner('pnpm run lint', 'rtk lint'))
+check('non-runner command unaffected', rewriteKeepsRunner('git status', 'rtk git status'))
 check('empty stdout means no rewrite', rewrittenFromStdout('') === undefined)
 check('whitespace-only stdout means no rewrite', rewrittenFromStdout('  \n ') === undefined)
 check(

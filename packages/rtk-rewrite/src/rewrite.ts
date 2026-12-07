@@ -54,3 +54,19 @@ export class RewriteCache {
     return this.map.size
   }
 }
+
+const PACKAGE_RUNNERS = new Set(['bun', 'npm', 'npx', 'pnpm', 'yarn'])
+
+/**
+ * Decide whether a rewrite keeps a package-manager invocation intact. `rtk rewrite` maps some
+ * commands onto its own subcommands (for example `pnpm run lint` becomes `rtk lint`), which
+ * silently changes what runs; such rewrites are refused.
+ * @param command - the original command.
+ * @param rewritten - rtk's proposed command.
+ * @returns false when the original starts with a package runner the rewrite dropped.
+ */
+export function rewriteKeepsRunner(command: string, rewritten: string): boolean {
+  const runner = command.trim().split(/\s+/u)[0]
+  if (runner === undefined || !PACKAGE_RUNNERS.has(runner)) return true
+  return rewritten.split(/\s+/u).includes(runner)
+}
