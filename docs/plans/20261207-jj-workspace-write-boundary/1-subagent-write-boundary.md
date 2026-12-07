@@ -26,11 +26,11 @@
 
 ## Interface and decisions
 
-- **生效根**：`resolve()` 里取 `workingDirectory.get(session)`；若它在群记录 `workspaceRoot`（家族上限）之内，用它；否则保留上限，绝不放大。仍是同步、无 I/O、每次现算。
+- **生效根**：只在目录事件（`working-directory/access`）里把投影值物理化（`realpath`），仅当物理目录位于家族上限内才记账为生效根；`resolve()` 同步读这份 (投影值 → 生效根) 记账，投影值与记账不符（未记账、已失效）时退回上限。`resolve()` 仍不碰磁盘，也绝不把未经物理化的路径当边界。
 - **例外根**：不在 `resolve()` 里探测。改为在会话绑定的工作目录投影上订阅：值变化（含 resume/fork 后绑定的首次值）时，若会话是 subagent，就从家族上限向上找最近的含 `.jj` 或 `.git` 的目录，用 `registerWritableRoot(session, dir)` 注册该目录下实际存在的 `.jj` 与 `.git`；目录切换或绑定销毁时释放（effect 作用域），因此不存在长期缓存。
 - **作用范围**：仅 `origin === 'subagent'`；其它会话维持现状（含 `header.origin === undefined` 的根会话与 fork 出来的 seeded 会话）。
 - **群记录**：`workspaceRoot` 语义降为「家族上限」；不新增字段、不迁移。
-- **回退**：`workingDirectory` 或 `sessions` 服务缺失（headless 组合）时退回现状，不报错、不注册。
+- **回退**：`workingDirectory` 服务缺失（headless 组合）时退回现状，不报错、不注册。
 - **不变量**：`resolve()` 保持同步且无 I/O，任何探测都不许塞回去。
 
 ## Acceptance
@@ -42,12 +42,13 @@
     | 场景 | 断言 |
     |---|---|
     | 根会话（`origin` 缺省） | `resolve().workspaceRoot` 仍等于群记录上限，且不注册额外根 |
-    | subagent，逻辑 cwd = 上限内子目录 | `resolve().workspaceRoot` = 该子目录 |
+    | subagent，目录事件后逻辑 cwd = 上限内子目录 | `resolve().workspaceRoot` = 该子目录 |
     | 同上，且上限根含 `.jj` | 目录切换后 `resolve().additionalWritableRoots` 含 `<上限根>/.jj`，既有 grants 不丢 |
     | subagent 目录切回上限根 | 注册被释放，额外根不再含 `.jj` |
     | 上限根既无 `.jj` 也无 `.git` | 不注册任何额外根 |
+    | 逻辑 cwd 是指向上限之外的符号链接 | `resolve().workspaceRoot` 仍为上限（不放大） |
     | 同一会话重复触发目录事件 | 额外根不重复、不丢失 |
-    | 未触发目录事件时调用 `resolve()` | 额外根不含 `.jj`（注册只发生在目录事件里，`resolve()` 不做探测） |
+    | 未触发目录事件时调用 `resolve()` | 边界仍是上限、额外根不含 `.jj`（物理化与注册只发生在目录事件里） |
 
 - Manual:
   - 临时 jj 仓库：`jj workspace add --name w1 -r @ -- .agents/workspaces/w1`，`subagent({ cwd: ".agents/workspaces/w1" })` 让 worker 写 `w1/proof.txt`（成功）、写 `<repo>/proof.txt`（被拒）、跑 `jj st`（正常）。

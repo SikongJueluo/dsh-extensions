@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -153,6 +153,7 @@ async function mount(options: {
   sessionQuery?: {
     observeSession: (id: string) => Promise<{ header: Record<string, unknown>; events: unknown[] }>
   }
+  directories?: (session: Session) => string
 }) {
   const ctx = new Context()
   const storage = fakeStorageFacility()
@@ -171,6 +172,9 @@ async function mount(options: {
     get: (id: string) => liveAgents.get(id),
   })
   ctx.provide('connection', { requestRejection: () => options.reject })
+  ctx.provide('workingDirectory', {
+    get: (session: Session) => options.directories?.(session) ?? session.header.cwd ?? '',
+  })
   if (options.approval !== undefined) ctx.provide('approval', options.approval)
   ctx.provide('webServer', {
     register(route: {
@@ -822,5 +826,156 @@ describe('SessionWriteAccessPolicy blocking approval', () => {
     if (result.kind !== 'pending') throw new Error('expected a pending request')
     expect(await ask(service, ctx, session, result.request)).toBe('unavailable')
     expect(service.view('root').pending).toHaveLength(1)
+  })
+})
+
+async function fireDirectory(ctx: Context, agent: Agent, directory: string): Promise<void> {
+  await ctx.waterfall(
+    'working-directory/access',
+    { agent, path: null, signal: new AbortController().signal },
+    async () => directory,
+  )
+}
+
+async function mountFamily(options: { withVcs: boolean }) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-swa-vcs-'))
+  const workspace = join(root, 'workspace')
+  const workspaceChild = join(workspace, '.agents', 'workspaces', 'w1')
+  const extra = join(root, 'extra')
+  const outside = mkdtempSync(join(tmpdir(), 'dsh-swa-outside-'))
+  const link = join(workspace, 'link')
+  mkdirSync(workspaceChild, { recursive: true })
+  mkdirSync(extra)
+  symlinkSync(outside, link)
+  if (options.withVcs) mkdirSync(join(workspace, '.jj'))
+  const current = new Map<string, string>()
+  const { ctx, service } = await mount({
+    workspace,
+    directories: (session) => current.get(session.id) ?? session.header.cwd ?? '',
+  })
+  const leadSession = fakeSession('root', { cwd: workspace })
+  await ctx.serial('agent/created', {
+    agent: fakeAgent(leadSession, ctx),
+    source: 'startup',
+  })
+  await service.addDirectory('root', extra)
+  const childSession = fakeSession('child', {
+    cwd: workspace,
+    parentSession: 'root',
+    origin: 'subagent',
+  })
+  const childAgent = fakeAgent(childSession, ctx)
+  await ctx.serial('agent/created', { agent: childAgent, source: 'startup' })
+  return {
+    ctx,
+    service,
+    current,
+    workspace,
+    workspaceChild,
+    extra,
+    link,
+    rootSession: leadSession,
+    childSession,
+    childAgent,
+  }
+}
+
+describe('VCS metadata grants for subagents', () => {
+  it('leaves a root session on the family ceiling without extra roots', async () => {
+    const family = await mountFamily({ withVcs: true })
+    const policy = family.service.resolve({ session: family.rootSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('narrows a subagent to a directory inside the ceiling', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspaceChild)
+  })
+
+  it('grants the repository metadata after the directory event, keeping existing grants', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspaceChild)
+    expect(policy.additionalWritableRoots).toContain(join(family.workspace, '.jj'))
+    expect(policy.additionalWritableRoots).toContain(family.extra)
+  })
+
+  it('releases the metadata grant when the subagent returns to the ceiling', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    family.current.set('child', family.workspace)
+    await fireDirectory(family.ctx, family.childAgent, family.workspace)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('grants nothing when the ceiling holds no VCS metadata', async () => {
+    const family = await mountFamily({ withVcs: false })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspaceChild)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('keeps the metadata grant after a repeated directory event', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(
+      policy.additionalWritableRoots?.filter((root) => root === join(family.workspace, '.jj')),
+    ).toHaveLength(1)
+  })
+
+  it('keeps a root session on the ceiling after a directory event', async () => {
+    const family = await mountFamily({ withVcs: true })
+    await fireDirectory(
+      family.ctx,
+      fakeAgent(family.rootSession, family.ctx),
+      family.workspaceChild,
+    )
+    const policy = family.service.resolve({ session: family.rootSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('releases the metadata grant when the agent is disposed', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    await fireDirectory(family.ctx, family.childAgent, family.workspaceChild)
+    expect(family.service.resolve({ session: family.childSession }).workspaceRoot).toBe(
+      family.workspaceChild,
+    )
+    await family.ctx.serial('agent/disposed', { agent: family.childAgent })
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('never widens through a symlinked directory', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.link)
+    await fireDirectory(family.ctx, family.childAgent, family.link)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
+  })
+
+  it('keeps the ceiling until a directory event admits the directory', async () => {
+    const family = await mountFamily({ withVcs: true })
+    family.current.set('child', family.workspaceChild)
+    const policy = family.service.resolve({ session: family.childSession })
+    expect(policy.workspaceRoot).toBe(family.workspace)
+    expect(policy.additionalWritableRoots).toEqual([family.extra])
   })
 })

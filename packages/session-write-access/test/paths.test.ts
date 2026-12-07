@@ -17,6 +17,7 @@ import {
   mergeWritableRoots,
   overlaps,
   physicalDirectory,
+  vcsMetadataRoots,
 } from '../src/paths.js'
 
 function tempDir(): string {
@@ -142,5 +143,27 @@ describe('configuration', () => {
     expect(() =>
       assertDeploymentRootsSafe(Config({ workspaceRoot: process.cwd() }), [process.cwd()]),
     ).toThrow(/overlaps protected/u)
+  })
+})
+
+describe('vcsMetadataRoots', () => {
+  it('stops at the nearest marker even when it is a file', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-swa-paths-'))
+    const outer = join(root, 'outer')
+    mkdirSync(join(outer, '.git'), { recursive: true })
+    const worktree = join(outer, 'wt')
+    mkdirSync(worktree)
+    writeFileSync(join(worktree, '.git'), 'gitdir: ../.git/worktrees/wt\n')
+    expect(vcsMetadataRoots(worktree)).toEqual([])
+  })
+
+  it('returns the metadata directories of the nearest repository', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-swa-paths-'))
+    const repo = join(root, 'repo')
+    mkdirSync(join(repo, '.jj'), { recursive: true })
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    const nested = join(repo, 'a', 'b')
+    mkdirSync(nested, { recursive: true })
+    expect(vcsMetadataRoots(nested)).toEqual([join(repo, '.jj'), join(repo, '.git')])
   })
 })

@@ -7,9 +7,11 @@ import type { SandboxExecutionPolicy, SandboxMode } from '@deepseek-ai/dsh-sandb
 import { SandboxPolicyService } from '@deepseek-ai/dsh-sandbox-policy'
 import type { SandboxPolicyRequest } from '@deepseek-ai/dsh-sandbox-policy'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-storage-domain'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
@@ -31,6 +33,7 @@ import {
 import type { Config } from './config.js'
 import { ACCESS_DOMAIN, SESSION_WRITE_ACCESS_DOMAIN } from './domain.js'
 import type { ForkRecord, RequestRecord } from './domain.js'
+import { canonicalDirectory, pathContains, vcsMetadataRoots } from './paths.js'
 import { applyGroupPolicy } from './policy.js'
 import { registerWriteAccessTools } from './tools.js'
 
@@ -63,6 +66,10 @@ export class SessionWriteAccessPolicy extends SandboxPolicyService {
   private readonly held = new Map<string, { cwd?: string }>()
   private readonly awaitingApproval = new Set<string>()
   private readonly blocked = new Map<string, string>()
+  private readonly writeRootGrants = new Map<
+    string,
+    { projection: string; root: string; disposers: readonly (() => void)[] }
+  >()
   private forkActive = false
   private domainOwned = false
   private domain: Domain<typeof SESSION_WRITE_ACCESS_DOMAIN> | undefined
@@ -119,6 +126,20 @@ export class SessionWriteAccessPolicy extends SandboxPolicyService {
     })
     await super[Service.init]()
     registerWriteAccessChannel(this.ctx, this)
+    this.ctx.on('working-directory/access', async (request, next) => {
+      const directory = await next()
+      this.syncWriteRoots(request.agent)
+      return directory
+    })
+    this.ctx.on('agent/disposed', ({ agent }) => {
+      this.releaseWriteRoots(agent.session.id)
+    })
+    this.ctx.effect(
+      () => () => {
+        for (const sessionId of this.writeRootGrants.keys()) this.releaseWriteRoots(sessionId)
+      },
+      'session-write-access: VCS write roots',
+    )
     this.ctx.inject(['systemPrompt'], (scope) => {
       scope.systemPrompt.context({
         name: 'sandbox:write-access',
@@ -445,7 +466,60 @@ export class SessionWriteAccessPolicy extends SandboxPolicyService {
         `session-write-access: group ${JSON.stringify(member.groupId)} is missing; refusing to resolve a partial policy`,
       )
     }
-    return applyGroupPolicy(base, group)
+    return applyGroupPolicy(base, group, this.effectiveRoot(session, group.workspaceRoot))
+  }
+
+  /** The workspace this call may write: the physical directory the last directory event admitted, else the ceiling. */
+  private effectiveRoot(session: Session, ceiling: string): string {
+    if (session.header.origin !== 'subagent') return ceiling
+    const working = this.ctx.get('workingDirectory')
+    if (working === undefined) return ceiling
+    const granted = this.writeRootGrants.get(session.id)
+    return granted !== undefined && granted.projection === working.get(session)
+      ? granted.root
+      : ceiling
+  }
+
+  /** Keep one subagent's VCS metadata grants aligned with the directory it currently works in. */
+  private syncWriteRoots(agent: Agent): void {
+    const session = agent.session
+    const member = session.header.origin === 'subagent' ? this.access?.member(session.id) : undefined
+    const group = member === undefined ? undefined : this.access?.group(member.groupId)
+    const previous = this.writeRootGrants.get(session.id)
+    if (group === undefined) {
+      if (previous !== undefined) this.releaseWriteRoots(session.id)
+      return
+    }
+    const working = this.ctx.get('workingDirectory')
+    const projection = working?.get(session) ?? ''
+    const root = this.admittedRoot(projection, group.workspaceRoot)
+    if (previous?.projection === projection && previous.root === root) return
+    if (previous !== undefined) this.releaseWriteRoots(session.id)
+    const disposers =
+      root === group.workspaceRoot
+        ? []
+        : vcsMetadataRoots(group.workspaceRoot).map((directory) =>
+            this.registerWritableRoot(session, directory),
+          )
+    this.writeRootGrants.set(session.id, { projection, root, disposers })
+  }
+
+  /** A symlinked or unavailable directory never narrows the boundary: only a physical child of the ceiling does. */
+  private admittedRoot(projection: string, ceiling: string): string {
+    if (projection === '') return ceiling
+    try {
+      const physical = canonicalDirectory(projection)
+      return pathContains(ceiling, physical) ? physical : ceiling
+    } catch {
+      return ceiling
+    }
+  }
+
+  private releaseWriteRoots(sessionId: string): void {
+    const granted = this.writeRootGrants.get(sessionId)
+    if (granted === undefined) return
+    this.writeRootGrants.delete(sessionId)
+    for (const dispose of granted.disposers) dispose()
   }
 
   /** The browser/tool read model for one session. */

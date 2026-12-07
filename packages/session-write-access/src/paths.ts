@@ -1,7 +1,8 @@
 /** @module dsh-session-write-access/paths */
 import { realpathSync, statSync } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, parse, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
 
 /** A directory grant that cannot be enforced as a physical absolute directory. */
 export class InvalidWriteRootError extends Error {
@@ -156,4 +157,38 @@ export function mergeWritableRoots(
 ): readonly string[] | undefined {
   const merged = [...new Set([...(deploymentRoots ?? []), ...grantedRoots])]
   return merged.length === 0 ? undefined : Object.freeze(merged)
+}
+
+function statOrUndefined(path: string): Stats | undefined {
+  try {
+    return statSync(path)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * List the VCS metadata directories of the nearest repository enclosing `start`. The nearest ancestor
+ * carrying `.jj` or `.git` ends the search even when that marker is a file, so a worktree checkout
+ * never falls through to an unrelated outer repository; only directories become writable entries.
+ * @param start - physical absolute directory to search upward from.
+ * @returns the existing metadata directories at the nearest marker, empty when none is found.
+ */
+export function vcsMetadataRoots(start: string): readonly string[] {
+  let current = start
+  for (;;) {
+    let marker = false
+    const found: string[] = []
+    for (const name of ['.jj', '.git'] as const) {
+      const candidate = join(current, name)
+      const info = statOrUndefined(candidate)
+      if (info === undefined) continue
+      marker = true
+      if (info.isDirectory()) found.push(candidate)
+    }
+    if (marker) return found
+    const parent = dirname(current)
+    if (parent === current) return []
+    current = parent
+  }
 }
