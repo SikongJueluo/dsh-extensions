@@ -1,0 +1,4 @@
+- insert:
+    - id: session-tmp
+      name: dsh-session-tmp
+      config: {}
