@@ -47,3 +47,17 @@ Error: EROFS: read-only file system, open '/home/sikongjueluo/.dsh/profiles/web/
 或让 flake 以 `dynamicLinker` 固定当前 glibc；若长期不写 Rust，从 profile 里去掉 rustup 也可。
 
 **验收**：沙箱内 `cargo --version` 退出码 0；`ls` 该 store 路径存在。
+
+## 4. `~/.dsh/AGENTS.md` 缺宿主日志入口
+
+**现状**：排查宿主问题时，agent 无法从 AGENTS.md 得知 dsh 是 systemd user unit，也不知道日志在哪；本轮据此错误判断
+过「dsh 不是 systemd 起的」。正确入口是 `journalctl --user -u dsh-web.service`，日志节点标识为 `node[pid]`。
+
+**建议改动**：在该文件的 Environment 段加一行指针，例如：
+
+```text
+- 宿主日志：`journalctl --user -u dsh-web.service`（节点标识 `node[pid]`）；会话日志在 `~/.dsh/sessions`，用
+  `node scripts/session-log.mjs` 查询。
+```
+
+**验收**：在新会话里问「dsh 的宿主日志在哪」，agent 能直接给出上述命令而无需摸索。

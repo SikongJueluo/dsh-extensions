@@ -73,3 +73,30 @@
 4. `src/channel.ts`、`src/service.ts`：新增诊断路由，严格校验 + 宿主限流 + `ctx.logger.warn`。
 5. 独立评审：实现与自动化验收通过后，起一个未参与实现的 sub-agent 按本契约核对代码与测试，最多 3 轮。
 6. 手动验收交给用户确认后，进入 `loop-iterate`。
+## Review
+
+### Reviewed revision
+
+- 实现层 `lrovtnmk`（终态 commit `17a9210`）。评审 agent-4：round 1–2 针对 `19e669f`，round 3 针对 `3d80878`；评审期间该层被 `jj squash` 重写 4 次，评审者一度按旧 rev 给出 `rework`，复核终态后才 `pass`。**流程缺陷**：已写进 loop-discuss / loop-iterate 模板（记录被评审 commit id、评审期间冻结该层）。
+
+### Against expectations
+
+- Met（Endpoint）：瞬时 code 退避 300ms 重试一次；耗尽后退回 `idle`、保留旧目录、不弹 toast；失败摘要同时走 `ctx.logger.warn` 与宿主 console。
+- Met（Acceptance 6 条）：`retries once…`、`stays idle…`（先成功加载再断言旧 groups 保留）、`does not retry or report a non-transient…`、`rejects a diagnostic carrying an unknown field`、`answers 204 for a second report…`、`resets the reported failure count…`；补充用例：superseded 成功不清零、非法日期不抛（含 handler 级 400）、上报 reject 或永不 settle 不影响读取、warn 恰好一次。
+- Met（自动验收）：66 tests、全仓 `pnpm typecheck`、全仓 `npx oxlint`（0 error）、`check:comments`。
+- Met（手动验收 · 机器侧）：devtools POST 两次返回 204/204；宿主 journal 实测一行 `dsh-preset-kit: model catalog load failed code=gateway/service-unavailable attempt=2/2 generation=1 failures=1 at=2026-12-07T13:49:41.398Z`。
+- Not met：无。
+- Carried：真实重建窗口下模型选择器是否不再弹「模型操作失败」的体感（需等窗口自然发生）；宿主侧两处根治（gateway 有界等待、agent 生命周期迁到 session binding）仍未落 flake。
+
+### Environment and harness
+
+- 全局 `~/.dsh/AGENTS.md` 待补：宿主日志入口 `journalctl --user -u dsh-web.service`（节点标识 `node[pid]`），见 [host-side-repairs.md](../20261207-host-side-repairs.md)。
+- `ctx.logger` 默认没有 console 出口；需要可见日志的宿主插件直接 `console.warn/error` —— 已写入实现与本文档。
+- loop-discuss / loop-iterate 技能：契约记录被评审 commit id、评审期间冻结层；自动验收命令包含全仓 `pnpm typecheck` 与 `npx oxlint`。
+- 新增 `scripts/session-log.mjs`：按 project / session / 时间窗 / 事件类型 / 正则查询 zstd 会话日志。
+- `dsh-rtk-rewrite`：包管理器前缀保护（拒绝 `pnpm run lint` → `rtk lint` 这类改写）+ 会话首次改写后注入 rtk 日志指路；`pnpm run lint` 因此不再被改坏。
+
+### Input to the next loop
+
+- Big circle：成立。
+- New starting point：模型目录噪音已消；下一轮在「被 `aborted/disposed` 掐断的根会话自动续跑」与「根会话也收窄」之间选一个。
