@@ -3,10 +3,11 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { requestPermission } from './approval.js'
-import { AcpClient, isRecord } from './client.js'
+import { AcpClient, isRecord } from './transport.js'
 import { SessionControls } from './config-options.js'
 import { parseCatalog } from './dialect.js'
 import { AcpMcpBridge } from './mcp.js'
+import { AcpToolCallJournal } from './tool-calls.js'
 import { z } from 'zod'
 import type {
   AcpBackendSpec,
@@ -152,9 +153,14 @@ export class AcpRuntime {
       }
       const { prompts, id } = lease
       const abort = new AbortController()
+      const journal = new AcpToolCallJournal(turn.agent.session)
+      const publish = update
       const prompt: ActivePrompt = {
         turn: { ...turn, signal: abort.signal },
-        update,
+        update(delta) {
+          journal.observe(delta)
+          publish(delta)
+        },
         abort,
         toolsSettled: Promise.resolve(),
       }

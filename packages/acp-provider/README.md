@@ -1,6 +1,6 @@
 # dsh-acp-provider
 
-把实现 Agent Client Protocol 的本地可执行文件接入 DSH，作为独占 preset 的模型后端。只含 Host 插件；依赖 `dsh-preset-kit`、模型服务、会话投影和持久化 `storageDomain`。不安装、不登录或更新任何外部程序。
+把实现 Agent Client Protocol 的本地可执行文件接入 DSH，作为独占 preset 的模型后端。双半插件：Host 半依赖 `dsh-preset-kit`、模型服务、会话投影和持久化 `storageDomain`；浏览器半只把 ACP 工具调用投影成宿主原版工具行，没有自有 React 组件或 CSS。不安装、不登录或更新任何外部程序。
 
 `config: {}` 注册 `acp` preset 和 `acp-antigravity` provider。preset 默认挂载 `@deepseek-ai/dsh-skill-filesystem`（提供 depth 1 一级技能与项目根技能），`skills.enabled: false` 关闭，`skills.customSkillDirs` 透传为插件的 `customSkillDirs` 配置；不挂载 `@deepseek-ai/dsh-tool-skill`。进程不会在插件挂载时启动；首次读取模型目录或调用模型才启动 `agy acp`。使用者自行在隔离环境配置可执行文件和登录态。首次空白会话使用账号目录公布的默认模型；已经选择的模型不会被覆盖。目录探测使用临时 ACP 会话，不写入 DSH 会话映射。
 
@@ -14,7 +14,7 @@ backends:
 
 `backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的可选接口是 `sessionNewMeta(append)`（返回 `_meta` 的值）、`parseCatalog(sessionNew)` 和 `extractApproval(params)`（提取外部命令审批证据）。
 
-每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户内容；内部工具状态进入思考区，不进入回复正文。
+每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户内容；内部工具调用写入独立的插件记录，不进入回复正文（见下文「工具调用卡片」）。
 
 **通用后端按能力接入。** 只使用该会话实际公布的模型、强度和模式；没有对应的思考强度就不展示。能列出模型不等于能执行对话：后端若不能表示并确认会话要求的权限模式，会在发送用户文本前报不兼容，不会猜测参数或降级到无权限约束的执行。
 
@@ -24,6 +24,14 @@ backends:
 
 **MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。
 
-在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
+在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。构建同时产出 `lib/index.js`（Host）与 `lib/client.js`（浏览器半，无 CSS）。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
+
+**工具调用卡片（浏览器半）。** 活跃回合内的 ACP `tool_call` / `tool_call_update` 经 `appendPluginRecord(agent.session, 'plugin:acp-provider/tool-call', record)` 写进会话日志：`ignorable` 插件记录，不进 `deriveMessages()`，不占模型上下文与统计，刷新与 fork 自动保留。Host 按 `toolCallId` 合并快照、丢弃无可见变化的重复心跳，`rawInput`、`output` 与每条 diff 文本按 `16 KiB` 字节上限截断并置 `truncated: true`；工具状态不再拼进 `reasoning-delta`，思考区只留模型自己的思考。
+
+浏览器半用 `@dsh-extensions/ui/host/tool-call-node` 把记录投影成宿主原版 `tool-call` 节点，由 `dsh-client-ui-tool` 的 `ToolCallTree` / `ToolRow` 渲染：`execute` 走 `bash` 行与 `TerminalBlock`，带 diff 的 `edit` 走 `DiffBlock` 与行尾 `+N -M`，`read` 保留可点击的 `file_path`，`search` 映射到 `grep`，其余（MCP、自定义、`think`、`fetch`）落通用行。这些节点不设 `groupTree`，因此自动进入 DSH 原生执行过程折叠区与顶部运行态条。`read` 不合成宿主读结果信封，展开内容仍是 ACP 原始输出。
+
+浏览器半不导入 `@deepseek-ai/dsh-session` 的 `pluginRecordOf`：该包入口带 `node:path`，进不了 Vite 产物。客户端因此按同一条规则自己判 `ignorable === true` 与 `type`，再逐字段收窄 `event.data`；契约只在 `lib/client.js` 里多出这层校验，不请求任何宿主模块。
+
+上游 `@deepseek-ai/dsh-session` 的 README 把 `appendPluginRecord` 说成 DSH 本仓库 `packages/experimental/` 专用，并声明外部插件不应调用（没有任何自动检查能发现外部调用）。本包按 Loop 5 契约采用这条通道：记录不进模型消息、不改统计，事件形状与 `session/event` 推送和刷新重放一致。升级 dsh 时优先复核它是否仍是公开可行的持久化通道，不成立就改用会话投影。
 
 **隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题。

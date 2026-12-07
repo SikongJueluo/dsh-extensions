@@ -3,7 +3,7 @@ import type {
   ApprovalRequest,
   ApprovalService,
 } from '@deepseek-ai/dsh-user-approval'
-import { isRecord } from './client.js'
+import { isRecord } from './transport.js'
 import type { AcpDialect, ExternalCommandApprovalEvidence } from './types.js'
 
 interface ApprovalContext {

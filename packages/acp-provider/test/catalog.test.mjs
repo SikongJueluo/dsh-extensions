@@ -26,6 +26,7 @@ const user = (text) => ({ id: text, role: 'user', content: [{ type: 'text', text
 const source = () => ({
   cwd: '/work',
   mode: 'plan',
+  agent: { session: {} },
   inputs: new Map([
     ['second', user('second')],
     ['third', user('third')],
@@ -81,8 +82,6 @@ describe('ACP adapter boundary', () => {
     )
     const chunks = await Array.fromAsync(adapter.stream(options))
     expect(chunks.filter((c) => c.type === 'block-end').map((c) => c.block.type)).toEqual([
-      'reasoning',
-      'text',
       'reasoning',
       'text',
     ])

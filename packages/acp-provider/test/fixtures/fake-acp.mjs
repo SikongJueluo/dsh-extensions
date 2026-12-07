@@ -264,6 +264,87 @@ for await (const line of lines) {
       })
     }
     if (text === 'drop connection') process.exit(17)
+    if (text === 'tool-cards') {
+      const big = 'fill'.repeat(5000)
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-exec',
+        title: 'Run ls',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { CommandLine: 'ls -la', Cwd: dirname(journal), toolSummary: 'List files' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-exec',
+        title: 'Run ls',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { CommandLine: 'ls -la', Cwd: dirname(journal), toolSummary: 'List files' },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-exec',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'total 4\n[exit code: 0]' } }],
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-read',
+        title: 'Read package.json',
+        kind: 'read',
+        status: 'in_progress',
+        locations: [{ path: '/tmp/pkg/package.json', line: 1 }],
+        rawInput: { Path: '/tmp/pkg/package.json', StartLine: 1, EndLine: 3 },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-read',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: big } }],
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-edit',
+        title: 'Edit package.json',
+        kind: 'edit',
+        status: 'completed',
+        locations: [{ path: '/tmp/pkg/package.json' }],
+        content: [{ type: 'diff', path: '/tmp/pkg/package.json', oldText: 'a', newText: 'b' }],
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-fail',
+        title: 'Run false',
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { CommandLine: 'false', Cwd: dirname(journal) },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call-fail',
+        status: 'failed',
+        content: [
+          { type: 'content', content: { type: 'text', text: 'command failed\n[exit code: 1]' } },
+        ],
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call-generic',
+        name: 'mcp__write',
+        kind: 'other',
+        status: 'completed',
+        locations: [{ path: '' }, { path: '/tmp/a.txt' }],
+        rawInput: { path: '/tmp/a.txt', content: 'hello' },
+        rawOutput: 'written',
+      })
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'tool-cards' },
+      })
+      finish(id)
+      continue
+    }
     if (text === 'mcp-hold') {
       holdMcpPrompt(sessionId, id, text)
     } else if (

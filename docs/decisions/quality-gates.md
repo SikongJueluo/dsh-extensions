@@ -483,3 +483,28 @@ warn 级：`duplicate-export-aliases` 5（`export class X` + `export default X` 
 `Manual` 项兜底。
 
 `check:quality` 因此变为 14 步：`patch-config` 排在 `build` 之后（它要读 `lib/`）、`tests` 之前。
+
+## 11. 纯事件客户端（2026-12-08）
+
+`dsh-acp-provider` 的浏览器半只在 `ctx.uiConversation.events.register` 注册一个
+ConversationNodeDefinition，把 ACP 工具调用投影成宿主的 `tool-call` 节点；它没有自有
+slot 组件、没有 React 依赖，产物里也没有可内联的 CSS。旧的 `scripts/check-client.mjs`
+假定每个 `dsh.client` 包必然注册 slot 且内联 `<style data-plugin>`，会把这种合法客户端
+判成失败。
+
+规则（`scripts/check-client.mjs`）：
+
+- `createContext` 提供 `uiConversation.events.register` 桩，返回从注册表移除该 Definition 的
+  清理函数，行为与宿主 `ConversationEventRegistry.register` 一致。
+- 注册了 ≥ 1 个 ConversationNodeDefinition 的包视作非 UI 客户端，不再要求
+  `<style data-plugin>` 元素；有 slot 注册或产物里出现 `data-plugin-css` 时，样式校验照旧强制。
+- 两种情况都仍严格校验：`window.__ModuleLoader__.load({ id, factory })` 包装、`loaded.id`
+  等于 manifest `name`、`require(...)` 只在平台表或已声明的 `dsh.client.external` 内
+  （检测按 `require(` + 引号配对，单双引号等价）、`apply` / `inject` 导出，以及 dispose 后
+  清理（Definition 必须注册时登记、卸载后移除）。
+- Definition 形状只做结构性校验：`kind` 为非空字符串、`target` 与 `buildViewNode` 同时声明、
+  `match` 是函数或按事件类型的处理表。它不执行 `match`，也不验证节点语义——那由各包的
+  单测与真机验收覆盖。
+
+这不是放宽“有 UI 的客户端必须内联样式”：样式要求按包的实际形态判定，没有 UI 的包本来
+就没有需要内联的内容；`check:client` 的步骤数不变（仍为 14 步）。

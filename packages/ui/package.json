@@ -9,7 +9,9 @@
     "./theme.css": "./src/theme.css",
     "./host": "./src/host/primitives.ts",
     "./host/anchored-surface": "./src/host/anchored-surface.tsx",
-    "./host/menu-panel": "./src/host/menu-panel.tsx"
+    "./host/menu-panel": "./src/host/menu-panel.tsx",
+    "./host/tool-call-record": "./src/host/tool-call-record.ts",
+    "./host/tool-call-node": "./src/host/tool-call-node.ts"
   },
   "dependencies": {
     "@base-ui/react": "catalog:",
@@ -23,8 +25,11 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@deepseek-ai/dsh-api-session-controller": "catalog:",
     "@deepseek-ai/dsh-client-store": "catalog:",
+    "@deepseek-ai/dsh-client-ui-conversation": "catalog:",
     "@deepseek-ai/dsh-client-ui-primitives": "catalog:",
+    "@deepseek-ai/dsh-util-values": "catalog:",
     "@deepseek-ai/dsh-util-code-language": "catalog:",
     "@deepseek-ai/dsh-util-file-drag": "catalog:",
     "@deepseek-ai/dsh-util-workspace-path": "catalog:",

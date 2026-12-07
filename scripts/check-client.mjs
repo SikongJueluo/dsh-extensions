@@ -94,6 +94,13 @@ function fakeElement() {
   }
 }
 
+function matchHandlers(match) {
+  if (typeof match === 'function') return { ok: true }
+  if (typeof match !== 'object' || match === null) return { ok: false }
+  const handlers = Object.values(match)
+  return { ok: handlers.length > 0 && handlers.every((handler) => typeof handler === 'function') }
+}
+
 function createDocument() {
   const appended = []
   return {
@@ -129,7 +136,7 @@ function snapshotSource(value) {
   }
 }
 
-function createContext(registrations, cleanups) {
+function createContext(registrations, cleanups, definitions) {
   const binding = {
     sessionId: 'session-check',
     ctx: { effect: (effect) => context.effect(effect) },
@@ -203,6 +210,17 @@ function createContext(registrations, cleanups) {
       },
     },
     remote: createRemote(),
+    uiConversation: {
+      events: {
+        register(definition) {
+          definitions.push(definition)
+          return () => {
+            const index = definitions.indexOf(definition)
+            if (index >= 0) definitions.splice(index, 1)
+          }
+        },
+      },
+    },
   }
 
   context.provide = context.reflect.provide
@@ -228,6 +246,9 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
   const file = target ? join(dir, target) : join(dir, 'lib/client.js')
   const problems = []
   let documentStub
+  let stylesInlined = false
+  const registrations = []
+  const definitions = []
 
   const declared = Array.isArray(manifest.dsh.client.external) ? manifest.dsh.client.external : []
   for (const name of declared) {
@@ -247,11 +268,11 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
     if (!code.startsWith('window.__ModuleLoader__.load({')) {
       problems.push('bundle does not start with the module-loader call')
     }
-    if (!code.includes('data-plugin-css')) {
-      problems.push('stylesheet was not inlined into the factory')
-    }
+    stylesInlined = code.includes('data-plugin-css')
     const requires = [
-      ...new Set([...code.matchAll(/\brequire\("([^"]+)"\)/gu)].map((match) => match[1])),
+      ...new Set(
+        [...code.matchAll(/\brequire\(\s*(['"])([^'"]+)\1\s*\)/gu)].map((match) => match[2]),
+      ),
     ]
     for (const request of requires) {
       if (!allowedRequests.has(request)) {
@@ -295,19 +316,50 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
           `registered id ${JSON.stringify(loaded.id)} != ${JSON.stringify(manifest.name)}`,
         )
       }
-      const registrations = []
       const cleanups = []
       try {
         const exports = loaded.factory(checkRequire)
         if (typeof exports.apply !== 'function') problems.push('missing apply export')
         if (!Array.isArray(exports.inject)) problems.push('missing inject export')
         if (typeof exports.apply === 'function') {
-          exports.apply(createContext(registrations, cleanups))
+          exports.apply(createContext(registrations, cleanups, definitions))
         }
       } catch (error) {
         problems.push(`apply failed: ${error instanceof Error ? error.message : String(error)}`)
       }
-      if (registrations.length === 0) problems.push('apply registered no slot component')
+      if (registrations.length === 0 && definitions.length === 0) {
+        problems.push('apply registered no slot component and no conversation Definition')
+      }
+      for (const definition of definitions) {
+        const kind = JSON.stringify(definition.kind)
+        if (typeof definition.kind !== 'string' || definition.kind === '') {
+          problems.push('conversation Definition has no kind')
+          continue
+        }
+        if ((definition.target === undefined) !== (definition.buildViewNode === undefined)) {
+          problems.push(
+            `conversation Definition ${kind} must declare target and buildViewNode together`,
+          )
+        }
+        if (
+          definition.target !== undefined &&
+          (typeof definition.target !== 'string' || definition.target === '')
+        ) {
+          problems.push(`conversation Definition ${kind} has an invalid target`)
+        }
+        if (
+          definition.buildViewNode !== undefined &&
+          typeof definition.buildViewNode !== 'function'
+        ) {
+          problems.push(`conversation Definition ${kind} has a non-callable buildViewNode`)
+        }
+        if (!matchHandlers(definition.match).ok) {
+          problems.push(`conversation Definition ${kind} has no match handler`)
+        }
+        if (typeof definition.start !== 'function' || typeof definition.update !== 'function') {
+          problems.push(`conversation Definition ${kind} must declare start and update`)
+        }
+      }
       for (const { options, component } of registrations) {
         try {
           const injected = options.inject ? options.inject('session-check') : {}
@@ -347,13 +399,15 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
         }
       }
       for (const cleanup of cleanups.toReversed()) cleanup()
+      if (definitions.length > 0)
+        problems.push('conversation Definition was not removed on dispose')
     }
   }
 
   const style = documentStub?.appended.find(
     (element) => element.attributes['data-plugin'] === manifest.name,
   )
-  if (documentStub && !style) {
+  if (documentStub && !style && (stylesInlined || registrations.length > 0)) {
     problems.push('factory did not append its owned <style data-plugin> element')
   } else if (style) {
     const cssKey = style.attributes['data-plugin-css']

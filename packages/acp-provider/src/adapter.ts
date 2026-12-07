@@ -44,12 +44,6 @@ const resultWire = z.object({
 })
 const updateWire = z.looseObject({ sessionUpdate: z.string() })
 const chunkWire = z.object({ content: z.object({ type: z.literal('text'), text: z.string() }) })
-const toolWire = z.object({
-  toolCallId: z.string(),
-  title: z.string().nullish(),
-  status: z.string().nullish(),
-  name: z.string().nullish(),
-})
 const windowWire = z.object({ size: z.number().int().positive() })
 
 function tokenUsage(value: z.infer<typeof usageWire>): TokenUsage {
@@ -304,14 +298,6 @@ function segment(wire: z.infer<typeof updateWire>): Segment | undefined {
         type: wire.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning',
         text: chunkWire.parse(wire).content.text,
       }
-    case 'tool_call':
-    case 'tool_call_update': {
-      const tool = toolWire.parse(wire)
-      return {
-        type: 'reasoning',
-        text: `\n[${(tool.name ?? tool.title ?? tool.toolCallId).slice(0, 160)}${tool.status ? `: ${tool.status}` : ''}]\n`,
-      }
-    }
     default:
       return undefined
   }

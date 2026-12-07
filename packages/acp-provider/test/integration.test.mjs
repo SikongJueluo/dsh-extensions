@@ -289,8 +289,8 @@ it('sends just the new user input, separates internal progress, maps usage, and 
   assert.equal(deltas(chunks, 'text-delta'), 'reply:permission')
   const reasoning = deltas(chunks, 'reasoning-delta')
   assert.match(reasoning, /thinking/u)
-  assert.match(reasoning, /Read fixture/u)
-  assert.match(reasoning, /completed/u)
+  assert.equal(reasoning.includes('[Read fixture'), false)
+  assert.equal(reasoning.includes('completed'), false)
   assert.deepEqual(chunks.find(({ type }) => type === 'usage')?.usage, {
     inputTokens: 11,
     outputTokens: 7,

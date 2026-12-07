@@ -3,6 +3,8 @@ import plugin from './lib/index.js'
 import { makeAttachmentStore, makeHost } from './test/fixtures/host.mjs'
 import { registerTool, verdictInput } from './test/fixtures/tools.mjs'
 
+const TOOL_RECORD = 'plugin:acp-provider/tool-call'
+
 const store = makeAttachmentStore()
 const host = await makeHost(plugin, {
   tools: true,
@@ -35,6 +37,24 @@ try {
     'reply:acp-smoke',
   )
   assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+  const toolRecords = agent.session.snapshotEvents().filter(({ type }) => type === TOOL_RECORD)
+  assert.deepEqual(
+    toolRecords.map(({ data }) => [data.phase, data.status]),
+    [
+      ['start', 'pending'],
+      ['update', 'completed'],
+    ],
+  )
+  assert.ok(toolRecords.every(({ ignorable }) => ignorable === true))
+  assert.equal(
+    chunks
+      .filter(({ type }) => type === 'reasoning-delta')
+      .map(({ text }) => text)
+      .join('')
+      .includes('[Read fixture'),
+    false,
+  )
+  assert.equal(JSON.stringify(agent.session.deriveMessages()).includes(TOOL_RECORD), false)
   const rows = await host.trace()
   assert.deepEqual(
     rows.find(({ event }) => event === 'mcp-discovered').tools.map(({ name }) => name),
@@ -86,7 +106,7 @@ try {
   assert.equal(link.name, 'brief.md')
   assert.equal(store.imageRequests.length, 1)
   console.log(
-    'dsh-acp-provider smoke: discovered models, mounted skills, called a tool over HTTP MCP, audited a native approval, and relayed image plus file blocks',
+    'dsh-acp-provider smoke: discovered models, mounted skills, journalled tool calls, called a tool over HTTP MCP, audited a native approval, and relayed image plus file blocks',
   )
 } finally {
   await host.cleanup()

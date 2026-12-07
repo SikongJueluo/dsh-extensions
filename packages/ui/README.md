@@ -28,6 +28,8 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
 | `src/host/primitives.ts` | the pinned host `dsh-client-ui-primitives` re-exports, exposed as `@dsh-extensions/ui/host` |
 | `src/host/anchored-surface.tsx` | `AnchoredSurface`: CSS anchor positioning and host-menu material, exposed as `@dsh-extensions/ui/host/anchored-surface` |
 | `src/host/menu-panel.tsx` | `MenuPanel`: anchored host-menu card (header, scrolling viewport, footer) exposed as `@dsh-extensions/ui/host/menu-panel` |
+| `src/host/tool-call-record.ts` | `ExternalToolCallRecord` and its helper types: the host-recorded shape of one external tool call, exposed as `@dsh-extensions/ui/host/tool-call-record` |
+| `src/host/tool-call-node.ts` | `createHostToolCallDefinition`: projects that record stream into the host's own `tool-call` chat node so the stock `ToolCallTree`/`ToolRow` renders it, exposed as `@dsh-extensions/ui/host/tool-call-node` |
 
 ## Rules
 
@@ -93,7 +95,16 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
 6. **Touch first.** Click handlers only; hover is an enhancement. Shared
    controls add `pointer-coarse` minimum targets. Tests for a new component
    should cover disabled, loading/empty, error, and long-content states.
-7. **Styles follow the bundle.** `vite.config.ts` inlines the extracted CSS
+7. **Reuse the host Tool row instead of rebuilding it.** An external tool
+   source (an ACP agent, a remote runner) should publish
+   `ExternalToolCallRecord` values and let `createHostToolCallDefinition`
+   register a Definition on `ctx.uiConversation.events`; the node it emits is
+   the host's `tool-call` kind, so `ToolCallTree` and `ToolRow` render it with
+   no plugin component, CSS, or `dsh-client-ui-primitives` dependency. Keep
+   the Definition `kind` unique (never `tool-call`); only the emitted node kind
+   is `tool-call`. `argsRaw`, result `content`, and `meta` carry the facts the
+   stock card models read, so normalize them there rather than styling.
+8. **Styles follow the bundle.** `vite.config.ts` inlines the extracted CSS
    into the factory and inserts a `<style data-plugin="<package>">` element
    while the module materializes; the DSH loader claims that tag and removes
    it when the plugin is disabled or reloaded. Do not ship a CSS asset next to
@@ -121,6 +132,12 @@ tsconfig.client.json    # tsconfig.client.base.json + src/client
 @source "./**/*.tsx";
 @source "../../../ui/src/**/*.tsx";
 ```
+
+A client with no UI at all (a pure `ctx.uiConversation.events` Definition)
+needs neither `styles.css` nor a slot registration; its bundle is the loader
+wrapper around plain TS. `pnpm check:client` accepts that shape and still
+checks the wrapper, the registered id, the `require` allowlist, and unload
+cleanup.
 
 `pnpm build` runs tsdown for the host half and `vite build --config vite.client.config.ts` for the client half (the client-only name keeps Vitest from loading the library build settings). Vite
 externalizes only the frozen platform table (`react`, `react/jsx-runtime`,

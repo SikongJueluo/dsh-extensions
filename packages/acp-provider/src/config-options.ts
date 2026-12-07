@@ -1,6 +1,6 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { z } from 'zod'
-import type { AcpClient } from './client.js'
+import type { AcpClient } from './transport.js'
 
 const id = z.string().min(1)
 const entry = z.object({ value: id, name: z.string() })

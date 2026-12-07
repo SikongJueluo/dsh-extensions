@@ -73,6 +73,36 @@ jj-workspace 的新会话 worktree 入口不再用 Base UI Select 复刻宿主 s
 - 菜单和错误 Toast 共享 `shell.overlay` 里的插件容器。只有 Toast 使用 `.dshx-root`。厂商目录错误合到一条提示，手动关闭或目录恢复后消失。第三方操作在关菜单后返回的错误仍会提示。Toast 沿用宿主顶部安全区，层级低于菜单，避免拦住菜单操作。
 - Agent Team 在 `pointer: coarse` 下使用 44px 点击区。局部样式依赖 rc.5 的两个结构：开关直接挂在行容器下，说明按钮和标签同在 `span` 内。升级时在真实 Web 核对会话投影驱动的开关、详情页返回焦点以及浮层层级。
 
+## 宿主 Tool 行复用（2026-12-08）
+
+`dsh-acp-provider` 的浏览器半把 ACP 工具调用投影成宿主原版工具行。复用层是
+[tool-call-node.ts](../../../packages/ui/src/host/tool-call-node.ts)
+（`@dsh-extensions/ui/host/tool-call-node`），纯数据类型在
+[tool-call-record.ts](../../../packages/ui/src/host/tool-call-record.ts)
+（`@dsh-extensions/ui/host/tool-call-record`，宿主半插件也能只引类型）。
+
+- **类型耦合点**：`ConversationNodeDefinition`、`StartedToolCall`、`ToolResultNode` 来自
+  `@deepseek-ai/dsh-client-ui-conversation/client`，只做 `import type`，运行期不请求该模块；
+  `PartialArguments` 来自 `@deepseek-ai/dsh-util-values`，随各插件打进自己的 `lib/client.js`。
+- **渲染路径**：Definition 的自有 `kind` 必须唯一（本仓用 `acp-tool-call`），
+  `buildViewNode` 产出的节点 `kind` 固定 `tool-call`、`target: 'chat'`，由宿主
+  `dsh-client-ui-tool` 注册在 `conversation.chat.node` 的 keyed slot 渲染。零仿写：没有
+  自有 React 组件与 CSS，行高、图标、running shimmer、`+N -M`、`TerminalBlock` /
+  `DiffBlock` 与普通会话同源。
+- **分组**：节点不设 `groupTree`，因此进入 step run，自动落进 `turn-process` 折叠区与
+  顶部 `process-activity` 运行态条；`anchorSeq` 取窗口内首个工具事件的 `seq`。
+- **未引入 `@deepseek-ai/dsh-client-ui-chat`**：节点的 chat 形状用本仓结构类型表达
+  （`ConversationViewNode` 交叉 `anchorSeq` / `location` / `data.root`），避免为一个类型把
+  整个 chat 包拉进类型依赖。升级 dsh 时按上一节的方式，对照安装版本的
+  `dsh-client-ui-chat/src/client/contract/chat-nodes.ts` 与
+  `dsh-client-ui-tool/src/client/tool/models/*` 核对字段：`terminalCardModel` 要求非空
+  `description` 与单段文本结果、`diffCardModel` 要求 `meta.diffs` 收窄成
+  `{path, oldText, newText}`、`readCardModel` 只认 `file_path` 加读结果信封。
+- **纯事件客户端**：该包的 `dsh.client.inject` 只有
+  `@deepseek-ai/dsh-client-ui-conversation`，没有 `external`，也不注册任何 slot；
+  `scripts/check-client.mjs` 因此允许无内联样式的客户端包，规则见
+  [质量门禁 §11](../quality-gates.md#11-纯事件客户端2026-12-08)。
+
 ## 未由 agent 验证（需在真实 DSH 页面确认）
 
 - 真实 slot 挂载后的视觉、深浅色、窄屏/触摸、焦点陷阱与关闭后焦点返回。
