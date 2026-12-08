@@ -50,6 +50,8 @@ ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-per
 
 在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。构建同时产出 `lib/index.js`（Host）与 `lib/client.js`（浏览器半，无 CSS）。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
 
+**零额度真包探针。** 升级 `agy` / `qodercli` 后复核真实 wire 是否仍符合方言假设时，用一次性探针走 `initialize` → `session/new` → `dialect.parseCatalog(sessionNew, probe)` → `session/close`，**不发送 `session/prompt`**，不消耗模型额度；把返回的 `configOptions` 与 `AcpCatalog` 和契约里的样例逐项对一遍。临时用例放 `test/` 用 vitest 跑完即删，不要提交。本仓 agent 沙箱是 workspace-write，`~/.qoder` 只读会让 CLI 报 `EROFS: mkdir ~/.qoder/projects/...`：先把 `~/.qoder` 复制到可写的 HOME 副本（`HOME=/tmp/<dir>`）再跑，用完删除副本。
+
 **工具调用卡片（浏览器半）。** 活跃回合内的 ACP `tool_call` / `tool_call_update` 经 `appendPluginRecord(agent.session, 'plugin:acp-provider/tool-call', record)` 写进会话日志：`ignorable` 插件记录，不进 `deriveMessages()`，不占模型上下文与统计，刷新与 fork 自动保留。Host 按 `toolCallId` 合并快照、丢弃无可见变化的重复心跳，`rawInput`、`output` 与每条 diff 文本按 `16 KiB` 字节上限截断并置 `truncated: true`；工具状态不再拼进 `reasoning-delta`，思考区只留模型自己的思考。
 
 浏览器半用 `@dsh-extensions/ui/host/tool-call-node` 把记录投影成宿主原版 `tool-call` 节点，由 `dsh-client-ui-tool` 的 `ToolCallTree` / `ToolRow` 渲染：`execute` 走 `bash` 行与 `TerminalBlock`，带 diff 的 `edit` 走 `DiffBlock` 与行尾 `+N -M`，`read` 保留可点击的 `file_path`，`search` 映射到 `grep`，其余（MCP、自定义、`think`、`fetch`）落通用行。这些节点不设 `groupTree`，因此自动进入 DSH 原生执行过程折叠区与顶部运行态条。`read` 不合成宿主读结果信封，展开内容仍是 ACP 原始输出。
