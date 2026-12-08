@@ -93,14 +93,7 @@ describe('ACP adapter boundary', () => {
     ).toBe('ab')
     expect(chunks.at(-2)).toEqual({
       type: 'usage',
-      usage: {
-        inputTokens: 101,
-        outputTokens: 22,
-        reasoningTokens: 12,
-        cacheReadTokens: 17,
-        cacheWriteTokens: 1,
-        totalTokens: 141,
-      },
+      usage: { inputTokens: 100, outputTokens: 22, reasoningTokens: 12, totalTokens: 122 },
     })
     expect(chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } })
     expect(await adapter.resolveModel('acp-fake', 'neon')).toMatchObject({

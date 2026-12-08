@@ -55,7 +55,7 @@ export function makeAttachmentStore() {
         : `/tmp/fake-files/${String(ref.attachmentId).replaceAll(':', '')}/${ref.name}`
     },
     async readImageRequest(ref, target, signal) {
-      this.imageRequests.push({ ref, target, signal })
+      this.imageRequests.push({ ref, target, signal, abortedAtRead: signal?.aborted === true })
       if (this.nextError) throw this.nextError
       const result = this.nextResult ?? {
         variantId: `variant:${ref.attachmentId}:1`,
@@ -101,7 +101,8 @@ export async function makeHost(plugin, options = {}) {
     systemPromptAppend: 'Fixture appendix',
     ...options.backend,
   }
-  const backends = { antigravity: backend, qoder: { enabled: false } }
+  const backends = { antigravity: backend }
+  if (!options.omitQoder) backends.qoder = { enabled: false }
   if (options.qoder)
     backends.qoder = {
       enabled: true,
@@ -178,6 +179,17 @@ export async function makeHost(plugin, options = {}) {
       }
     },
   })
+  const routes = []
+  if (options.webServer)
+    root.provide('webServer', {
+      register(mounted) {
+        routes.push(mounted)
+        return () => {
+          const at = routes.indexOf(mounted)
+          if (at >= 0) routes.splice(at, 1)
+        }
+      },
+    })
   const auditJournal = join(directory, 'audit.ndjson')
   root.on('session/event', (session, event) => {
     if (event.type === 'approval/asked' || event.type === 'approval/decided') {
@@ -242,6 +254,7 @@ export async function makeHost(plugin, options = {}) {
     backend,
     attachments,
     trace,
+    routes,
     audit: () => readJournal(auditJournal),
     cleanup,
     async remount() {

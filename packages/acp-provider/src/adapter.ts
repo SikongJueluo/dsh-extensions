@@ -1,5 +1,4 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { longEdgeDimensions } from '@deepseek-ai/dsh-attachment'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import {
   LlmAdapter,
@@ -14,7 +13,6 @@ import {
 import type {
   ContentBlock,
   GenerateOptions,
-  ImageAttachmentAccess,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -25,6 +23,8 @@ import type {
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
+import { FileLinkNormalizer } from './file-links.js'
+import { imageAccess, imageRequestTarget } from './media.js'
 import type { AcpRuntime } from './runtime.js'
 import type { AcpBackendSpec, AcpCatalogModel, AcpPromptBlock } from './types.js'
 
@@ -44,7 +44,15 @@ const resultWire = z.object({
 })
 const updateWire = z.looseObject({ sessionUpdate: z.string() })
 const chunkWire = z.object({ content: z.object({ type: z.literal('text'), text: z.string() }) })
-const windowWire = z.object({ size: z.number().int().positive() })
+const usageUpdateWire = z.object({
+  used: optionalCount,
+  size: z
+    .number()
+    .int()
+    .positive()
+    .nullish()
+    .transform((value) => value ?? undefined),
+})
 
 function tokenUsage(value: z.infer<typeof usageWire>): TokenUsage {
   return {
@@ -57,22 +65,35 @@ function tokenUsage(value: z.infer<typeof usageWire>): TokenUsage {
   }
 }
 
+function alignedUsage(
+  value: z.infer<typeof usageWire> | null | undefined,
+  lastUsed: number | undefined,
+): TokenUsage | undefined {
+  if (!value) {
+    if (lastUsed === undefined) return undefined
+    return { inputTokens: lastUsed, outputTokens: 0, totalTokens: lastUsed }
+  }
+  const mapped = tokenUsage(value)
+  if (lastUsed === undefined) return mapped
+  const promptSum =
+    mapped.inputTokens + (mapped.cacheReadTokens ?? 0) + (mapped.cacheWriteTokens ?? 0)
+  if (promptSum <= lastUsed) return mapped
+  const { outputTokens } = mapped
+  return {
+    inputTokens: lastUsed,
+    outputTokens,
+    totalTokens: lastUsed + outputTokens,
+    ...(mapped.reasoningTokens !== undefined && mapped.reasoningTokens <= outputTokens
+      ? { reasoningTokens: mapped.reasoningTokens }
+      : {}),
+  }
+}
+
 function isUserInput(message: { role: string; source?: { kind: string } }): boolean {
   return message.role === 'user' && message.source?.kind !== 'runtime-context'
 }
 
-const REQUEST_IMAGE_LONG_EDGE = 2048
-const REQUEST_IMAGE_MAX_BYTES = 10 * 1024 * 1024
-
 type RequestImageVersion = Awaited<ReturnType<AttachmentStore['readImageRequest']>>
-
-function imageAccess(
-  attachments: AttachmentStore,
-  ref: ImageAttachmentRef,
-): ImageAttachmentAccess | undefined {
-  const hostPath = attachments.imageHostPath(ref)
-  return hostPath === undefined ? undefined : { readonlyPath: hostPath }
-}
 
 function offloadedImageIndexes(
   message: GenerateOptions['messages'][number],
@@ -108,14 +129,7 @@ async function readImageVersions(
     refs.map(async (ref) => {
       versions.set(
         ref.attachmentId,
-        await attachments.readImageRequest(
-          ref,
-          {
-            ...longEdgeDimensions(ref.width, ref.height, REQUEST_IMAGE_LONG_EDGE),
-            maxBytes: REQUEST_IMAGE_MAX_BYTES,
-          },
-          signal,
-        ),
+        await attachments.readImageRequest(ref, imageRequestTarget(ref), signal),
       )
     }),
   )
@@ -290,6 +304,17 @@ const aborted = (): StreamChunk => ({
 
 type Segment = { type: 'text' | 'reasoning'; text: string }
 
+function* flushLinks(
+  block: Segment,
+  index: number,
+  links: FileLinkNormalizer,
+): Generator<StreamChunk, void> {
+  const rest = links.end()
+  if (!rest) return
+  block.text += rest
+  yield { type: 'text-delta', index, text: rest }
+}
+
 function segment(wire: z.infer<typeof updateWire>): Segment | undefined {
   switch (wire.sessionUpdate) {
     case 'agent_message_chunk':
@@ -419,7 +444,9 @@ export class AcpLlmAdapter extends LlmAdapter {
       },
     }).getReader()
     let block: Segment | undefined
+    let links: FileLinkNormalizer | undefined
     let index = -1
+    let lastUsed: number | undefined
     try {
       for (;;) {
         const item = await reader.read()
@@ -427,31 +454,44 @@ export class AcpLlmAdapter extends LlmAdapter {
         if (signal.aborted) continue
         const wire = updateWire.parse(item.value)
         if (wire.sessionUpdate === 'usage_update') {
-          this.windows.set(options.model, windowWire.parse(wire).size)
+          const usage = usageUpdateWire.parse(wire)
+          if (usage.size !== undefined) this.windows.set(options.model, usage.size)
+          if (usage.used !== undefined) lastUsed = usage.used
           continue
         }
         const delta = segment(wire)
         if (!delta?.text) continue
         if (block?.type !== delta.type) {
-          if (block) yield { type: 'block-end', index, block }
+          if (block) {
+            if (links) yield* flushLinks(block, index, links)
+            links = undefined
+            yield { type: 'block-end', index, block }
+          }
           index++
           block = { type: delta.type, text: '' }
+          links = block.type === 'text' ? new FileLinkNormalizer() : undefined
           yield { type: 'block-start', index, blockType: block.type }
         }
-        block.text += delta.text
+        const text = links ? links.push(delta.text) : delta.text
+        if (!text) continue
+        block.text += text
         yield {
           type: delta.type === 'text' ? 'text-delta' : 'reasoning-delta',
           index,
-          text: delta.text,
+          text,
         }
       }
-      if (block) yield { type: 'block-end', index, block }
+      if (block) {
+        if (links) yield* flushLinks(block, index, links)
+        yield { type: 'block-end', index, block }
+      }
       if (signal.aborted) {
         yield aborted()
         return
       }
       const completed = resultWire.parse(result)
-      if (completed.usage) yield { type: 'usage', usage: tokenUsage(completed.usage) }
+      const usage = alignedUsage(completed.usage, lastUsed)
+      if (usage) yield { type: 'usage', usage }
       switch (completed.stopReason) {
         case 'end_turn':
           yield { type: 'finish', reason: { kind: 'stop' } }
@@ -468,8 +508,14 @@ export class AcpLlmAdapter extends LlmAdapter {
           throw new LlmError('ACP backend reached its turn request limit', 'INVALID_RESPONSE')
       }
     } catch (error) {
-      if (!signal.aborted) throw error
-      if (block) yield { type: 'block-end', index, block }
+      if (!signal.aborted) {
+        if (block && links) yield* flushLinks(block, index, links)
+        throw error
+      }
+      if (block) {
+        if (links) yield* flushLinks(block, index, links)
+        yield { type: 'block-end', index, block }
+      }
       yield aborted()
     } finally {
       stop.abort()

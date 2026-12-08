@@ -57,7 +57,23 @@ const builtins: Record<string, BuiltinBackend> = {
   },
 }
 
-export const builtinBackendIds = Object.keys(builtins)
+function builtinBackend(id: string): BuiltinBackend | undefined {
+  return Object.hasOwn(builtins, id) ? builtins[id] : undefined
+}
+
+export interface AcpBackendStatus {
+  readonly id: string
+  readonly builtin: boolean
+  readonly command: string
+  readonly presetId: string
+  readonly status: 'registered' | 'skipped' | 'disabled'
+  readonly reason?: 'command_not_found_on_path'
+}
+
+export interface ResolvedBackend {
+  readonly status: AcpBackendStatus
+  readonly spec?: AcpBackendSpec
+}
 
 function isExecutable(path: string): boolean {
   try {
@@ -109,32 +125,64 @@ export const Config = Schema.object({
   ).default({}),
 })
 
+/**
+ * Resolves every built-in and configured backend to the one status the plugin reports.
+ * @param config - the plugin configuration.
+ * @param available - PATH probe for a built-in command.
+ * @returns one entry per backend; `spec` is present only for a registered backend.
+ * @throws {Error} When a backend that would register names no executable.
+ */
+export function resolveBackends(
+  config: Config,
+  available: (command: string) => boolean = executableOnPath,
+): ResolvedBackend[] {
+  const ids = Object.keys(builtins)
+  for (const id of Object.keys(config.backends)) if (!ids.includes(id)) ids.push(id)
+  return ids.flatMap((id): ResolvedBackend[] => {
+    const builtin = builtinBackend(id)
+    const row = config.backends[id]
+    const command = row?.command ?? builtin?.command
+    const head = {
+      id,
+      builtin: builtin !== undefined,
+      presetId: row?.presetId ?? builtin?.presetId ?? `acp-${id}`,
+    }
+    if (row?.enabled === false)
+      return [{ status: { ...head, command: command ?? '', status: 'disabled' } }]
+    if (row === undefined && builtin?.detect === true && !available(builtin.command))
+      return [
+        {
+          status: {
+            ...head,
+            command: command ?? '',
+            status: 'skipped',
+            reason: 'command_not_found_on_path',
+          },
+        },
+      ]
+    if (command === undefined) throw new Error(`Missing executable for ACP backend ${id}`)
+    return [
+      {
+        status: { ...head, command, status: 'registered' },
+        spec: {
+          ...row,
+          id,
+          displayName: row?.displayName ?? builtin?.displayName ?? id,
+          command,
+          args: row?.args ?? builtin?.args ?? [],
+          presetId: head.presetId,
+          ...(builtin ? { dialect: builtin.dialect } : {}),
+        },
+      },
+    ]
+  })
+}
+
 export function configuredBackends(
   config: Config,
   available: (command: string) => boolean = executableOnPath,
 ): AcpBackendSpec[] {
-  const backends: Record<string, BackendConfig> = {}
-  for (const [id, builtin] of Object.entries(builtins)) {
-    const row = config.backends[id]
-    if (row !== undefined) backends[id] = row
-    else if (builtin.detect !== true || available(builtin.command)) backends[id] = {}
-  }
-  for (const [id, row] of Object.entries(config.backends)) backends[id] ??= row
-  return Object.entries<BackendConfig>(backends).flatMap(([id, row]) => {
-    if (row.enabled === false) return []
-    const builtin = builtins[id]
-    const command = row.command ?? builtin?.command
-    if (!command) throw new Error(`Missing executable for ACP backend ${id}`)
-    return [
-      {
-        ...row,
-        id,
-        displayName: row.displayName ?? builtin?.displayName ?? id,
-        command,
-        args: row.args ?? builtin?.args ?? [],
-        presetId: row.presetId ?? builtin?.presetId ?? `acp-${id}`,
-        ...(builtin ? { dialect: builtin.dialect } : {}),
-      },
-    ]
-  })
+  return resolveBackends(config, available).flatMap(({ spec }) =>
+    spec === undefined ? [] : [spec],
+  )
 }

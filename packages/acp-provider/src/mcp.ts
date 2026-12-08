@@ -1,9 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { pathToFileURL } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import {
   fileHandleText,
+  offloadedImageText,
+  requestImageHandleText,
   textOnlyImageText,
   ToolCallId,
   type ContentBlock,
@@ -17,6 +21,7 @@ import {
   ListToolsRequestSchema,
   type CallToolResult,
 } from '@modelcontextprotocol/sdk/types.js'
+import { imageAccess, imageRequestTarget } from './media.js'
 import type { AcpToolsConfig, AcpTurn, ActivePrompt } from './types.js'
 
 type ToolTurn = Pick<AcpTurn, 'agent' | 'signal' | 'toolSet'>
@@ -38,19 +43,48 @@ function toolError(text: string): CallToolResult {
   return { content: [{ type: 'text', text }], isError: true }
 }
 
-function toolContent(block: ContentBlock): CallToolResult['content'] {
+interface MediaSources {
+  readonly attachments: AttachmentStore | undefined
+  readonly supportsImage: boolean
+  readonly signal: AbortSignal
+}
+
+async function toolContent(
+  block: ContentBlock,
+  { attachments, supportsImage, signal }: MediaSources,
+): Promise<CallToolResult['content']> {
   switch (block.type) {
     case 'text':
     case 'reasoning':
       return [{ type: 'text', text: block.text }]
-    case 'image':
-      return [{ type: 'text', text: textOnlyImageText(block.attachment) }]
-    case 'file':
-      return [{ type: 'text', text: fileHandleText(block.attachment, undefined) }]
+    case 'image': {
+      const ref = block.attachment
+      const access = attachments ? imageAccess(attachments, ref) : undefined
+      if (block.offloaded === true) return [{ type: 'text', text: offloadedImageText(ref, access) }]
+      if (!attachments || !supportsImage) return [{ type: 'text', text: textOnlyImageText(ref) }]
+      const version = await attachments.readImageRequest(ref, imageRequestTarget(ref), signal)
+      return [
+        { type: 'text', text: requestImageHandleText(ref, version, access) },
+        {
+          type: 'image',
+          data: Buffer.from(version.data).toString('base64'),
+          mimeType: version.mediaType,
+        },
+      ]
+    }
+    case 'file': {
+      const ref = block.attachment
+      const hostPath = attachments?.fileHostPath(ref)
+      if (hostPath === undefined) return [{ type: 'text', text: fileHandleText(ref, undefined) }]
+      return [
+        { type: 'resource_link', uri: pathToFileURL(hostPath).href, name: ref.name },
+        { type: 'text', text: fileHandleText(ref, hostPath) },
+      ]
+    }
     case 'tool-call':
     case 'tool-addition':
     case 'tool-removal':
-      break
+      return []
   }
   return []
 }
@@ -74,6 +108,8 @@ class McpGeneration {
     private readonly ctx: Context,
     private readonly config: AcpToolsConfig,
     private readonly readPipeline: () => ToolExecutionPipeline | undefined,
+    private readonly attachments: () => AttachmentStore | undefined,
+    private readonly supportsImage: () => boolean,
   ) {}
 
   async open(turn: ToolTurn, activePrompt: () => ActivePrompt | undefined): Promise<McpSession> {
@@ -240,7 +276,17 @@ class McpGeneration {
     )
     const result = results[0]?.result
     if (!result) throw new Error(`DSH tool batch returned no result for ${name}`)
-    return { content: result.content.flatMap(toolContent), isError: result.isError }
+    const media: MediaSources = {
+      attachments: this.attachments(),
+      supportsImage: this.supportsImage(),
+      signal,
+    }
+    try {
+      const content = await Promise.all(result.content.map((block) => toolContent(block, media)))
+      return { content: content.flat(), isError: result.isError }
+    } catch (error) {
+      return toolError(error instanceof Error ? error.message : String(error))
+    }
   }
 }
 
@@ -252,7 +298,9 @@ export class AcpMcpBridge {
 
   constructor(
     private readonly ctx: Context,
-    private readonly config: AcpToolsConfig = {},
+    private readonly config: AcpToolsConfig,
+    private readonly attachments: () => AttachmentStore | undefined,
+    private readonly supportsImage: () => boolean,
   ) {
     this.pipelineScope = ctx.inject(['tools'], (scope) => {
       this.pipeline = new ToolExecutionPipeline(scope)
@@ -266,7 +314,13 @@ export class AcpMcpBridge {
     const old = this.previous
     this.previous = this.current
     this.previous?.revokeAll()
-    this.current = new McpGeneration(this.ctx, this.config, () => this.pipeline)
+    this.current = new McpGeneration(
+      this.ctx,
+      this.config,
+      () => this.pipeline,
+      this.attachments,
+      this.supportsImage,
+    )
     if (old) {
       void old.dispose().catch((error: unknown) => {
         this.ctx.logger('dsh-acp-provider').warn('Could not close retired MCP listener: %o', error)

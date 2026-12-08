@@ -430,6 +430,17 @@ for await (const line of lines) {
       finish(id)
       continue
     }
+    if (text === 'mcp-media') {
+      await callMcp(sessionId, 'shot', {})
+      await callMcp(sessionId, 'shot-offloaded', {})
+      await callMcp(sessionId, 'doc', {})
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'mcp-media' },
+      })
+      finish(id)
+      continue
+    }
     if (text === 'mcp-hold') {
       holdMcpPrompt(sessionId, id, text)
     } else if (

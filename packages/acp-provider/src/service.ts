@@ -1,6 +1,8 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-host-webserver'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-permission-presets'
@@ -12,11 +14,13 @@ import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from 'dsh-preset-kit'
 import { AcpLlmAdapter } from './adapter.js'
-import { builtinBackendIds, Config, configuredBackends } from './config.js'
+import { Config, resolveBackends, type AcpBackendStatus } from './config.js'
 import { bindDefaultModel } from './default-model.js'
 import { AcpRuntime } from './runtime.js'
 import { openMappings } from './storage.js'
 import type { AcpBackendSpec, ExternalCommandApprovalEvidence, MappingStore } from './types.js'
+
+const STATUS_PATH = '/dsh-acp-provider'
 
 function defaultModeFor(preset?: string): string {
   if (preset === 'danger-full-access') return 'auto'
@@ -28,6 +32,7 @@ export class AcpProviderService extends Service {
   static Config = Config
   static inject = ['llm', 'presetKit', 'agents', 'sessionProjections', 'storageDomain']
   private mappings?: MappingStore
+  private statuses: AcpBackendStatus[] = []
   private readonly evidence = new WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>()
 
   constructor(
@@ -39,22 +44,52 @@ export class AcpProviderService extends Service {
 
   protected async [Service.init](): Promise<void> {
     this.mappings = await openMappings(this.ctx)
-    const specs = configuredBackends(this.config)
-    for (const spec of specs) await this.registerBackend(spec)
-    const registered = new Set(specs.map(({ id }) => id))
-    const missing = builtinBackendIds.filter(
-      (id) => this.config.backends[id] === undefined && !registered.has(id),
-    )
+    const resolved = resolveBackends(this.config)
+    this.statuses = resolved.map(({ status }) => status)
+    for (const { spec } of resolved) if (spec !== undefined) await this.registerBackend(spec)
+    const missing = this.statuses.filter(({ status }) => status === 'skipped').map(({ id }) => id)
     if (missing.length > 0)
       this.ctx
         .logger('dsh-acp-provider')
         .info(
           `builtin ACP backends not registered, command not found on PATH: ${missing.join(', ')}`,
         )
+    this.registerStatusRoute()
   }
 
   approvalEvidence(req: ApprovalRequest): ExternalCommandApprovalEvidence | undefined {
     return this.evidence.get(req)
+  }
+
+  private registerStatusRoute(): void {
+    this.ctx.inject(['webServer'], (scope) => {
+      scope.effect(
+        () =>
+          scope.webServer.register({
+            kind: 'prefix',
+            path: STATUS_PATH,
+            handler: (req, res) => this.serveStatus(req, res),
+          }),
+        `${STATUS_PATH} status`,
+      )
+    })
+  }
+
+  private serveStatus(req: IncomingMessage, res: ServerResponse): void {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405).end()
+      return
+    }
+    if ((req.url ?? '').split('?')[0] !== `${STATUS_PATH}/status`) {
+      res.writeHead(404).end()
+      return
+    }
+    const body = JSON.stringify({ backends: this.statuses })
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+    })
+    res.end(req.method === 'HEAD' ? undefined : body)
   }
 
   async registerBackend(spec: AcpBackendSpec): Promise<() => Promise<void>> {
@@ -77,7 +112,8 @@ export class AcpProviderService extends Service {
     if (!mappings) throw new Error('ACP session storage is not ready')
     const provider = `acp-${spec.id}`
     const presetId = spec.presetId ?? provider
-    const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence)
+    const attachments = () => ctx.get('attachments') satisfies AttachmentStore | undefined
+    const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence, attachments)
     const stepInputs = new WeakMap<Agent['session'], Map<string, UserMessage>>()
     const stepTools = new WeakMap<Agent['session'], { signal: AbortSignal; set: ResolvedToolSet }>()
     const modeFor = spec.dialect?.modeFor ?? defaultModeFor
@@ -105,7 +141,7 @@ export class AcpProviderService extends Service {
           toolSet: step && step.signal === signal ? step.set : undefined,
         }
       },
-      () => ctx.get('attachments') satisfies AttachmentStore | undefined,
+      attachments,
     )
     const skillPlugin =
       spec.skills?.enabled === false

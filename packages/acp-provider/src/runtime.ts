@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
@@ -115,8 +116,13 @@ export class AcpRuntime {
     private readonly mappings: MappingStore,
     private readonly ctx: Context,
     private readonly evidence: WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>,
+    attachments: () => AttachmentStore | undefined,
   ) {
-    this.mcp = new AcpMcpBridge(ctx, spec.tools)
+    this.mcp = new AcpMcpBridge(ctx, spec.tools ?? {}, attachments, () => this.supportsImage())
+  }
+
+  private supportsImage(): boolean {
+    return this.spec.capabilities?.image ?? this.generation?.promptCapabilities?.image ?? false
   }
 
   async catalog(): Promise<AcpCatalog> {

@@ -36,6 +36,8 @@ backends:
 
 **图片与文件输入。** `initialize` 返回的 `agentCapabilities.promptCapabilities` 决定模型目录的 `inputModalities`（`listModels` 与 `resolveModel`）；`capabilities.image: true|false` 显式覆写协商结果，两者皆未声明时默认仅文本。图片按 `2048px` 长边、单图 `10 MB` 的预算规范化后以 base64 `image` 块内联发送，句柄文本（`requestImageHandleText` / `offloadedImageText`）先行；后端不支持图片时退化为 `textOnlyImageText` 占位，绝不静默丢图——后端支持图片而宿主未挂载附件服务时直接抛 `UNSUPPORTED_CONTENT`。文件以 `resource_link`（`file://` 宿主机只读路径）+ `fileHandleText` 句柄透传，拿不到宿主机路径时降级为无路径句柄；不做正文自动内联。纯图片或纯文件（无文字）消息照常触发 `session/prompt`。
 
+**流式文档链接与 Context 占比。** 回复正文里的 Markdown 链接目标若是 `file:///abs/path#L10-L20`，Host 在 `text-delta` 流中就地改写为 `/abs/path#L10-L20`（尖括号写法 `](<file:///...)` 同样处理），点击即由宿主原版文件链接打开侧边栏并定位行号。改写跟踪围栏代码块（`` ``` `` / `~~~`、info string，以及引用块与列表里的嵌套围栏）、行内反引号与缩进代码块状态，代码里的示例、`http(s)://` 与带主机名的 `file://host/...` 原样透传；目标被切在两个 chunk 边界时进有界尾缓冲，在块结束或流结束时完整刷出，不丢字也不重复。多步工具回合里后端 `usage_update.used` 与 `promptResult.usage` 常常不一致：累计 prompt 侧（`inputTokens + cacheRead + cacheWrite`）大于 `used` 时，上抛给 DSH 的用量收口为 `inputTokens: used`、`totalTokens: used + outputTokens`，省略多步累计的 `cacheReadTokens` / `cacheWriteTokens`（不按比例伪造缓存拆分），并只在 `reasoningTokens <= outputTokens` 时保留思考用量，因此始终满足 `dsh-token-meter` 的恒等校验，Context 占比反映真实窗口占用；未收到 `used` 或累计未超限时保持原映射，`promptResult.usage` 缺省而收到 `used` 时补发 `{ inputTokens: used, outputTokens: 0, totalTokens: used }`。
+
 **权限边界：**DSH 三个权限档位经后端方言映射为 ACP 模式。没有 `modeFor` 的方言（含 Antigravity）走默认映射，Qoder 使用它宣告的五档模式；映射结果仍由 `SessionControls` 对照后端宣告列表 fail-closed 校验，后端不支持就报 `UNSUPPORTED_OPTION`。
 
 | DSH 权限档位 | Antigravity | Qoder |
@@ -46,7 +48,7 @@ backends:
 
 ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-permit` 可以复用命令证据。审批服务不可用时拒绝或取消。模式是给后端的协议设置，不是操作系统沙箱，无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。
 
-**MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。
+**MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。工具结果里的 `image` / `file` 块按输入图片同一预算（长边 `2048px`、单图 `10 MB`）转成 MCP 标准 `ImageContent` 与 `ResourceLink`：图片先给 `requestImageHandleText` 句柄再给字节，`file` 有宿主机路径时产出 `resource_link`（`uri` / `name`）+ `fileHandleText`，没有路径只回句柄文本，不伪造 URI。已 offload 的图片只回占位文本、不读字节；后端未协商图片能力或宿主未挂载附件服务时降级为 text-only 占位；读图失败（损坏、超限）不吞异常，该次工具调用返回 `isError: true`。
 
 在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。构建同时产出 `lib/index.js`（Host）与 `lib/client.js`（浏览器半，无 CSS）。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
 
@@ -59,5 +61,7 @@ ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-per
 浏览器半不导入 `@deepseek-ai/dsh-session` 的 `pluginRecordOf`：该包入口带 `node:path`，进不了 Vite 产物。客户端因此按同一条规则自己判 `ignorable === true` 与 `type`，再逐字段收窄 `event.data`；契约只在 `lib/client.js` 里多出这层校验，不请求任何宿主模块。
 
 上游 `@deepseek-ai/dsh-session` 的 README 把 `appendPluginRecord` 说成 DSH 本仓库 `packages/experimental/` 专用，并声明外部插件不应调用（没有任何自动检查能发现外部调用）。本包按 Loop 5 契约采用这条通道：记录不进模型消息、不改统计，事件形状与 `session/event` 推送和刷新重放一致。升级 dsh 时优先复核它是否仍是公开可行的持久化通道，不成立就改用会话投影。
+
+**诊断端点。** 宿主挂载 `webServer` 时本插件注册只读前缀路由 `/dsh-acp-provider`：`GET` / `HEAD /dsh-acp-provider/status` 返回 `{ "backends": [{ "id", "builtin", "command", "presetId", "status" }] }`，`status` 取 `registered` / `skipped` / `disabled`，PATH 探测跳过时附 `reason: "command_not_found_on_path"`；其他方法 `405`，其他子路径 `404`。没有 `webServer` 的空柄运行照常初始化，浏览器半仍无 UI 与 CSS。
 
 **隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题；配置 `backends.qoder: { enabled: true }` 后同页应同时出现 `acp-qoder`（`exclusive: true`），Qoder 会话的模型与思考强度菜单只列 `acp-qoder` 的目录。

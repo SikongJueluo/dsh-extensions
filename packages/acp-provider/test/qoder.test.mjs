@@ -284,6 +284,7 @@ describe('qoder backend over the fake ACP wire', () => {
       { get: async () => undefined, put: async () => {} },
       host.root,
       new WeakMap(),
+      () => undefined,
     )
     try {
       const catalog = await runtime.catalog()
@@ -356,6 +357,7 @@ describe('qoder backend over the fake ACP wire', () => {
       { get: async () => undefined, put: async () => {} },
       host.root,
       new WeakMap(),
+      () => undefined,
     )
     const signal = new AbortController().signal
     const turn = (text) => ({
