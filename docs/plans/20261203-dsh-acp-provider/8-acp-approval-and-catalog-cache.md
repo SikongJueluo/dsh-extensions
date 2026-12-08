@@ -145,3 +145,27 @@ export interface ExternalApprovalDecision {
 2. 在 `packages/acp-provider`（及按需 `packages/ui/src/host/tool-call-node`）落地 `recordApprovalDecision` 与有界 `ignorable` 记录 `plugin:acp-provider/approval-decision`、客户端同 `toolCallId` 关联标注与无匹配兜底行、`qoderDialect` 屏蔽 `none`、以及独立域 `acp_provider_catalog` 持久缓存（不动 `acp_provider` v1），补齐单测与 `packages/acp-provider/README.md`；完成后跑通全量 `pnpm check:quality`。
 3. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 4. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- Met：
+  - **`auto-permit` 外部命令分支与原生零改动**：[packages/auto-permit/src/judge.ts](../../../packages/auto-permit/src/judge.ts) 新增 `EXTERNAL_SYSTEM_PROMPT`（`dsh-auto-permit-external-v1`），仅在 `evidence.external === true` 时选用，保留全部硬安全底线（不可逆、凭证目录、容器边界、`authorized_writable_roots`、`danger-full-access` 退回），只放宽工作区常规开发命令与工具链公共缓存写；原生 `SYSTEM_PROMPT`（`dsh-auto-permit-v8`）逐字未动。复核实跑 `dsh-auto-permit` **10 文件 / 374 用例 + `notice-order.mjs` 全绿**。
+  - **跨 3 包决策回调、`ignorable` 留痕与客户端关联展示**：[packages/cmd-permit/src/index.ts](../../../packages/cmd-permit/src/index.ts) 与 [packages/auto-permit/src/index.ts](../../../packages/auto-permit/src/index.ts) 通过可选 `ctx.get('acpProvider').recordApprovalDecision` 上报（零包依赖、零 `agent.inject()`、外部 `danger-full-access` 均不提前放行）；[packages/acp-provider/src/decision-records.ts](../../../packages/acp-provider/src/decision-records.ts) 写入有界 `ignorable` 记录 `plugin:acp-provider/approval-decision` 且不改只读 `req.reason`；[packages/acp-provider/src/client/record.ts](../../../packages/acp-provider/src/client/record.ts) 与 [packages/ui/src/host/tool-call-node.ts](../../../packages/ui/src/host/tool-call-node.ts) 按 `toolCallId` 将决策标记合入对应命令 `ToolRow`（早到/无匹配兜底紧凑行且后续合并），客户端保持零组件零 CSS。复核实跑 `dsh-cmd-permit` **28/28**、`@dsh-extensions/ui` **45/45**、`pnpm check:client` 全绿。
+  - **Qoder 屏蔽 `none` 与持久目录缓存**：[packages/acp-provider/src/dialect.ts](../../../packages/acp-provider/src/dialect.ts) 过滤 `id === 'none'`；[packages/acp-provider/src/storage.ts](../../../packages/acp-provider/src/storage.ts) 与 [packages/acp-provider/src/runtime.ts](../../../packages/acp-provider/src/runtime.ts) 保持 `acp_provider` v1 原封不动，新增独立域 `acp_provider_catalog` v1（`per-record` + `backup-and-skip`），按 `(backendId, command, args)` 缓存并在真实建连（含 resume）刷新回写。复核实跑 `dsh-acp-provider` **14 文件 / 168 用例 + `smoke.mjs` 全绿**，真机 `$DSH_HOME/storages/acp_provider_catalog/catalogs` 已确认生成且旧 `acp_provider.json` 完好。
+  - **全量门禁与文档**：实现提交 `mnrnzlqm`（`f8a204fc`，27 文件）经 `pnpm check:quality` **14/14 ok**，复盘独立重跑 `format` / `comments` / `lint` / `dead-code` / `client` **5/5 ok**；两包 README 均已更新，Boundary 全部守住。
+  - **独立审查**：2 轮收敛（Round 1 `rework` 捕获 5 个真实阻塞项：cmd-permit 放行 `danger-full-access`、外部提示词 rule(2) 脱离任务意图、`toolCallId` 单边截断分裂、`resume` 未刷缓存、缓存域 init 拖垮挂载 → 全部修复 → Round 2 换人 `pass` 并补 2 处边界回归测试），未超 3 轮上限。
+  - **人工验收**：3 条真机红线（Qoder 瞬切与去 `none`、`workspace-write` 审批降噪与决策可见、原生会话与双后端零回归）由用户于 2026-12-09 重启验证后确认通过。
+- Not met：无。
+- Carried：无阻塞债；已知设计边界记账如下——目录缓存键按契约为 `(backendId, command, args)`（不含 `systemPromptAppend`）；若未来需要让 ACP 命令直接跑在 DSH `bwrap-compositor` + `toolchain-access` 沙箱内，另开专题调研 ACP 原生 `clientCapabilities.terminal` / `fs` 委托。
+
+### Environment and harness
+
+- Loop 6 沉淀进 [AGENTS.md](../../../AGENTS.md) 的多 agent 委派约定（lead 亲做跨包接缝、worker 接独立子域）在本轮运行顺畅，未再出现上下文耗尽零产出。
+- 本轮未暴露新的环境或门禁摩擦，无需额外修改工装或规范文档。
+
+### Input to the next loop
+
+- Big circle：Loop 1–8 围绕 `dsh-acp-provider` 的核心大圈（Preset 隔离、多路复用、HTTP MCP、原生审批与外部命令治理、多模态输入/结果、原版 `ToolRow` 与决策留痕、`file:///` 跳转、Context 占用对齐、Qoder 双后端与目录缓存）已完整闭环。
+- New starting point：`mnrnzlqm` 已验收闭环（`main` 上方已累积 Loop 5–8 全部本地提交）。下一圈可按用户优先级自由切入：如调研 ACP `terminal/*` / `fs/*` 委托（借道 DSH `bwrap` + `toolchain-access`）、补齐历史细项（如截断测试面 / `check-client` 负向用例）、或转入新的功能方向。
