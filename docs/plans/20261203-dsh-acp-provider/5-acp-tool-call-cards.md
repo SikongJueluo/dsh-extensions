@@ -171,3 +171,28 @@ export function apply(ctx: Context): void {
 3. 在 `packages/acp-provider` 落地 Host 侧 `plugin:acp-provider/tool-call` 落盘（去重、16 KiB 截断、移除 `reasoning-delta` 的 `[name: status]` 拼接）与浏览器半插件接线（`src/client/index.ts`、`vite.client.config.ts`、`tsconfig.client.json`、`package.json`），升级单测、`smoke.mjs` 与相关 README / 迁移文档；跑通全量 `pnpm check:quality`。
 4. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 5. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- **Met**：
+  - 核心变更随 commit `vnoxwuxv` 落地：在 `packages/ui` 交付宿主复用模块 `@dsh-extensions/ui/host/tool-call-node`，将 `packages/acp-provider` 升级为双半插件（Host 将 ACP `tool_call` / `tool_call_update` 去重、按 16 KiB UTF-8 截断写入 `ignorable` 的 `plugin:acp-provider/tool-call`，停止向 `reasoning-delta` 拼 `[name: status]`；Browser 经 `ctx.uiConversation.events.register` 零仿写复用宿主原版 `ToolRow`），并改造 [scripts/check-client.mjs](../../../scripts/check-client.mjs) 支持纯事件客户端插件及同步更新 [quality-gates.md](../../decisions/quality-gates.md)、[client-ui-migration.md](../../decisions/migrations/client-ui-migration.md) 与两包 README。
+  - 自动化验收 1 / 3 / 4 全部满足，2 部分满足（复盘独立实跑：`@dsh-extensions/ui` 36/36 单测含 `tool-call-node.test.ts` 11/11、`dsh-acp-provider` 81/81 单测含 `tool-calls.test.mjs` 4/4、`smoke.mjs`、Host+Client `typecheck`、`pnpm check:client` 11/11、`check:comments`、`lint` 全绿）：
+    - 自动化 2 的两处有意收窄均受宿主原版信封契约约束：`read` 不伪造 `ReadMeta`（保留可点击 `file_path`，不触发原版 `ReadBlock`）；`search` 仅映射 `grep`、未落 `glob` 分支且不伪造 `SearchBlock` 的 `meta`。
+  - Boundary 全部守住：未仿写 `ToolRow` UI/CSS、未引入 `dsh-client-ui-primitives` 到 `acp-provider`、未改宿主包、未动 Session statistics 与 MCP 多模态结果块、未碰 `~/.dsh` 或 Nix flake。
+  - 独立审查 2 轮收敛（Round 1 `rework` 捕获空路径导致 Host/Browser 形状不一致并同轮修掉 `rawInput` 误解包、`locations: []` 不一致与 `check-client` 未校验 `buildViewNode` 可调用 → Round 2 `pass`），未超 3 轮上限。
+  - 3 条真机 Manual 红线（原版 `ToolRow` 观感一致性与自动折叠、实时跳变/路径交互/刷新持久、移动端触控与零回归）已由用户签收为 **Met**。
+- **Carried**：
+  - 本轮细项（待后续触及对应模块时补齐）：截断测试补充超长 `rawInput`、两侧 diff 与 UTF-8 多字节边界用例；为 `createHostToolCallDefinition` 补真实 assembler 集成测试；为 `scripts/check-client.mjs` 补负向用例；升级 DSH 时留意 `appendPluginRecord` 的上游调用方约定。
+  - 跨闭环遗留债（延续自 Loop 4）：Session statistics（Context 100% / TPS）偏差与 MCP 工具结果 `image` / `file` 块仍为纯文本占位。
+
+### Environment and harness
+
+- `main` 存量门禁漂移已由执行 agent 在独立提交 `qpxstxyy`（`chore(quality): clear the format drift and dead-code blockers`）中清零：修复 4 个无关文件的 `oxfmt` 漂移、将 `preset-kit/src/channel.ts` 的 `DiagnosticsState` 收为内部类型、将 `scripts/session-log.mjs` 接入 `package.json` 脚本入口；复核 `pnpm check:quality --only=format,dead-code` 全绿。
+- 流程摩擦记录：本轮独立审查首次委派因 `review` 路由模型额度耗尽空转约 50 分钟，改走 `execute` 路由完成；模型路由与配额降级属于用户侧 `~/.dsh/crew.yaml` 配置，不入本仓。
+
+### Input to the next loop
+
+- **Big circle**：大圈目标不变，并在完成 Antigravity（`agy acp`）全链路（Loop 1–5）的基础上，自然延伸为验证并补齐 `dsh-acp-provider` 的多 harness 通用接入能力。
+- **New starting point**：Loop 1–5 全部完成，全仓质量门禁恢复全绿。下一轮准备接入第二个 ACP harness（Qoder ACP），先以实测 wire 探针核实接口差异，再通过 `loop-discuss` 切出 Loop 6 最小闭环。
