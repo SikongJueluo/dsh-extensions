@@ -139,3 +139,30 @@ backends:
 1. 在 `packages/acp-provider` 中扩展 `AcpDialect` / `AcpCatalogProbe`（`types.ts`、`config-options.ts`、`dialect.ts`、`runtime.ts`、`service.ts`、`tool-calls.ts`、`config.ts`），落地通用 `parseCatalog` 默认模型回退、`qoderDialect` 与 `backends.qoder` 内置模板，升级单测（含 Qoder wire 形状 fake ACP 场景）与 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)；完成后跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- Met：
+  - `AcpDialect` 扩展点（`spawnArgs` / `modeFor` / `toolName` / probe 版 `parseCatalog`）与 `AcpTurn.mode` 放宽为 `string`，`SessionControls` 保持 fail-closed。
+  - 通用 `parseCatalog` 回退（`current` 不在 `options` 时取首个模型；空列表抛 `INVALID_CATALOG`），Antigravity 目录输出零变化。
+  - `qoderDialect`：`dontAsk` / `acceptEdits` / `yolo` 映射、`--append-system-prompt`、`_meta.qoder.toolName`、探测式 `thought_level` 与目录级 `defaultEffort`。
+  - 内置启用策略按修订后的 PATH 探测实现：`agy` / `qodercli` 是可执行普通文件才注册，显式 `backends.<id>` 无条件注册，`enabled: false` 关闭；真实 PATH 下探测出两个内置后端。
+  - 自动化验收：包内 9 文件 103 用例（其中 Qoder 22 例）；`pnpm check:quality` 14/14 ok；PATH 收窄到只有 Node 后仍全绿；真实 `qodercli 1.1.105` 零额度探针输出与契约样例一致。
+  - 独立审查 3 轮内收敛：`Round 1 · rkkrxtqy` rework（目录顶层 `defaultModel` / `defaultEffort` 未断言、空目录未校验 `INVALID_CATALOG`）→ `Round 2 · rkkrxtqy` pass；启用策略修订后 `Round 3 · rkkrxtqy` rework（测试依赖环境 PATH、目录被当可执行文件、空 PATH 项丢失）→ `Round 3 verification · rkkrxtqy` pass。
+  - 人工验收 3 条红线（Preset 与目录隔离、ToolRow 与三档权限、MCP 与多模态）由用户 2026-12-08 确认通过。
+- Not met：无。
+- Carried：内置后端被 PATH 探测跳过时用户看不到原因（只有 `dsh-acp-provider` logger 一行 info）；记为体验债务，留待后续 loop 讨论。
+- 契约修订：实现期发现「qoder 默认关闭」与用户预期不符，经用户批准改为两个内置后端统一 PATH 探测（`tmwqyrku`），实现按修订后的契约验收；契约正文未回改，修订记录保留在契约页与本节。
+
+### Environment and harness
+
+- 委派约定写入 [AGENTS.md](../../../AGENTS.md)（`ymxxtsvv`）：跨文件/契约实现默认由 lead 做，worker 只接单文件或单测试类任务，任务描述不要求通读契约——本轮 3 个 execute worker 中 2 个上下文耗尽、零产出。
+- 零额度真包探针 recipe 写入 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)（`usywwrwk`）：`initialize` → `session/new` → 方言目录 → `session/close`，不发 `session/prompt`；含 agent 沙箱下 `~/.qoder` 只读、需 HOME 副本的注意点。
+- `loop-discuss` skill 增加「默认行为必进验收」硬约束与契约模板条目（`SikongJueluo/skills` 工作区改动，provenance 已 `just skill-record`；提交、推送与 Nix `just skills-update` + 重建由用户执行）。本轮暴露的正是这条：不可逆默认值写进了契约，但人工验收项没覆盖「安装后默认看到什么」，直到真机才发现与预期不符。
+
+### Input to the next loop
+
+- Big circle：不变——`dsh-acp-provider` 继续作为多 ACP harness 通用底座。
+- New starting point：`rkkrxtqy`（实现）与 `tmwqyrku`（启用策略修订）已验收；下一圈候选从「探测跳过的可见性」与真实 wire 漂移（1.1.105 现在 `session/new` 直接返回 `smodel` + `mode` configOption + `reasoning_effort`，与契约记录形状不同）切入，在 `loop-discuss` 里定。
