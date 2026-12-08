@@ -6,6 +6,7 @@ import { createInterface } from 'node:readline'
 import { inspectMcp, postMcp } from './mcp-wire.mjs'
 
 const [journal, behavior] = process.argv.slice(2)
+const toolCallPrefix = 'acp-tool-call:'
 const sessions = new Map()
 const mcpServers = new Map()
 const held = new Map()
@@ -166,7 +167,9 @@ function askPermission(id, sessionId, text, cwd) {
   const options =
     text === 'allow-only' ? [allow] : text === 'acp-reject-only' ? [reject] : [allow, reject]
   const toolCall = { toolCallId: 'tool-1', status: 'pending', title: 'fixture operation' }
-  if (text.startsWith('acp-')) {
+  if (text.startsWith(toolCallPrefix)) {
+    Object.assign(toolCall, JSON.parse(text.slice(toolCallPrefix.length)))
+  } else if (text.startsWith('acp-')) {
     Object.assign(toolCall, {
       kind: 'execute',
       title: 'Run fixture command',

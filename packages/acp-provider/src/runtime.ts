@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-sandbox-policy'
 import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import { requestPermission } from './approval.js'
@@ -106,6 +107,27 @@ async function waitForSession(available: Promise<void>, signal: AbortSignal): Pr
     await Promise.race([available, cancelled])
   } finally {
     signal.removeEventListener('abort', cancel)
+  }
+}
+
+/**
+ * Resolve the file-effect policy an approval decision is judged under.
+ * A policy that cannot resolve grants nothing, so the request stays with the human.
+ * @param ctx - provider context that may host the policy service.
+ * @param session - session whose mode, cwd, and directory grants apply.
+ * @returns the resolved policy, or undefined when it is unavailable or unusable.
+ */
+function sandboxPolicyOf(
+  ctx: Context,
+  session: AcpTurn['agent']['session'],
+): SandboxExecutionPolicy | undefined {
+  try {
+    return ctx.get('sandboxPolicy')?.resolve({ session })
+  } catch (error) {
+    ctx
+      .logger('dsh-acp-provider')
+      .warn(`ACP sandbox policy unavailable, keeping the human prompt: ${String(error)}`)
+    return undefined
   }
 }
 
@@ -507,12 +529,13 @@ export class AcpRuntime {
           return requestPermission(params, {
             agent: turn.agent,
             signal: turn.signal,
-            sandboxPermissions: this.ctx
-              .get('sandboxPolicy')
-              ?.resolve({ session: turn.agent.session }).mode,
+            cwd: turn.cwd,
+            backendCwd: gen.sessions.get(turn.sessionId)?.cwd,
+            sandboxPolicy: sandboxPolicyOf(this.ctx, turn.agent.session),
             extractApproval: this.spec.dialect?.extractApproval,
             approval,
             evidence: this.evidence,
+            logger: this.ctx.logger('dsh-acp-provider'),
           })
         },
         () => {

@@ -260,12 +260,21 @@ export async function makeHost(plugin, options = {}) {
       root.provide('systemPrompt', { tools() {}, context() {}, getContextOrder: () => 0 })
     }
     if (options.tools) await root.plugin(ToolsService)
+    if (options.workingDirectory)
+      root.provide('workingDirectory', { get: options.workingDirectory.get })
     if (options.approval && options.sandboxPolicy !== false) {
       root.provide('sandboxPolicy', {
-        resolve: ({ session }) => ({
-          mode: root.sessionProjections.snapshot(session, ['permissions']).values.permissions
-            .currentValue,
-        }),
+        resolve: ({ session }) => {
+          if (options.sandboxPolicyError === true) throw new Error('sandbox policy unavailable')
+          return {
+            mode: root.sessionProjections.snapshot(session, ['permissions']).values.permissions
+              .currentValue,
+            workspaceRoot: options.workspaceRoot ?? directory,
+            ...(options.additionalWritableRoots === undefined
+              ? {}
+              : { additionalWritableRoots: options.additionalWritableRoots }),
+          }
+        },
       })
     }
     if (options.approval) await root.plugin(ApprovalService, { policy: 'ask' })

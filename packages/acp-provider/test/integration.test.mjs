@@ -20,7 +20,7 @@ it('registers the built-in preset eagerly but starts processes lazily and tears 
   await open()
   assert.equal(host.presets.get('acp').policy.models.exclusive, true)
   assert.deepEqual(host.presets.get('acp').policy.models.allowProviders, ['acp-antigravity'])
-  assert.equal(host.presets.get('acp').policy.features.writeAccessUi, false)
+  assert.equal(host.presets.get('acp').policy.features.writeAccessUi, undefined)
   assert.equal(host.presets.get('acp').policy.features.handoffDefaultPreset, 'personal')
   assert.equal((await host.trace()).length, 0)
   const owner = await host.root.plugin(async (ctx) => {

@@ -1,19 +1,25 @@
+import type { Logger } from '@deepseek-ai/cordis'
+import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import type {
   ApprovalOutcome,
   ApprovalRequest,
   ApprovalService,
 } from '@deepseek-ai/dsh-user-approval'
-import type { ApprovalTarget } from './decision-records.js'
+import { appendApprovalDecision, type ApprovalTarget } from './decision-records.js'
 import { isRecord } from './transport.js'
 import type { AcpDialect, ExternalCommandApprovalEvidence } from './types.js'
+import { allowsWorkspaceWriteFileEdit } from './workspace-write.js'
 
 interface ApprovalContext {
   agent: ApprovalRequest['agent']
   signal: AbortSignal
-  sandboxPermissions?: ExternalCommandApprovalEvidence['sandboxPermissions']
+  cwd: string
+  backendCwd?: string
+  sandboxPolicy?: SandboxExecutionPolicy
   extractApproval?: AcpDialect['extractApproval']
   approval?: Pick<ApprovalService, 'request'>
   evidence: WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>
+  logger?: Pick<Logger, 'warn'>
 }
 
 const targets = new WeakMap<ApprovalRequest, ApprovalTarget>()
@@ -59,7 +65,17 @@ function commandInput(
 
 export async function requestPermission(
   params: Record<string, unknown>,
-  { agent, signal, sandboxPermissions, extractApproval, approval, evidence }: ApprovalContext,
+  {
+    agent,
+    signal,
+    cwd,
+    backendCwd,
+    sandboxPolicy,
+    extractApproval,
+    approval,
+    evidence,
+    logger,
+  }: ApprovalContext,
 ): Promise<ApprovalOutcome> {
   if (signal.aborted) return 'cancelled'
   if (!approval || !isRecord(params.toolCall)) return 'unavailable'
@@ -68,26 +84,53 @@ export async function requestPermission(
   const command = extractApproval ? extracted : commandInput(toolCall)
   const proof: ExternalCommandApprovalEvidence | undefined =
     extracted ??
-    (command && sandboxPermissions
-      ? { ...command, kind: 'command', sandboxPermissions, suppressNotice: true }
+    (command && sandboxPolicy
+      ? {
+          ...command,
+          kind: 'command',
+          sandboxPermissions: sandboxPolicy.mode,
+          suppressNotice: true,
+        }
       : undefined)
   const name = nonEmptyString(toolCall.name) ?? nonEmptyString(toolCall.kind) ?? 'tool'
   const reason = command
     ? [command.description, command.command].filter(Boolean).join('\n')
     : (nonEmptyString(toolCall.title) ?? `ACP requests approval for ${name}`)
-  const req: ApprovalRequest = { agent, toolName: `acp:${name}`, reason, signal }
-  if (proof) evidence.set(req, proof)
   const toolCallId = rawIdentifier(toolCall.toolCallId)
-  targets.set(req, {
+  const target: ApprovalTarget = {
     session: agent.session,
     ...(toolCallId === undefined ? {} : { toolCallId }),
     ...(command === undefined ? {} : { command: command.command }),
-  })
+  }
+  if (workspaceWriteVerdict(toolCall, sandboxPolicy, cwd, backendCwd, logger)) {
+    appendApprovalDecision(target, { source: 'workspace-write', outcome: 'allowed' }, logger)
+    return 'allowed-once'
+  }
+  const req: ApprovalRequest = { agent, toolName: `acp:${name}`, reason, signal }
+  if (proof) evidence.set(req, proof)
+  targets.set(req, target)
   try {
     const outcome = await approval.request(req)
     return signal.aborted ? 'cancelled' : outcome
   } finally {
     evidence.delete(req)
     targets.delete(req)
+  }
+}
+
+/** Treat an unusable policy or root derivation as a refusal, never as an allow. */
+function workspaceWriteVerdict(
+  toolCall: Record<string, unknown>,
+  policy: SandboxExecutionPolicy | undefined,
+  cwd: string,
+  backendCwd: string | undefined,
+  logger?: Pick<Logger, 'warn'>,
+): boolean {
+  if (policy === undefined) return false
+  try {
+    return allowsWorkspaceWriteFileEdit(toolCall, policy, cwd, backendCwd)
+  } catch (error) {
+    logger?.warn('acp-provider: workspace-write roots unusable: %s', String(error))
+    return false
   }
 }

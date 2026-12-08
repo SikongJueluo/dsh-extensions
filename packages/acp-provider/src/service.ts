@@ -190,7 +190,6 @@ export class AcpProviderService extends Service {
         policy: {
           models: { allowProviders: [provider], exclusive: true },
           features: {
-            writeAccessUi: false,
             handoffDefaultPreset: spec.handoffDefaultPreset ?? 'personal',
           },
         },

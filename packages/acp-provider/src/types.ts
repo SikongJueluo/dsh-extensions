@@ -58,7 +58,7 @@ export interface AcpCatalogProbe {
 
 /** Approval verdict an external answerer reports back to this provider. */
 export interface ExternalApprovalDecision {
-  readonly source: 'cmd-permit' | 'auto-permit'
+  readonly source: 'cmd-permit' | 'auto-permit' | 'workspace-write'
   readonly outcome: 'allowed' | 'deferred' | 'high-risk' | 'container-guard'
   readonly via?: string
   readonly category?: string

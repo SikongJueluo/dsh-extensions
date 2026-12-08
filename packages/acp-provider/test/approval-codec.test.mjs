@@ -6,10 +6,12 @@ function setup() {
   const agent = {}
   const evidence = new WeakMap()
   const request = vi.fn(async () => 'allowed-once')
+  const sandboxPolicy = { mode: 'workspace-write', workspaceRoot: '/workspace' }
   const ctx = {
     agent,
     signal: controller.signal,
-    sandboxPermissions: 'workspace-write',
+    cwd: '/workspace',
+    sandboxPolicy,
     approval: { request },
     evidence,
   }
@@ -69,9 +71,12 @@ describe('ACP permission evidence', () => {
       return 'rejected'
     })
     const toolCall = { ...execute.toolCall, rawInput: { CommandLine: [] } }
-    expect(await requestPermission({ toolCall }, { ...ctx, sandboxPermissions: 'read-only' })).toBe(
-      'rejected',
-    )
+    expect(
+      await requestPermission(
+        { toolCall },
+        { ...ctx, sandboxPolicy: { ...ctx.sandboxPolicy, mode: 'read-only' } },
+      ),
+    ).toBe('rejected')
   })
 
   it('sends non-command operations and dialect extraction misses to native approval', async () => {
