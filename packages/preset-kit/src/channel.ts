@@ -184,7 +184,7 @@ export interface CatalogDiagnostic {
 }
 
 /** Per-route-instance state; the rate limit must outlive one request but not the plugin. */
-export interface DiagnosticsState {
+interface DiagnosticsState {
   lastDiagnosticAt: number
 }
 

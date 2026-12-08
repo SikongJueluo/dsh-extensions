@@ -14,7 +14,7 @@ import { RewriteCache, rewriteKeepsRunner, rewrittenFromStdout } from './rewrite
 export { RewriteCache, rewriteKeepsRunner, rewrittenFromStdout } from './rewrite.js'
 
 const RTK_LOG_HINT =
-  'Some bash commands run through `rtk`, which prints a compact form of the output. When a command\'s output looks wrong or unparsable, read the original in `~/.local/share/rtk/tee/` and `~/.local/share/rtk/history.db` before concluding the command failed.'
+  "Some bash commands run through `rtk`, which prints a compact form of the output. When a command's output looks wrong or unparsable, read the original in `~/.local/share/rtk/tee/` and `~/.local/share/rtk/history.db` before concluding the command failed."
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)

@@ -201,9 +201,15 @@ async function main() {
   await mkdir(root, { recursive: true })
   const files = await collectSessionFiles(root, options.recentDays)
   const wanted = files.filter((entry) => {
-    if (options.projects.length > 0 && !options.projects.some((part) => entry.project.includes(part)))
+    if (
+      options.projects.length > 0 &&
+      !options.projects.some((part) => entry.project.includes(part))
+    )
       return false
-    if (options.sessions.length > 0 && !options.sessions.some((part) => entry.session.includes(part)))
+    if (
+      options.sessions.length > 0 &&
+      !options.sessions.some((part) => entry.session.includes(part))
+    )
       return false
     return true
   })

@@ -483,7 +483,8 @@ export class SessionWriteAccessPolicy extends SandboxPolicyService {
   /** Keep one subagent's VCS metadata grants aligned with the directory it currently works in. */
   private syncWriteRoots(agent: Agent): void {
     const session = agent.session
-    const member = session.header.origin === 'subagent' ? this.access?.member(session.id) : undefined
+    const member =
+      session.header.origin === 'subagent' ? this.access?.member(session.id) : undefined
     const group = member === undefined ? undefined : this.access?.group(member.groupId)
     const previous = this.writeRootGrants.get(session.id)
     if (group === undefined) {

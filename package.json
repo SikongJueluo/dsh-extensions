@@ -30,7 +30,8 @@
     "storybook": "storybook dev -p 6006",
     "build:storybook": "storybook build",
     "clean": "pnpm -r run clean",
-    "check:pack": "node scripts/check-pack.mjs"
+    "check:pack": "node scripts/check-pack.mjs",
+    "session-log": "node scripts/session-log.mjs"
   },
   "devDependencies": {
     "@storybook/react-vite": "catalog:",
