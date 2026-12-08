@@ -144,3 +144,30 @@
 1. 在 `packages/acp-provider` 中落地 4 项通用 Host 能力：流式 `file:///` 链接规范化器与 `adapter.ts` 接入、`adapter.ts` `usage_update.used` 对齐收口、`mcp.ts` + `runtime.ts` 异步多模态工具结果转换（复用 `AttachmentStore` 与后端 `supportsImage`）、`service.ts` 可选 `webServer` 只读 `/dsh-acp-provider/status` 诊断路由（并在 `package.json` 补齐 `@deepseek-ai/dsh-web-server` 类型依赖），同步补齐单测与 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)；完成后跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- Met：
+  - **流式 `file:///` 规范化**：`FileLinkNormalizer`（[file-links.ts](../../../packages/acp-provider/src/file-links.ts)）区分 text / inline / fence / indented 四种状态，围栏支持 `` ``` `` 与 `~~~`、任意长度 marker run、引用块与列表内嵌套围栏、CRLF 与行内反引号转义；`](file:///` 与 `](<file:///` 改写为 `](/` 与 `](</`，保留 `#L10-L20` 后缀。尾缓冲上限为「目标前缀」长度，`block-end`、块切换、流结束与后端报错四条路径都完整刷出（[stream.test.mjs](../../../packages/acp-provider/test/stream.test.mjs) 的跨 chunk 拼接、block-end 前刷出、报错前刷出 3 例）。保护区、`https://`、`file://host/...` 原样透传（[file-links.test.mjs](../../../packages/acp-provider/test/file-links.test.mjs) 19 例）。另以 DSH 渲染器同款 `mdast-util-from-markdown` 的 code 区间做差分：47 样本、逐偏移两段切分、3 字符与 1 字符分块，零偏差。
+  - **Context 对齐 `usage_update.used`**：`alignedUsage()`（[adapter.ts](../../../packages/acp-provider/src/adapter.ts)）在 `promptSum > used` 时收口为 `inputTokens: used` / `totalTokens: used + outputTokens`，省略累计 cache，`reasoningTokens` 仅在不超 `outputTokens` 时保留；未收到 `used`、`promptSum <= used` 或 Qoder 全 `0` 时保持原映射；缺 `promptResult.usage` 时补发。6 例覆盖上述分支，输出 100% 通过 `dsh-token-meter` 的 `normalizeUsage` 恒等校验。
+  - **MCP 多模态工具结果**：`toolContent` 异步化，`image` 产 MCP `ImageContent` + 句柄文本（与 adapter 共享 [media.ts](../../../packages/acp-provider/src/media.ts) 的 `2048px / 10 MiB` 预算与 `signal`），offloaded 只回占位不读字节，无 `AttachmentStore` 或后端 `supportsImage: false` 降级 `textOnlyImageText`，`readImageRequest` 抛错时该次调用 `isError: true`；`file` 有宿主路径时产 `ResourceLink`（无 `size`）+ `fileHandleText`，无路径只回文本不伪造 URI。4 例见 [mcp-media.test.mjs](../../../packages/acp-provider/test/mcp-media.test.mjs)。
+  - **只读诊断端点**：`resolveBackends()`（[config.ts](../../../packages/acp-provider/src/config.ts)）产出 `registered / skipped（reason: command_not_found_on_path）/ disabled` 快照，经可选 `ctx.inject(['webServer'], …)` 注册 `GET` / `HEAD /dsh-acp-provider/status`，其余方法 `405`、其余子路径 `404`，无 `webServer` 时正常初始化且不注册路由（[status.test.mjs](../../../packages/acp-provider/test/status.test.mjs) 5 例）。浏览器半保持零 UI / 零 CSS，未新增面板。
+  - **自动化验收**：包内 13 文件 **140** 用例全绿；`pnpm check:quality` 14 步全绿（format / comments / lint / suppressions / dead-code / types / build / patch-config / tests / smoke / client / pack / storybook）；[README.md](../../../packages/acp-provider/README.md) 已补链接规范化、Context 占比与诊断端点三段。
+  - **独立审查**：`Round 1 · change-id lrsnpvll` rework（7 个阻塞项：行内代码误改、CRLF 围栏、尾空白无界缓冲、marker run 无界、转义反引号、非 abort 错误丢尾字符、`constructor` 被当内置后端）→ 修复后 `Round 1 verification · change-id lrsnpvll` **pass**；1 轮收敛，未触 3 轮上限。
+  - **人工验收**：3 条红线由用户 2026-12-08 确认通过（默认行为与 status、`file:///` 侧边栏跳行、Context 占比与双后端零回归）。
+- Not met：无。
+- Carried：无。审批链路与 `packages/cmd-permit` / `packages/auto-permit` 本就在 Boundary 内排除，归 Loop 8。
+- 契约修订：`Key path` 第 1 条写的 `@deepseek-ai/dsh-web-server` 在宿主不存在，真实包名是 `@deepseek-ai/dsh-host-webserver`；实现按后者落进 `peerDependencies` + `devDependencies`（catalog 已同步）。契约正文未回改，记录留在此处。
+
+### Environment and harness
+
+- [AGENTS.md](../../../AGENTS.md)「版本钉版」补一条（`mnoovuk`）：需要 `webServer` 的包引 `@deepseek-ai/dsh-host-webserver`，宿主没有 `dsh-web-server` 这个包。本轮契约与交接简报都沿用了错名，落实现时才在 `node_modules` 核对出来。
+- [packages/auto-permit/test/judge.test.ts](../../../packages/auto-permit/test/judge.test.ts) 两处真实挂钟断言放宽（`mnoovuk`）：FIFO 保护用例上界 `50ms → 1000ms`（意图只是「不挂死」）；deadline 用例把后端 stall 从 `35ms` 拉到 `400ms`、断言 `<200ms`，仍能证明到点返回而不等后端，但不再因全仓并行时的调度抖动误报。此前全量 `pnpm check:quality` 的 `tests` 步因此偶发红一次，被迫重跑。
+- 流程信号（未改文件）：本轮唯一的新模块 `file-links.ts`（355 行）集中了全部 7 个首轮阻塞项，而 4 项能力中 3 项彼此独立。下轮若再引入状态机类新模块，建议单独成层，或实现期先做一轮对抗性自测再交审。
+
+### Input to the next loop
+
+- Big circle：不变——`dsh-acp-provider` 继续作为多 ACP harness 通用底座，四项体验缺陷已收口。
+- New starting point：`lrsnpvll`（实现）已验收；下一圈按契约 Boundary 指向 Loop 8 的跨 3 包审批与权限治理（`cmd-permit` / `auto-permit`），在 `loop-discuss` 里重新切最小闭环。
