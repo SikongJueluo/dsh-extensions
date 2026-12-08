@@ -19,7 +19,7 @@
 
 - **Endpoint**：
   1. 在 `AcpDialect` 中补齐多 harness 必需的扩展点（`spawnArgs`、`modeFor`、支持 `probe` 的 `parseCatalog`、`toolName`），放宽 `AcpTurn.mode` 为后端模式 `string`，并修复通用 `parseCatalog` 在 `currentValue` 不在 `options` 时的默认模型回退；
-  2. 在 `packages/acp-provider` 中实现 `qoderDialect` 并在 [config.ts](../../../packages/acp-provider/src/config.ts) 登记为内置模板（**默认关闭**，配置 `backends.qoder: { enabled: true }` 或 `backends.qoder: {}` 即开箱启用 `qodercli --acp`、`acp-qoder` preset 与完整模型/思考强度目录）；
+  2. 在 `packages/acp-provider` 中实现 `qoderDialect` 并在 [config.ts](../../../packages/acp-provider/src/config.ts) 登记为内置模板，同时把两个内置后端统一改为**按 PATH 探测启用**：`antigravity` 探测 `agy`、`qoder` 探测 `qodercli`，探测不到可执行文件即不注册对应 preset/provider；显式出现 `backends.<id>` 且 `enabled !== false` 时无条件注册并补全 `agy acp` / `qodercli --acp`、`acp` / `acp-qoder` preset 与完整模型/思考强度目录；
   3. 补齐 Qoder 真实 wire 形状的 fake ACP 单测与 README 文档，保持 Antigravity 全链路零回归。
 - **Boundary**（本轮显式排除或推迟）：
   - 不实现 `session/load` 重放抑制或 `session/close` 可选降级（Antigravity 与 Qoder 均原生支持 `session/resume` + `session/close`）；
@@ -33,8 +33,8 @@
 ### 1. 不可逆架构决定
 
 - **内置配置启用策略（[config.ts](../../../packages/acp-provider/src/config.ts)）**：
-  - `antigravity` 保持默认启用（`command: 'agy'`、`args: ['acp']`、`displayName: 'Antigravity'`、`presetId: 'acp'`、`dialect: antigravityDialect`），对既有配置零破坏；
-  - `qoder` 登记为内置已知后端、**默认不启用**（`backends: {}` 时不注册 `acp-qoder`）；当用户配置中出现 `backends.qoder` 且 `enabled !== false` 时，自动补全默认值 `command: 'qodercli'`、`args: ['--acp']`、`displayName: 'Qoder'`、`presetId: 'acp-qoder'`、`dialect: qoderDialect`（用户显式提供的字段可覆盖默认值）。
+  - 两个内置后端统一按 PATH 探测启用：`antigravity`（`command: 'agy'`、`args: ['acp']`、`displayName: 'Antigravity'`、`presetId: 'acp'`、`dialect: antigravityDialect`）与 `qoder`（`command: 'qodercli'`、`args: ['--acp']`、`displayName: 'Qoder'`、`presetId: 'acp-qoder'`、`dialect: qoderDialect`）默认启用，但注册前只在 PATH 中探测对应命令是否可执行：探测不到时不注册，避免给未安装该 CLI 的用户塞一个不可用的 preset；探测只读 PATH 与可执行位、不启动子进程，失败时由 `dsh-acp-provider` logger 输出一行 info；
+  - 显式出现 `backends.<id>` 且 `enabled !== false` 时**无条件注册**（显式条目不再探测，便于用绝对路径或让缺失在首次使用时暴露），并自动补全该内置后端的默认字段（用户显式字段覆盖默认值）；`enabled: false` 关闭。
 - **权限模式映射归属 `AcpDialect`**：
   - `AcpTurn.mode` 与 `runtime.setMode` 回调返回类型由 `'plan' | 'default' | 'auto'` 放宽为 `string`（依然由 `SessionControls.set` 对照后端宣告的可用模式 fail-closed 校验）；
   - 默认映射（无 `dialect.modeFor` 时，含 `antigravityDialect`）：`danger-full-access → 'auto'`、`workspace-write → 'default'`、其余 `'plan'`；
@@ -111,8 +111,8 @@ backends:
 - **Command**：`pnpm check:quality`
 - **Cases**：
   1. **内置配置与双后端隔离**：
-     - `configuredBackends({ backends: {} })` 仅返回 `antigravity`，不含 `qoder`；
-     - `configuredBackends({ backends: { qoder: { enabled: true } } })` 返回 `antigravity` 与 `qoder`（`command: 'qodercli'`、`args: ['--acp']`、`presetId: 'acp-qoder'`、`dialect: qoderDialect`），且 `backends: { qoder: { enabled: false } }` 不返回 `qoder`；
+     - PATH 探测不到可执行文件时，`configuredBackends({ backends: {} })` 不返回任何内置后端；PATH 中同时存在可执行的 `agy` 与 `qodercli` 时返回 `antigravity` 与 `qoder`（内置默认值）；只存在 `qodercli` 时只返回 `qoder`；
+     - 显式 `configuredBackends({ backends: { qoder: { enabled: true } } })` 在探测不到时仍返回 `qoder`（`command: 'qodercli'`、`args: ['--acp']`、`presetId: 'acp-qoder'`、`dialect: qoderDialect`），同理显式 `backends.antigravity` 在探测不到 `agy` 时仍返回 `antigravity`；`backends: { qoder: { enabled: false } }` 即使探测到也不返回 `qoder`；
      - 在同一测试宿主同时启用 `antigravity` 与 `qoder` 时，两个 preset（`acp` / `acp-qoder`）与 provider（`acp-antigravity` / `acp-qoder`）互不串台。
   2. **Qoder 真实 wire 形状全链路（fake ACP）**：
      - fake ACP 模拟 `qodercli 1.1.105`：`session/new` 返回 5 档模式（`default` / `acceptEdits` / `auto` / `dontAsk` / `yolo`，无 `plan`）、`model.currentValue = "auto"` 且 `options = [{ value: "smodel", name: "Sonus (default)" }]`（初始无 `thought_level`），切到 `smodel` 后返回 `reasoning_effort`（`none..max`，当前 `xhigh`）；
@@ -128,7 +128,7 @@ backends:
 
 ### Manual
 
-在启用 `backends.qoder: { enabled: true }` 的隔离 Web 实例中（配真实 `qodercli --acp`，对照同实例的 `Antigravity` 会话）逐条核对以下红线：
+在自动探测到 `qodercli`（或显式配置 `backends.qoder`）的隔离 Web 实例中（配真实 `qodercli --acp`，对照同实例的 `Antigravity` 会话）逐条核对以下红线：
 
 - **红线 1（Preset 与目录隔离）**：能切换到 `Qoder` preset，模型选择器仅出现 `acp-qoder` 模型（如 `Sonus (default)`）且可直接切换思考强度（`none..max`），原有 `Antigravity` preset 不受影响。
 - **红线 2（工具卡片与权限同步）**：在 `Qoder` 会话触发读文件/执行命令，工具过程由原版 `ToolRow` 正常渲染；分别在 `read-only` / `workspace-write` / `danger-full-access` 下发消息均不报 `UNSUPPORTED_OPTION`（且 `read-only` 不改写文件）。
