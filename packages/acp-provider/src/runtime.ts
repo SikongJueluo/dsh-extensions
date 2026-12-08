@@ -12,7 +12,7 @@ import { z } from 'zod'
 import type {
   AcpBackendSpec,
   AcpCatalog,
-  AcpMode,
+  AcpCatalogProbe,
   AcpPromptCapabilities,
   ActivePrompt,
   AcpTurn,
@@ -127,7 +127,12 @@ export class AcpRuntime {
           const response = await this.newSession(gen.client, process.cwd())
           const id = sessionId(response)
           try {
-            gen.catalog = this.catalogOf(response)
+            gen.catalog = await this.catalogOf(
+              response,
+              new SessionControls(response),
+              gen.client,
+              id,
+            )
           } finally {
             await this.closeSession(gen.client, id)
           }
@@ -153,7 +158,7 @@ export class AcpRuntime {
       }
       const { prompts, id } = lease
       const abort = new AbortController()
-      const journal = new AcpToolCallJournal(turn.agent.session)
+      const journal = new AcpToolCallJournal(turn.agent.session, this.spec.dialect?.toolName)
       const publish = update
       const prompt: ActivePrompt = {
         turn: { ...turn, signal: abort.signal },
@@ -202,7 +207,7 @@ export class AcpRuntime {
     })
   }
 
-  async setMode(key: string, readMode: () => AcpMode): Promise<void> {
+  async setMode(key: string, readMode: () => string): Promise<void> {
     if (!this.generation?.sessions.has(key)) return
     await this.work(() =>
       this.serial(async () => {
@@ -328,7 +333,7 @@ export class AcpRuntime {
       id = sessionId(response)
       try {
         const controls = new SessionControls(response)
-        gen.catalog ??= this.catalogOf(response)
+        gen.catalog ??= await this.catalogOf(response, controls, gen.client, id)
         await this.mappings.put(turn.sessionId, {
           backendId: this.spec.id,
           acpSessionId: id,
@@ -356,8 +361,16 @@ export class AcpRuntime {
     return client.request('session/new', { cwd, mcpServers, ...(meta ? { _meta: meta } : {}) })
   }
 
-  private catalogOf(response: unknown): AcpCatalog {
-    return (this.spec.dialect?.parseCatalog ?? parseCatalog)(response)
+  private async catalogOf(
+    response: unknown,
+    controls: SessionControls,
+    client: AcpClient,
+    id: string,
+  ): Promise<AcpCatalog> {
+    const probe: AcpCatalogProbe = {
+      setModel: (modelId) => controls.set(client, id, 'model', modelId),
+    }
+    return (this.spec.dialect?.parseCatalog ?? parseCatalog)(response, probe)
   }
 
   private async closeSession(client: AcpClient, id: string, mcp?: McpSession): Promise<void> {
@@ -373,9 +386,9 @@ export class AcpRuntime {
   private async configureMode(
     client: AcpClient,
     session: Session,
-    readMode: () => AcpMode,
+    readMode: () => string,
   ): Promise<void> {
-    let requested: AcpMode
+    let requested: string
     do {
       requested = readMode()
       await session.controls.set(client, session.id, 'mode', requested)
@@ -393,7 +406,8 @@ export class AcpRuntime {
       mcp: this.mcp.generation(),
       client: new AcpClient(
         this.spec.command,
-        this.spec.args,
+        this.spec.dialect?.spawnArgs?.(this.spec.args, this.spec.systemPromptAppend) ??
+          this.spec.args,
         (id, update) => gen.prompts.get(id)?.update(update),
         (id, params) => {
           const turn = gen.prompts.get(id)?.turn

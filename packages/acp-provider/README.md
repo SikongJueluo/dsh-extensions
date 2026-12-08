@@ -2,7 +2,7 @@
 
 把实现 Agent Client Protocol 的本地可执行文件接入 DSH，作为独占 preset 的模型后端。双半插件：Host 半依赖 `dsh-preset-kit`、模型服务、会话投影和持久化 `storageDomain`；浏览器半只把 ACP 工具调用投影成宿主原版工具行，没有自有 React 组件或 CSS。不安装、不登录或更新任何外部程序。
 
-`config: {}` 注册 `acp` preset 和 `acp-antigravity` provider。preset 默认挂载 `@deepseek-ai/dsh-skill-filesystem`（提供 depth 1 一级技能与项目根技能），`skills.enabled: false` 关闭，`skills.customSkillDirs` 透传为插件的 `customSkillDirs` 配置；不挂载 `@deepseek-ai/dsh-tool-skill`。进程不会在插件挂载时启动；首次读取模型目录或调用模型才启动 `agy acp`。使用者自行在隔离环境配置可执行文件和登录态。首次空白会话使用账号目录公布的默认模型；已经选择的模型不会被覆盖。目录探测使用临时 ACP 会话，不写入 DSH 会话映射。
+`config: {}` 注册内置后端：`antigravity`（`agy acp`，preset `acp`）与 `qoder`（`qodercli --acp`，preset `acp-qoder`）默认启用，但只有 PATH 中能找到对应可执行文件时才注册；显式配置 `backends.<id>`（`enabled !== false`）时无条件注册，`enabled: false` 关闭。preset 默认挂载 `@deepseek-ai/dsh-skill-filesystem`（提供 depth 1 一级技能与项目根技能），`skills.enabled: false` 关闭，`skills.customSkillDirs` 透传为插件的 `customSkillDirs` 配置；不挂载 `@deepseek-ai/dsh-tool-skill`。进程不会在插件挂载时启动；首次读取模型目录或调用模型才启动后端进程。使用者自行在隔离环境配置可执行文件和登录态。首次空白会话使用账号目录公布的默认模型；已经选择的模型不会被覆盖。目录探测使用临时 ACP 会话，不写入 DSH 会话映射。
 
 ```yaml
 backends:
@@ -12,15 +12,39 @@ backends:
     handoffDefaultPreset: personal
 ```
 
-`backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的可选接口是 `sessionNewMeta(append)`（返回 `_meta` 的值）、`parseCatalog(sessionNew)` 和 `extractApproval(params)`（提取外部命令审批证据）。
+两个内置后端都按 PATH 探测自动启用，不需要额外配置。下面两种写法分别用于强制启用（显式条目不再做 PATH 探测，`antigravity` 同理）与关闭：
+
+```yaml
+backends:
+  qoder:
+    command: /opt/qodercli/bin/qodercli
+```
+
+```yaml
+backends:
+  qoder:
+    enabled: false
+```
+
+显式 `backends.<id>` 出现即按内置默认值补全该后端（`antigravity` → `command: 'agy'`、`args: ['acp']`、`displayName: 'Antigravity'`、`presetId: 'acp'`；`qoder` → `command: 'qodercli'`、`args: ['--acp']`、`displayName: 'Qoder'`、`presetId: 'acp-qoder'`），用户显式提供的字段覆盖默认值；未配置时按 PATH 探测结果自动注册（只读 PATH 与可执行位，不启动子进程），探测不到会在 `dsh-acp-provider` logger 留一行 info。`backends.antigravity.enabled: false` 关闭内置后端。其他条目必须给出 `command`，`args` 是逐项传递的参数，不按 shell 字符串解释。外部 Host 插件也可 `await ctx.acpProvider.registerBackend({ id, displayName, command, args })`；默认的 provider 和 preset 均为 `acp-<id>`，`presetId` 可单独指定。返回的函数可提前注销；调用方 fiber 卸载也会释放注册和进程。方言的可选接口是 `spawnArgs(baseArgs, append)`（改写子进程参数，Qoder 仅在追加文本非空时加 `['--append-system-prompt', <文本>]`）、`modeFor(preset)`（DSH 权限档位到后端模式的映射）、`sessionNewMeta(append)`（返回 `_meta` 的值）、`parseCatalog(sessionNew, probe)`、`extractApproval(params)`（提取外部命令审批证据）和 `toolName(wire)`（从原始 wire 兜底提取工具名，Qoder 读 `_meta.qoder.toolName`）。
 
 每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户内容；内部工具调用写入独立的插件记录，不进入回复正文（见下文「工具调用卡片」）。
 
 **通用后端按能力接入。** 只使用该会话实际公布的模型、强度和模式；没有对应的思考强度就不展示。能列出模型不等于能执行对话：后端若不能表示并确认会话要求的权限模式，会在发送用户文本前报不兼容，不会猜测参数或降级到无权限约束的执行。
 
+**目录探测与思考强度。** `parseCatalog(sessionNew, probe)` 拿到的 `probe.setModel(modelId)` 复用当前会话的配置控件并返回更新后的 wire 配置，因此探测既不会与远端会话状态漂移，也不需要发送 `session/prompt`。Qoder 只在切到具体模型后才下发 `thought_level`（`reasoning_effort`，`none`…`max`）：方言在目录探测时对没有强度的模型逐个切换，读出档位与默认值，并把默认模型的默认强度提升为目录默认；没有 `probe` 时不虚构强度。
+
 **图片与文件输入。** `initialize` 返回的 `agentCapabilities.promptCapabilities` 决定模型目录的 `inputModalities`（`listModels` 与 `resolveModel`）；`capabilities.image: true|false` 显式覆写协商结果，两者皆未声明时默认仅文本。图片按 `2048px` 长边、单图 `10 MB` 的预算规范化后以 base64 `image` 块内联发送，句柄文本（`requestImageHandleText` / `offloadedImageText`）先行；后端不支持图片时退化为 `textOnlyImageText` 占位，绝不静默丢图——后端支持图片而宿主未挂载附件服务时直接抛 `UNSUPPORTED_CONTENT`。文件以 `resource_link`（`file://` 宿主机只读路径）+ `fileHandleText` 句柄透传，拿不到宿主机路径时降级为无路径句柄；不做正文自动内联。纯图片或纯文件（无文字）消息照常触发 `session/prompt`。
 
-**权限边界：**三个 DSH 权限档位分别请求 ACP `plan` / `default` / `auto`。ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-permit` 可以复用命令证据。审批服务不可用时拒绝或取消。模式是给后端的协议设置，不是操作系统沙箱，无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。
+**权限边界：**DSH 三个权限档位经后端方言映射为 ACP 模式。没有 `modeFor` 的方言（含 Antigravity）走默认映射，Qoder 使用它宣告的五档模式；映射结果仍由 `SessionControls` 对照后端宣告列表 fail-closed 校验，后端不支持就报 `UNSUPPORTED_OPTION`。
+
+| DSH 权限档位 | Antigravity | Qoder |
+| --- | --- | --- |
+| `read-only` | `plan` | `dontAsk` |
+| `workspace-write` | `default` | `acceptEdits` |
+| `danger-full-access` | `auto` | `yolo` |
+
+ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-permit` 可以复用命令证据。审批服务不可用时拒绝或取消。模式是给后端的协议设置，不是操作系统沙箱，无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。
 
 **MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。
 
@@ -34,4 +58,4 @@ backends:
 
 上游 `@deepseek-ai/dsh-session` 的 README 把 `appendPluginRecord` 说成 DSH 本仓库 `packages/experimental/` 专用，并声明外部插件不应调用（没有任何自动检查能发现外部调用）。本包按 Loop 5 契约采用这条通道：记录不进模型消息、不改统计，事件形状与 `session/event` 推送和刷新重放一致。升级 dsh 时优先复核它是否仍是公开可行的持久化通道，不成立就改用会话投影。
 
-**隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题。
+**隔离 Web 验收起点：**在同一 `web` profile 同时启用 `dsh-preset-kit` 与 `dsh-acp-provider`，在已登录浏览器打开 `/dsh-preset-kit/snapshot`。默认配置下返回 JSON 且 `presets` 含 `acp`（`exclusive: true`）后，再开始 `agy` 对话与模型菜单验收，可第一时间区分插件依赖未就绪（`404` / `Waiting for dependencies`）与 ACP 后端本身问题；配置 `backends.qoder: { enabled: true }` 后同页应同时出现 `acp-qoder`（`exclusive: true`），Qoder 会话的模型与思考强度菜单只列 `acp-qoder` 的目录。

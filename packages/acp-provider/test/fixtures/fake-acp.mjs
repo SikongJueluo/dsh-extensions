@@ -42,7 +42,46 @@ function option(id, currentValue, values) {
     options: values.map((value) => ({ value, name: value })),
   }
 }
+const qoderModes = ['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']
+const qoderEfforts = [
+  ['xhigh', 'Extra High'],
+  ['high', 'High'],
+  ['low', 'Low'],
+  ['max', 'Max'],
+  ['medium', 'Medium'],
+  ['none', 'None'],
+]
+function qoderState() {
+  return {
+    configOptions: [
+      {
+        ...option('model', 'auto', ['smodel']),
+        name: 'Model',
+        options: [{ value: 'smodel', name: 'Sonus (default)' }],
+      },
+    ],
+    models: {
+      currentModelId: 'auto',
+      availableModels: [{ modelId: 'smodel', name: 'Sonus (default)' }],
+    },
+    modes: {
+      currentModeId: 'default',
+      availableModes: qoderModes.map((id) => ({ id, name: id })),
+    },
+  }
+}
+function reasoningEffortOption() {
+  return {
+    id: 'reasoning_effort',
+    name: 'Reasoning Effort',
+    type: 'select',
+    category: 'thought_level',
+    currentValue: 'xhigh',
+    options: qoderEfforts.map(([value, name]) => ({ value, name })),
+  }
+}
 function catalog() {
+  if (behavior === 'qoder') return qoderState()
   if (behavior === 'opaque-controls' || behavior === 'model-only') {
     const model = { ...option('o-17', 'fixture-a', ['fixture-a', 'fixture-b']), category: 'model' }
     if (behavior === 'model-only') return { configOptions: [model] }
@@ -138,7 +177,7 @@ function askPermission(id, sessionId, text, cwd) {
   send({ method: 'session/request_permission', id: key, params: { sessionId, options, toolCall } })
 }
 
-record({ event: 'start' })
+record({ event: 'start', argv: process.argv.slice(2) })
 process.once('SIGTERM', () => {
   record({ event: 'SIGTERM' })
   process.exit(0)
@@ -166,15 +205,21 @@ for await (const line of lines) {
   if (method === 'initialize') {
     assert.equal(params.protocolVersion, 1)
     const promptCapabilities =
-      behavior === 'image-capable'
-        ? { image: true, audio: false, embeddedContext: true }
-        : behavior === 'no-capabilities'
-          ? undefined
-          : { image: false, audio: false, embeddedContext: true }
+      behavior === 'qoder'
+        ? { image: true, embeddedContext: true }
+        : behavior === 'image-capable'
+          ? { image: true, audio: false, embeddedContext: true }
+          : behavior === 'no-capabilities'
+            ? undefined
+            : { image: false, audio: false, embeddedContext: true }
     result(id, {
       protocolVersion: 1,
       agentCapabilities: {
-        sessionCapabilities: { resume: {}, close: {} },
+        sessionCapabilities:
+          behavior === 'qoder'
+            ? { close: {}, resume: {}, fork: {}, list: {}, delete: {}, additionalDirectories: {} }
+            : { resume: {}, close: {} },
+        ...(behavior === 'qoder' ? { mcpCapabilities: { http: true, sse: true } } : {}),
         ...(promptCapabilities ? { promptCapabilities } : {}),
       },
     })
@@ -194,7 +239,7 @@ for await (const line of lines) {
         .split('\n')
         .map((row) => JSON.parse(row))
       assert.ok(known.some((row) => row.event === 'created' && row.sessionId === sessionId))
-      const state = catalog()
+      const state = behavior === 'qoder' ? (sessions.get(sessionId) ?? qoderState()) : catalog()
       sessions.set(sessionId, state)
       await connectMcp(sessionId, params.mcpServers)
       result(id, state)
@@ -205,6 +250,13 @@ for await (const line of lines) {
     assert.equal(held.has(sessionId), false, 'working session must not be evicted')
     result(id, {})
   } else if (method === 'session/set_model' || method === 'session/set_mode') {
+    if (behavior === 'qoder' && method === 'session/set_mode') {
+      const state = sessions.get(sessionId)
+      assert.ok(state.modes.availableModes.some(({ id: modeId }) => modeId === params.modeId))
+      state.modes.currentModeId = params.modeId
+      result(id, {})
+      continue
+    }
     assert.equal(behavior, 'legacy-controls')
     const { models, modes } = sessions.get(sessionId)
     if (method === 'session/set_model') {
@@ -231,6 +283,16 @@ for await (const line of lines) {
         assert.ok(Date.now() < deadline, 'test must release the model configuration RPC')
         await delay(5)
       }
+    }
+    if (behavior === 'qoder') {
+      target.currentValue = params.value
+      if (
+        params.configId === 'model' &&
+        !configOptions.some(({ id: key }) => key === 'reasoning_effort')
+      )
+        configOptions.push(reasoningEffortOption())
+      result(id, { configOptions })
+      continue
     }
     if (
       params.configId === 'mode' &&
@@ -341,6 +403,29 @@ for await (const line of lines) {
       update(sessionId, {
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: 'tool-cards' },
+      })
+      finish(id)
+      continue
+    }
+    if (behavior === 'qoder' && text === 'qoder-tools') {
+      update(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'qoder-call',
+        title: 'Run ls',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { command: 'ls', description: 'list files' },
+        _meta: { qoder: { toolName: 'Bash' } },
+      })
+      update(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'qoder-call',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'a.txt' } }],
+      })
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'qoder-tools' },
       })
       finish(id)
       continue

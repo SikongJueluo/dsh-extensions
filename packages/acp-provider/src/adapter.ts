@@ -26,7 +26,7 @@ import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import type { AcpRuntime } from './runtime.js'
-import type { AcpBackendSpec, AcpCatalogModel, AcpMode, AcpPromptBlock } from './types.js'
+import type { AcpBackendSpec, AcpCatalogModel, AcpPromptBlock } from './types.js'
 
 const count = z.number().int().nonnegative()
 const optionalCount = count.nullish().transform((value) => value ?? undefined)
@@ -314,7 +314,7 @@ export class AcpLlmAdapter extends LlmAdapter {
     ) => {
       agent: Agent
       cwd: string
-      mode: AcpMode
+      mode: string
       inputs: ReadonlyMap<string, UserMessage> | undefined
       toolSet?: ResolvedToolSet
     },

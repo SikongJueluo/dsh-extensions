@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { Config, configuredBackends } from '../src/config.ts'
 
 it('keeps the bridge enabled by default without an implicit allow list', () => {
-  expect(configuredBackends(Config({}))[0].tools).toBeUndefined()
+  expect(configuredBackends(Config({}), () => true)[0].tools).toBeUndefined()
   const [backend] = configuredBackends(Config({ backends: { antigravity: { tools: {} } } }))
   expect(backend.tools).toMatchObject({
     enabled: true,

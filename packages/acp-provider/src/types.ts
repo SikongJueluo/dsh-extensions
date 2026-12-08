@@ -52,10 +52,23 @@ export interface ExternalCommandApprovalEvidence {
   readonly suppressNotice: true
 }
 
+export interface AcpCatalogProbe {
+  setModel(modelId: string): Promise<unknown>
+}
+
 export interface AcpDialect {
+  readonly spawnArgs?: (
+    baseArgs: readonly string[],
+    systemPromptAppend?: string,
+  ) => readonly string[]
+  readonly modeFor?: (preset?: string) => string
   readonly sessionNewMeta?: (systemPromptAppend: string) => Record<string, unknown> | undefined
-  readonly parseCatalog?: (sessionNewResult: unknown) => AcpCatalog
+  readonly parseCatalog?: (
+    sessionNewResult: unknown,
+    probe?: AcpCatalogProbe,
+  ) => AcpCatalog | Promise<AcpCatalog>
   readonly extractApproval?: (params: unknown) => ExternalCommandApprovalEvidence | undefined
+  readonly toolName?: (wire: Record<string, unknown>) => string | undefined
 }
 
 export interface AcpBackendSpec {
@@ -86,12 +99,10 @@ export interface MappingStore {
   put(sessionId: string, value: SessionMapping): Promise<void>
 }
 
-export type AcpMode = 'plan' | 'default' | 'auto'
-
 export interface AcpTurn {
   sessionId: string
   cwd: string
-  mode: AcpMode
+  mode: string
   model: string
   effort?: string
   prompt: readonly AcpPromptBlock[]

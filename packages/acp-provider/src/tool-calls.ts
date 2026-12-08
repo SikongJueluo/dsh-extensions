@@ -190,21 +190,32 @@ function contentFields(update: z.infer<typeof updateWire>) {
 export class AcpToolCallJournal {
   private readonly written = new Map<string, AcpToolCallRecord>()
 
-  constructor(private readonly session: Session) {}
+  constructor(
+    private readonly session: Session,
+    private readonly toolName?: (wire: Record<string, unknown>) => string | undefined,
+  ) {}
 
   observe(wire: unknown): void {
     const parsed = updateWire.safeParse(wire)
     if (!parsed.success) return
-    const record = recordOf(parsed.data)
+    const fallback = parsed.data.name ? undefined : this.fallbackName(wire)
+    const record = recordOf(parsed.data, fallback)
     const previous = this.written.get(record.toolCallId)
     const merged = previous === undefined ? record : mergeRecord(previous, record)
     if (previous !== undefined && snapshotKey(previous) === snapshotKey(merged)) return
     appendPluginRecord(this.session, RECORD_TYPE, merged)
     this.written.set(merged.toolCallId, merged)
   }
+
+  private fallbackName(wire: unknown): string | undefined {
+    if (!isPlainObject(wire)) return undefined
+    const name = this.toolName?.(wire)
+    return name === undefined || name.trim() === '' ? undefined : name
+  }
 }
 
-function recordOf(update: z.infer<typeof updateWire>): AcpToolCallRecord {
+function recordOf(update: z.infer<typeof updateWire>, fallbackName?: string): AcpToolCallRecord {
+  const name = update.name ?? fallbackName
   const input = rawInputObject(update.rawInput) ?? rawInputObject(update.args)
   const { command, workdir, description } = commandFields(input)
   const fields = contentFields(update)
@@ -227,7 +238,7 @@ function recordOf(update: z.infer<typeof updateWire>): AcpToolCallRecord {
   return {
     toolCallId: update.toolCallId,
     phase: update.sessionUpdate === 'tool_call' ? 'start' : 'update',
-    ...(update.name ? { name: update.name } : {}),
+    ...(name ? { name } : {}),
     ...(update.kind ? { kind: update.kind } : {}),
     ...(update.status ? { status: update.status } : {}),
     ...(update.title ? { title: update.title } : {}),

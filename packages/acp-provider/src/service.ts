@@ -12,18 +12,13 @@ import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from 'dsh-preset-kit'
 import { AcpLlmAdapter } from './adapter.js'
-import { Config, configuredBackends } from './config.js'
+import { builtinBackendIds, Config, configuredBackends } from './config.js'
 import { bindDefaultModel } from './default-model.js'
 import { AcpRuntime } from './runtime.js'
 import { openMappings } from './storage.js'
-import type {
-  AcpBackendSpec,
-  AcpMode,
-  ExternalCommandApprovalEvidence,
-  MappingStore,
-} from './types.js'
+import type { AcpBackendSpec, ExternalCommandApprovalEvidence, MappingStore } from './types.js'
 
-function modeFor(preset?: string): AcpMode {
+function defaultModeFor(preset?: string): string {
   if (preset === 'danger-full-access') return 'auto'
   if (preset === 'workspace-write') return 'default'
   return 'plan'
@@ -44,7 +39,18 @@ export class AcpProviderService extends Service {
 
   protected async [Service.init](): Promise<void> {
     this.mappings = await openMappings(this.ctx)
-    for (const spec of configuredBackends(this.config)) await this.registerBackend(spec)
+    const specs = configuredBackends(this.config)
+    for (const spec of specs) await this.registerBackend(spec)
+    const registered = new Set(specs.map(({ id }) => id))
+    const missing = builtinBackendIds.filter(
+      (id) => this.config.backends[id] === undefined && !registered.has(id),
+    )
+    if (missing.length > 0)
+      this.ctx
+        .logger('dsh-acp-provider')
+        .info(
+          `builtin ACP backends not registered, command not found on PATH: ${missing.join(', ')}`,
+        )
   }
 
   approvalEvidence(req: ApprovalRequest): ExternalCommandApprovalEvidence | undefined {
@@ -74,6 +80,7 @@ export class AcpProviderService extends Service {
     const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence)
     const stepInputs = new WeakMap<Agent['session'], Map<string, UserMessage>>()
     const stepTools = new WeakMap<Agent['session'], { signal: AbortSignal; set: ResolvedToolSet }>()
+    const modeFor = spec.dialect?.modeFor ?? defaultModeFor
     const readMode = (session: Agent['session']) =>
       modeFor(
         ctx.sessionProjections.snapshot(session, ['permissions']).values.permissions?.currentValue,

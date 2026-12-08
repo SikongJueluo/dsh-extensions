@@ -92,6 +92,7 @@ export async function makeHost(plugin, options = {}) {
   const base = await realpath(tmpdir())
   const directory = await mkdtemp(join(base, 'dsh-acp-test-'))
   const journal = join(directory, 'wire.ndjson')
+  const qoderJournal = join(directory, 'wire-qoder.ndjson')
   const args = [fake, journal, ...(options.fixtureBehavior ? [options.fixtureBehavior] : [])]
   const backend = {
     command: process.execPath,
@@ -100,6 +101,17 @@ export async function makeHost(plugin, options = {}) {
     systemPromptAppend: 'Fixture appendix',
     ...options.backend,
   }
+  const backends = { antigravity: backend, qoder: { enabled: false } }
+  if (options.qoder)
+    backends.qoder = {
+      enabled: true,
+      command: process.execPath,
+      args: [fake, qoderJournal, 'qoder'],
+      idleShutdownMs: 0,
+      systemPromptAppend: 'Fixture appendix',
+      ...options.qoderBackend,
+    }
+  const journals = { antigravity: journal, qoder: qoderJournal }
   const attachments = options.attachments ?? makeAttachmentStore()
   const adapters = new Map()
   const presets = new Map()
@@ -174,8 +186,9 @@ export async function makeHost(plugin, options = {}) {
   })
   let fiber
   const mount = async () => {
-    fiber = await root.plugin(plugin, { backends: { antigravity: backend } })
+    fiber = await root.plugin(plugin, { backends })
     assert.ok(adapters.has(route), 'built-in ACP adapter must be registered')
+    if (options.qoder) assert.ok(adapters.has('acp-qoder'), 'qoder adapter must be registered')
   }
   const cleanup = async () => {
     try {
@@ -220,7 +233,7 @@ export async function makeHost(plugin, options = {}) {
     await cleanup()
     throw error
   }
-  const trace = () => readJournal(journal)
+  const trace = (id = 'antigravity') => readJournal(journals[id])
   return {
     root,
     adapters,
@@ -235,14 +248,14 @@ export async function makeHost(plugin, options = {}) {
       await fiber.dispose()
       await mount()
     },
-    async waitWire(predicate) {
+    async waitWire(predicate, id = 'antigravity') {
       const deadline = Date.now() + 3000
       do {
-        const entry = (await trace()).find((row, index) => predicate(row, index))
+        const entry = (await trace(id)).find((row, index) => predicate(row, index))
         if (entry !== undefined) return entry
         await delay(10)
       } while (Date.now() < deadline)
-      throw new Error(`Missing wire event; observed ${JSON.stringify(await trace())}`)
+      throw new Error(`Missing wire event; observed ${JSON.stringify(await trace(id))}`)
     },
     addSession(id, permission = 'workspace-write', preset = 'acp', agentOptions = {}) {
       const selections = []
@@ -269,6 +282,9 @@ export async function makeHost(plugin, options = {}) {
     },
     get adapter() {
       return adapters.get(route)
+    },
+    adapterFor(provider) {
+      return adapters.get(provider)
     },
     async turn(sessionId, text, overrides = {}) {
       const agent = agents.get(sessionId)

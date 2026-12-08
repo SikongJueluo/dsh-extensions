@@ -74,11 +74,11 @@ export class SessionControls {
     sessionId: string,
     category: Category,
     value: string,
-  ): Promise<void> {
+  ): Promise<unknown> {
     const selector = configSelect(this.config, category)
     if (selector) {
       if (!selector.entries.some((item) => item.id === value)) throw unsupported(category, value)
-      if (selector.current === value) return
+      if (selector.current === value) return this.config
       const result = await client.request('session/set_config_option', {
         sessionId,
         configId: selector.id,
@@ -89,7 +89,7 @@ export class SessionControls {
       if (confirmed?.id !== selector.id || confirmed.current !== value) {
         throw new LlmError(`ACP did not confirm ${selector.id}=${value}`, 'INVALID_RESPONSE')
       }
-      return
+      return this.config
     }
     const { models, modes } = this.legacy
     if (category === 'model' && models?.availableModels.some((item) => item.modelId === value)) {
@@ -97,14 +97,14 @@ export class SessionControls {
         await client.request('session/set_model', { sessionId, modelId: value })
         models.currentModelId = value
       }
-      return
+      return this.config
     }
     if (category === 'mode' && modes?.availableModes.some((item) => item.id === value)) {
       if (modes.currentModeId !== value) {
         await client.request('session/set_mode', { sessionId, modeId: value })
         modes.currentModeId = value
       }
-      return
+      return this.config
     }
     throw unsupported(category, value)
   }
