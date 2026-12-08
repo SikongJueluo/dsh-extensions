@@ -103,6 +103,12 @@ dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时
 
 `@deepseek-ai/*` 的 devDependencies 经 catalog 钉本机 dsh 内置的精确版本（dsh 0.2.2-rc.5：cordis 4.1.0 / schemastery 3.19.0 / dsh-* 0.2.2-rc.5；`dsh-storage-domain` 用到 zod 4.6.6，handoff / session-write-access / triggers 同步钉同一版本），使类型检查与宿主运行时一致。schemastery 3.18.4 起类型把 volatile 模式编进 schema 泛型，**不要给 `Config` 写 `Schema<Config>` 注解**——声明 `interface Config`（volatile 字段用 `Volatile<T>`，见 dsh-llm-pi-ai 或本仓 auto-permit/settings.ts 的写法），让 `const Config = Schema.object({...})` 自行推断，loader 才能对上 `static Config`/`Config` 导出的形状。`peerDependencies` 保持宽松，交给安装方解析。升级 dsh 后同步核对这些钉版；API 演进（如 `CallId` → `ToolCallId`、0.2 删掉 `ctx.settings.installSection`、0.2.2 的 `subagents.startActivation` / `sessionQuery.readSession` / `agent.model.current()` / `workspaceWritableRoots`）正是靠钉版类型检查暴露的——契约变更与验证记录见 [docs/decisions/migrations/dsh-0.2.2-rc.5-migration.md](docs/decisions/migrations/dsh-0.2.2-rc.5-migration.md)。
 
+## 委派（多 agent）
+
+- 跨文件改动（一次动 3 个以上文件，或需要通读整份契约/大段源码）默认由 lead 自己做；worker 只接单文件、单测试类或资料查找任务。
+- 给 worker 的任务描述只给关键接口与验收点，不要求它通读契约——2026-12-08 Loop 6 的三个 execute worker 里两个上下文耗尽、零产出。
+- 共享文件按写域拆开，同一文件同一时间只让一个 agent 写；跨文件接缝（接口类型）先由 lead 落定再并行。
+
 ## 参考
 
 - [官方插件开发文档](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/)（最小形态 / tool / config / 打包安装 / Cordis tutorial）
