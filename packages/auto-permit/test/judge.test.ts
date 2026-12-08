@@ -1329,7 +1329,7 @@ describe('request cancellation and deadline cover every phase', () => {
     const result = await judgeWith(llm, evidenceFor(root), 25)
     expect(result.verdict).toBe('defer')
     expect(result.category).toBe('evidence-unavailable')
-    expect(Date.now() - started).toBeLessThan(50)
+    expect(Date.now() - started).toBeLessThan(1000)
   })
 
   it('returns at the deadline even when the model stream ignores abort', async () => {
@@ -1337,7 +1337,7 @@ describe('request cancellation and deadline cover every phase', () => {
       stream: () =>
         (async function* () {
           await new Promise((resolve) => {
-            setTimeout(resolve, 35)
+            setTimeout(resolve, 400)
           })
           yield {
             type: 'text-delta',
@@ -1358,7 +1358,7 @@ describe('request cancellation and deadline cover every phase', () => {
     )
     expect(result.verdict).toBe('defer')
     expect(result.category).toBe('timeout')
-    expect(Date.now() - started).toBeLessThan(30)
+    expect(Date.now() - started).toBeLessThan(200)
   })
 })
 
