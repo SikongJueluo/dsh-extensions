@@ -88,6 +88,28 @@ async function readJournal(path) {
     .map((line) => JSON.parse(line))
 }
 
+function catalogCacheKey(backendId, command, args) {
+  return JSON.stringify([backendId, command, args])
+}
+
+/** In-memory CatalogCache double keyed by backend, command, and argv. */
+export function makeCatalogCache() {
+  const rows = new Map()
+  return {
+    rows,
+    failReads: false,
+    failWrites: false,
+    async get(backendId, command, args) {
+      if (this.failReads) throw new Error('catalog cache read failed')
+      return this.rows.get(catalogCacheKey(backendId, command, args))
+    },
+    async put(backendId, command, args, catalog) {
+      if (this.failWrites) throw new Error('catalog cache write failed')
+      this.rows.set(catalogCacheKey(backendId, command, args), structuredClone(catalog))
+    },
+  }
+}
+
 export async function makeHost(plugin, options = {}) {
   const base = await realpath(tmpdir())
   const directory = await mkdtemp(join(base, 'dsh-acp-test-'))
@@ -117,7 +139,10 @@ export async function makeHost(plugin, options = {}) {
   const adapters = new Map()
   const presets = new Map()
   const agents = new Map()
-  const rows = new Map()
+  const rows = new Map([
+    ['acp_provider', new Map()],
+    ['acp_provider_catalog', new Map()],
+  ])
   const root = new Context()
   root.provide('llm', {
     resolveCallConfig: async (request) => {
@@ -164,14 +189,18 @@ export async function makeHost(plugin, options = {}) {
   if (options.attachments !== null) root.provide('attachments', attachments)
   root.provide('storageDomain', {
     open: async (spec) => {
-      assert.equal(spec.name, 'acp_provider')
+      if (options.catalogDomainUnavailable === true && spec.name === 'acp_provider_catalog') {
+        throw new Error('catalog cache disk read failed')
+      }
+      const domainRows = rows.get(spec.name)
+      assert.ok(domainRows, `unexpected storage domain ${spec.name}`)
       return {
         table: (name) => {
           assert.ok(Object.hasOwn(spec.tables, name))
           return {
-            get: (key) => rows.get(key),
+            get: (key) => domainRows.get(key),
             put: async (key, value) => {
-              rows.set(key, structuredClone(value))
+              domainRows.set(key, structuredClone(value))
             },
           }
         },
@@ -256,6 +285,7 @@ export async function makeHost(plugin, options = {}) {
     trace,
     routes,
     audit: () => readJournal(auditJournal),
+    storageRows: (name) => [...(rows.get(name) ?? new Map()).entries()],
     cleanup,
     async remount() {
       await fiber.dispose()

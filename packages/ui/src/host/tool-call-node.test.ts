@@ -17,6 +17,7 @@ import {
 } from './tool-call-node'
 
 const RECORD_TYPE = 'plugin:acp-provider/tool-call'
+const APPROVAL_TYPE = 'plugin:acp-provider/approval-decision'
 const BASE_TIME = 1_766_000_000_000
 
 function projection(
@@ -78,8 +79,9 @@ function matchOf(
   record: ExternalToolCallRecord,
   location: ConversationLocation,
 ): ConversationMatch {
+  const type = record.origin === 'approval' ? APPROVAL_TYPE : RECORD_TYPE
   return {
-    event: { type: RECORD_TYPE, seq, time: BASE_TIME + seq, data: record, ignorable: true },
+    event: { type, seq, time: BASE_TIME + seq, data: record, ignorable: true },
     role: 'start',
     location,
   } as unknown as ConversationMatch
@@ -90,10 +92,19 @@ function definition(): ConversationNodeDefinition<HostToolCallState> {
     kind: 'acp-tool-call',
     matchRecord: (event) => {
       const wire = event as unknown as { type: string; data: unknown; ignorable?: true }
-      return wire.type === RECORD_TYPE && wire.ignorable === true
+      return (wire.type === RECORD_TYPE || wire.type === APPROVAL_TYPE) && wire.ignorable === true
         ? (wire.data as ExternalToolCallRecord)
         : undefined
     },
+  })
+}
+
+function nodeIds(records: readonly ExternalToolCallRecord[]): readonly (string | undefined)[] {
+  const def = definition()
+  const location = stepLocation('open')
+  return records.map((record, index) => {
+    const { event } = matchOf(10 + index, record, location)
+    return def.match(event)?.id
   })
 }
 
@@ -135,6 +146,14 @@ const EXECUTE_DONE: ExternalToolCallRecord = {
   phase: 'update',
   status: 'completed',
   output: 'total 4\n[exit code: 0]',
+}
+
+const APPROVAL: ExternalToolCallRecord = {
+  toolCallId: 'call-exec',
+  phase: 'update',
+  origin: 'approval',
+  approval: 'auto-permit ✓',
+  command: 'ls -la',
 }
 
 describe('buildHostToolCallBlock', () => {
@@ -237,6 +256,99 @@ describe('buildHostToolCallBlock', () => {
     expect(block.isError).toBe(true)
     expect(block.error).toEqual({ name: 'AcpToolError', code: 'ACP_TOOL_FAILED' })
   })
+
+  it('settles an approval-only record into one compact marker row', () => {
+    const block = requireSettled(buildHostToolCallBlock(projection(APPROVAL)))
+    expect(block.name).toBe('approval')
+    expect(block.callId).toBe('call-exec')
+    expect(block.isError).toBe(false)
+    expect(argsOf(block)).toEqual({ command: 'ls -la', approval: 'auto-permit ✓' })
+    expect(block.content).toEqual([{ type: 'text', text: 'auto-permit ✓ — ls -la' }])
+    expect(block.call).toEqual({ name: 'approval', argsRaw: block.call?.argsRaw })
+  })
+
+  it('keeps a decision without a command settled instead of a running row', () => {
+    const block = requireSettled(
+      buildHostToolCallBlock(
+        projection({
+          toolCallId: 'acp-approval:7',
+          phase: 'update',
+          origin: 'approval',
+          approval: 'auto-permit ⚠ high-risk',
+        }),
+      ),
+    )
+    expect(block.content).toEqual([{ type: 'text', text: 'auto-permit ⚠ high-risk' }])
+    expect(argsOf(block)).toEqual({ approval: 'auto-permit ⚠ high-risk' })
+  })
+
+  it('folds the marker into the description of a matched command call', () => {
+    const block = requireSettled(
+      buildHostToolCallBlock(projection({ ...EXECUTE_DONE, approval: 'cmd-permit ✓ (pnpm)' })),
+    )
+    expect(block.name).toBe('bash')
+    expect(argsOf(block)).toEqual({
+      command: 'ls -la',
+      description: 'List files · cmd-permit ✓ (pnpm)',
+      workdir: '/work/tree',
+    })
+  })
+})
+
+function matchedId(record: ExternalToolCallRecord): string | null | undefined {
+  return definition().match({
+    type: RECORD_TYPE,
+    seq: 11,
+    time: BASE_TIME + 11,
+    data: record,
+    ignorable: true,
+  } as never)?.id
+}
+
+describe('createHostToolCallDefinition approval identity', () => {
+  it('keys an approval row and its command row by the same long tool call id', () => {
+    const toolCallId = `call-${'x'.repeat(320)}`
+    expect(
+      matchedId({
+        toolCallId,
+        phase: 'update',
+        origin: 'approval',
+        approval: 'auto-permit ✓',
+        command: 'cargo build',
+      }),
+    ).toBe(toolCallId)
+    expect(matchedId({ ...EXECUTE_START, toolCallId })).toBe(toolCallId)
+  })
+
+  it('never lets an approval summary shorten the command a tool call reported', () => {
+    const full = `cargo build ${'--feature default '.repeat(24)}`.trim()
+    const toolCallId = 'call-long-command'
+    const start: ExternalToolCallRecord = {
+      ...EXECUTE_START,
+      toolCallId,
+      command: full,
+      rawInput: JSON.stringify({ CommandLine: full, Cwd: '/work/tree' }),
+    }
+    const approval: ExternalToolCallRecord = {
+      toolCallId,
+      phase: 'update',
+      origin: 'approval',
+      approval: 'auto-permit ✓',
+      command: full.slice(0, 320),
+    }
+    const node = requireNode(viewOf([start, approval]))
+    const args = argsOf(rootOf(node))
+    expect(args.command).toBe(full)
+    expect(String(args.description)).toBe('Run ls · auto-permit ✓')
+  })
+
+  it('keeps a blank-looking id verbatim on both halves of the join', () => {
+    const toolCallId = ' \t\n'
+    expect(
+      matchedId({ toolCallId, phase: 'update', origin: 'approval', approval: 'auto-permit ✓' }),
+    ).toBe(toolCallId)
+    expect(matchedId({ ...EXECUTE_START, toolCallId })).toBe(toolCallId)
+  })
 })
 
 describe('createHostToolCallDefinition', () => {
@@ -257,5 +369,34 @@ describe('createHostToolCallDefinition', () => {
   it('publishes the running stage while the turn is open', () => {
     const node = requireNode(viewOf([EXECUTE_START]))
     expect(requireRunning(rootOf(node)).phase).toBe('start')
+  })
+
+  it('merges a decision that arrived before its call into the one command node', () => {
+    const records = [APPROVAL, EXECUTE_START, EXECUTE_DONE]
+    expect(nodeIds(records)).toEqual(['call-exec', 'call-exec', 'call-exec'])
+    const node = requireNode(viewOf(records, 'closed'))
+    expect(node.anchorSeq).toBe(10)
+    const block = requireSettled(rootOf(node))
+    expect(block.name).toBe('bash')
+    expect(argsOf(block).description).toBe('List files · auto-permit ✓')
+  })
+
+  it('publishes the command row once the decision and its call have landed', () => {
+    const node = requireNode(viewOf([APPROVAL, EXECUTE_START]))
+    const block = requireRunning(rootOf(node))
+    expect(block.name).toBe('bash')
+    expect(argsOf(block).description).toBe('List files · auto-permit ✓')
+  })
+
+  it('annotates the description once when the decision lands mid-call', () => {
+    const node = requireNode(viewOf([EXECUTE_START, APPROVAL, EXECUTE_DONE], 'closed'))
+    expect(nodeIds([EXECUTE_START, APPROVAL, EXECUTE_DONE])).toEqual([
+      'call-exec',
+      'call-exec',
+      'call-exec',
+    ])
+    const description = argsOf(rootOf(node)).description as string
+    expect(description).toBe('List files · auto-permit ✓')
+    expect(description.split('auto-permit ✓')).toHaveLength(2)
   })
 })

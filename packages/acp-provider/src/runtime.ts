@@ -8,6 +8,7 @@ import { AcpClient, isRecord } from './transport.js'
 import { SessionControls } from './config-options.js'
 import { parseCatalog } from './dialect.js'
 import { AcpMcpBridge } from './mcp.js'
+import type { CatalogCache } from './storage.js'
 import { AcpToolCallJournal } from './tool-calls.js'
 import { z } from 'zod'
 import type {
@@ -39,6 +40,7 @@ interface Generation {
   prompts: Map<string, ActivePrompt>
   mcp: McpGeneration
   catalog?: AcpCatalog
+  catalogUnavailable?: boolean
   promptCapabilities?: AcpPromptCapabilities
 }
 
@@ -87,6 +89,12 @@ function aborted(signal: AbortSignal): void {
   if (signal.aborted) throw new LlmError('ACP prompt aborted', 'ABORTED', { cause: signal.reason })
 }
 
+function withCapabilities(gen: Generation, catalog: AcpCatalog): AcpCatalog {
+  return gen.promptCapabilities
+    ? { ...catalog, promptCapabilities: gen.promptCapabilities }
+    : catalog
+}
+
 async function waitForSession(available: Promise<void>, signal: AbortSignal): Promise<void> {
   aborted(signal)
   let cancel!: () => void
@@ -108,6 +116,7 @@ export class AcpRuntime {
   private working = 0
   private clock = 0
   private idle?: NodeJS.Timeout
+  private cachedPromptCapabilities?: AcpPromptCapabilities
   private readonly pendingPrompts = new Set<ActivePrompt>()
   private readonly mcp: AcpMcpBridge
 
@@ -117,37 +126,107 @@ export class AcpRuntime {
     private readonly ctx: Context,
     private readonly evidence: WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>,
     attachments: () => AttachmentStore | undefined,
+    private readonly catalogCache: CatalogCache,
   ) {
     this.mcp = new AcpMcpBridge(ctx, spec.tools ?? {}, attachments, () => this.supportsImage())
   }
 
   private supportsImage(): boolean {
-    return this.spec.capabilities?.image ?? this.generation?.promptCapabilities?.image ?? false
+    const capabilities = this.generation?.promptCapabilities ?? this.cachedPromptCapabilities
+    return this.spec.capabilities?.image ?? capabilities?.image ?? false
   }
 
   async catalog(): Promise<AcpCatalog> {
     return this.work(() =>
       this.serial(async () => {
-        const gen = await this.connect()
-        if (!gen.catalog) {
-          const response = await this.newSession(gen.client, process.cwd())
-          const id = sessionId(response)
-          try {
-            gen.catalog = await this.catalogOf(
-              response,
-              new SessionControls(response),
-              gen.client,
-              id,
-            )
-          } finally {
-            await this.closeSession(gen.client, id)
-          }
+        const gen = this.generation
+        if (!gen || gen.client.stopped) {
+          const cached = await this.cachedCatalog()
+          if (cached !== undefined) return cached
         }
-        return gen.promptCapabilities
-          ? { ...gen.catalog, promptCapabilities: gen.promptCapabilities }
-          : gen.catalog
+        const connected = await this.connect()
+        return withCapabilities(
+          connected,
+          connected.catalog ?? (await this.probeCatalog(connected)),
+        )
       }),
     )
+  }
+
+  /**
+   * Probe one throwaway session for the catalog and persist the result.
+   * @param gen - the connected generation that needs a catalog.
+   * @returns the catalog the backend advertised.
+   */
+  private async probeCatalog(gen: Generation): Promise<AcpCatalog> {
+    const response = await this.newSession(gen.client, process.cwd())
+    const id = sessionId(response)
+    try {
+      const catalog = await this.catalogOf(response, new SessionControls(response), gen.client, id)
+      gen.catalog = catalog
+      await this.rememberCatalog(withCapabilities(gen, catalog))
+      return catalog
+    } finally {
+      await this.discardProbe(gen.client, id)
+    }
+  }
+
+  /**
+   * Close a throwaway probe session without condemning the shared process.
+   * A failed cleanup leaks one server-side session; it must not stop the
+   * process that carries the user's own sessions.
+   * @param client - the connected client that owns the probe session.
+   * @param id - the probe session to close.
+   */
+  private async discardProbe(client: AcpClient, id: string): Promise<void> {
+    try {
+      await client.request('session/close', { sessionId: id })
+    } catch (cause) {
+      this.ctx
+        .logger('dsh-acp-provider')
+        .warn(`Could not close the ACP probe session ${id}: ${String(cause)}`)
+    }
+  }
+
+  /**
+   * Refresh the catalog beside a resumed session so a real connection keeps the
+   * persisted copy current; a probe failure never breaks the resume itself.
+   * @param gen - the connected generation a session was just resumed on.
+   */
+  private async refreshCatalog(gen: Generation): Promise<void> {
+    if (gen.catalog || gen.catalogUnavailable === true) return
+    try {
+      await this.probeCatalog(gen)
+    } catch (cause) {
+      gen.catalogUnavailable = true
+      this.ctx
+        .logger('dsh-acp-provider')
+        .warn(`Could not refresh the catalog for ${this.spec.id}: ${String(cause)}`)
+    }
+  }
+
+  private async cachedCatalog(): Promise<AcpCatalog | undefined> {
+    try {
+      const cached = await this.catalogCache.get(this.spec.id, this.spec.command, this.spec.args)
+      this.cachedPromptCapabilities = cached?.promptCapabilities
+      return cached
+    } catch (cause) {
+      this.ctx
+        .logger('dsh-acp-provider')
+        .warn(`Could not read the catalog cache for ${this.spec.id}: ${String(cause)}`)
+      return undefined
+    }
+  }
+
+  private async rememberCatalog(catalog: AcpCatalog): Promise<void> {
+    this.cachedPromptCapabilities = catalog.promptCapabilities
+    try {
+      await this.catalogCache.put(this.spec.id, this.spec.command, this.spec.args, catalog)
+    } catch (cause) {
+      this.ctx
+        .logger('dsh-acp-provider')
+        .warn(`Could not cache the catalog for ${this.spec.id}: ${String(cause)}`)
+    }
   }
 
   async prompt(turn: AcpTurn, update: (update: unknown) => void): Promise<unknown> {
@@ -319,7 +398,9 @@ export class AcpRuntime {
         cwd,
         mcpServers: mcp.servers,
       })
-      return { id, cwd, lastUsed: ++this.clock, controls: new SessionControls(response), mcp }
+      const controls = new SessionControls(response)
+      await this.refreshCatalog(gen)
+      return { id, cwd, lastUsed: ++this.clock, controls, mcp }
     } catch (cause) {
       throw new LlmError(
         `ACP session/resume failed for ${id}: ${String(cause)}. Start a new DSH session.`,
@@ -339,7 +420,10 @@ export class AcpRuntime {
       id = sessionId(response)
       try {
         const controls = new SessionControls(response)
-        gen.catalog ??= await this.catalogOf(response, controls, gen.client, id)
+        if (!gen.catalog) {
+          gen.catalog = await this.catalogOf(response, controls, gen.client, id)
+          await this.rememberCatalog(withCapabilities(gen, gen.catalog))
+        }
         await this.mappings.put(turn.sessionId, {
           backendId: this.spec.id,
           acpSessionId: id,

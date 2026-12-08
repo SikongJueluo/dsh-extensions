@@ -14,11 +14,18 @@ import type { ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from 'dsh-preset-kit'
 import { AcpLlmAdapter } from './adapter.js'
+import { approvalTargetOf } from './approval.js'
 import { Config, resolveBackends, type AcpBackendStatus } from './config.js'
+import { appendApprovalDecision } from './decision-records.js'
 import { bindDefaultModel } from './default-model.js'
 import { AcpRuntime } from './runtime.js'
-import { openMappings } from './storage.js'
-import type { AcpBackendSpec, ExternalCommandApprovalEvidence, MappingStore } from './types.js'
+import { NO_CATALOG_CACHE, openCatalogCache, openMappings, type CatalogCache } from './storage.js'
+import type {
+  AcpBackendSpec,
+  ExternalApprovalDecision,
+  ExternalCommandApprovalEvidence,
+  MappingStore,
+} from './types.js'
 
 const STATUS_PATH = '/dsh-acp-provider'
 
@@ -32,6 +39,7 @@ export class AcpProviderService extends Service {
   static Config = Config
   static inject = ['llm', 'presetKit', 'agents', 'sessionProjections', 'storageDomain']
   private mappings?: MappingStore
+  private catalogs: CatalogCache = NO_CATALOG_CACHE
   private statuses: AcpBackendStatus[] = []
   private readonly evidence = new WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>()
 
@@ -44,6 +52,13 @@ export class AcpProviderService extends Service {
 
   protected async [Service.init](): Promise<void> {
     this.mappings = await openMappings(this.ctx)
+    try {
+      this.catalogs = await openCatalogCache(this.ctx)
+    } catch (error) {
+      this.ctx
+        .logger('dsh-acp-provider')
+        .warn(`ACP catalog cache unavailable, probing live instead: ${String(error)}`)
+    }
     const resolved = resolveBackends(this.config)
     this.statuses = resolved.map(({ status }) => status)
     for (const { spec } of resolved) if (spec !== undefined) await this.registerBackend(spec)
@@ -59,6 +74,17 @@ export class AcpProviderService extends Service {
 
   approvalEvidence(req: ApprovalRequest): ExternalCommandApprovalEvidence | undefined {
     return this.evidence.get(req)
+  }
+
+  /**
+   * Persist the verdict an external answerer reached for one ACP approval request.
+   * @param req - the approval request the answerer decided.
+   * @param decision - bounded verdict payload; unknown values are dropped.
+   */
+  recordApprovalDecision(req: ApprovalRequest, decision: ExternalApprovalDecision): void {
+    const target = approvalTargetOf(req)
+    if (target === undefined) return
+    appendApprovalDecision(target, decision, this.ctx.logger('dsh-acp-provider'))
   }
 
   private registerStatusRoute(): void {
@@ -113,7 +139,7 @@ export class AcpProviderService extends Service {
     const provider = `acp-${spec.id}`
     const presetId = spec.presetId ?? provider
     const attachments = () => ctx.get('attachments') satisfies AttachmentStore | undefined
-    const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence, attachments)
+    const runtime = new AcpRuntime(spec, mappings, ctx, this.evidence, attachments, this.catalogs)
     const stepInputs = new WeakMap<Agent['session'], Map<string, UserMessage>>()
     const stepTools = new WeakMap<Agent['session'], { signal: AbortSignal; set: ResolvedToolSet }>()
     const modeFor = spec.dialect?.modeFor ?? defaultModeFor

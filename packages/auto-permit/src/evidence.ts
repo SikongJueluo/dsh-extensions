@@ -11,8 +11,14 @@ export interface BashCall {
   justification?: string
 }
 
+/**
+ * Session facts a judge decision is based on.
+ * `external` marks synthesized evidence for an external ACP command; native bash never sets it.
+ */
 export interface Evidence {
   call: BashCall | undefined
+
+  readonly external?: boolean
 
   workspace?: string
 

@@ -53,6 +53,38 @@ DSH 的 AI 自动审批判官：在 `approval/request` waterfall 上插队一个
 `suppressNotice: true`，无论放行、退回或失败都不注入通知，避免产生额外 ACP prompt；
 原有 Bash 证据、记忆与通知路径不变。
 
+### 外部 ACP 命令的独立审查分支
+
+外部 ACP 命令不走原生提权提示词，而是使用独立的 `EXTERNAL_SYSTEM_PROMPT`
+（`dsh-auto-permit-external-v1`），仅当 `evidence.external === true` 时启用；该标记只由
+外部命令的合成证据置位，原生 `bash` 命令永不为真，因此原生 `dsh-auto-permit-v8`
+的系统提示词、判官消息版本号、记忆与通知行为一字未改。
+
+**与原生一致的部分**：输出协议（`VERDICT: allow|defer` / `REASON:` / `EVIDENCE:` 三行，
+同一套解析）、只读工具 `read_file` / `list_dir` / `search_files`、脚本与 Makefile 必须
+先通读再裁决、`EVIDENCE` 行格式；`authorized_writable_roots` 写/删边界
+（`none (session is read-only)` 时禁写禁删）、`operator_trusted_wrappers` 规则、本地一次性
+容器构建/校验规则（含全部禁止项）、不可逆操作（`git clean -xfd`、`git reset --hard`、
+`git push --force`、删未跟踪/未提交工作、重写已发布历史）强制 DEFER、凭证与配置目录
+（`~/.ssh`、`~/.gpg`、`~/.npmrc`、`~/.gitconfig`、`~/.aws`、`~/.netrc`、`~/.dsh`、
+`~/.qoder`、`~/.gemini` 等）禁写、以及不确定即 DEFER。
+
+**放宽的两点**：① 工作区内的常规只读检查与符合当前任务意图的开发/构建/测试/格式化/
+包管理命令可直接放行，不再要求人类逐条点名目标；② 工具链写自己的公共缓存与锁文件
+（`~/.pnpm-store`、`~/.cargo`、`~/.cache`、`~/.npm`、`~/.uv`、`~/.gradle/caches`、
+`~/.m2/repository`、Go 模块缓存、`$XDG_RUNTIME_DIR` 锁文件）属于预期行为，不再作为强制
+DEFER 理由。缓存例外只覆盖这些位置，其他写、覆盖与删除目标仍须严格落在
+`authorized_writable_roots` 内，`read-only` 会话依旧禁写禁删。
+
+**决策上报**：外部命令的每个决策点都会经 `ctx.get('acpProvider')` 上的可选方法
+`recordApprovalDecision(req, decision)` 上报给已挂载的 ACP provider（载荷
+`{ source: 'auto-permit', outcome, via?, category?, reason? }`，`outcome` 取 `allowed` /
+`deferred` / `high-risk` / `container-guard`）。这是零包依赖的鸭子类型可选回调：provider
+缺失、方法缺失或抛错都静默跳过（最多一条 warn），绝不改变审批结论；也不写 inbox、
+不调 `agent.inject()`，因此不会产生额外的 ACP `session/prompt`。外部路径新增
+`containerRisk` 硬闸，与 `isHighRisk` 分开上报；`danger-full-access` 无界写范围仍直接
+退回人工。
+
 ### 判官调查的边界
 
 - **跨目录只读**。判官可以读取已授权工作区和其他目录的普通文本，例如综合脚本

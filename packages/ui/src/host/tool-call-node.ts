@@ -163,7 +163,8 @@ function normalizeCall(record: ExternalToolCallRecord): NormalizedCall {
   if (record.kind === 'execute' && command !== undefined) {
     const workdir = workdirOf(record, args)
     const declared = args === undefined ? undefined : pickString(args, DESCRIPTION_KEYS)
-    const description = nonEmpty(record.description, declared, record.title) ?? command
+    const label = nonEmpty(record.description, declared, record.title) ?? command
+    const description = record.approval === undefined ? label : `${label} · ${record.approval}`
     const cwd = workdir !== undefined && isAbsolutePath(workdir) ? workdir : undefined
     return {
       name: 'bash',
@@ -198,6 +199,34 @@ function isSettled(record: ExternalToolCallRecord): boolean {
   return record.status === 'completed' || record.status === 'failed'
 }
 
+function approvalBlock(projection: HostToolCallProjection): ToolCallBlock {
+  const { record } = projection
+  const approval = record.approval ?? 'approval'
+  const name = record.name ?? 'approval'
+  const argsRaw = json({
+    ...(record.command === undefined ? {} : { command: record.command }),
+    approval,
+  })
+  return {
+    kind: 'tool-result',
+    seq: projection.lastSeq,
+    time: projection.lastTime,
+    callId: record.toolCallId,
+    name,
+    args: PartialArguments.fromText(argsRaw),
+    call: { name, argsRaw },
+    callTime: projection.startTime,
+    content: [
+      {
+        type: 'text',
+        text: record.command === undefined ? approval : `${approval} — ${record.command}`,
+      },
+    ],
+    isError: false,
+    subCalls: [],
+  }
+}
+
 function metaOf(call: NormalizedCall): Record<string, unknown> | undefined {
   if (call.diffs === undefined && call.cwd === undefined) return undefined
   return {
@@ -209,10 +238,11 @@ function metaOf(call: NormalizedCall): Record<string, unknown> | undefined {
 /**
  * Project one aggregated call into the stock Tool block the chat renders.
  * @param projection - merged record plus its event window and turn state.
- * @returns a running start block or the settled result block.
+ * @returns a running start block, the settled result block, or an approval-only marker row.
  */
 export function buildHostToolCallBlock(projection: HostToolCallProjection): ToolCallBlock {
   const { record } = projection
+  if (record.origin === 'approval') return approvalBlock(projection)
   const call = normalizeCall(record)
   const args = PartialArguments.fromText(call.argsRaw)
   const settled = isSettled(record)
@@ -272,12 +302,15 @@ function mergeRecords(
   return {
     toolCallId: next.toolCallId,
     phase: next.phase,
+    origin: base.origin === 'approval' && next.origin === 'approval' ? 'approval' : undefined,
+    approval: next.approval ?? base.approval,
     name: next.name ?? base.name,
     kind: next.kind ?? base.kind,
     status: next.status ?? base.status,
     title: next.title ?? base.title,
     locations: next.locations ?? base.locations,
-    command: next.command ?? base.command,
+    command:
+      next.origin === 'approval' ? (base.command ?? next.command) : (next.command ?? base.command),
     workdir: next.workdir ?? base.workdir,
     description: next.description ?? base.description,
     rawInput: next.rawInput ?? base.rawInput,

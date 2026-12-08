@@ -267,3 +267,121 @@ describe('cmd-permit answerer over ACP evidence', () => {
     expect(fixture.injected).toHaveLength(1)
   })
 })
+
+interface RecordedDecision {
+  readonly req: unknown
+  readonly decision: unknown
+}
+
+function recordingProvider(
+  evidence: unknown,
+  onRecord?: () => void,
+): {
+  decisions: RecordedDecision[]
+  provider: unknown
+} {
+  const decisions: RecordedDecision[] = []
+  return {
+    decisions,
+    provider: {
+      approvalEvidence: () => evidence,
+      recordApprovalDecision: (req: unknown, decision: unknown) => {
+        onRecord?.()
+        decisions.push({ req, decision })
+      },
+    },
+  }
+}
+
+describe('cmd-permit external write-scope guard', () => {
+  it('defers an external command that asks for unbounded write access', async () => {
+    const { decisions, provider } = recordingProvider({
+      kind: 'command',
+      command: 'cargo build',
+      sandboxPermissions: 'danger-full-access',
+      suppressNotice: true,
+    })
+    const fixture = makeFixture({}, provider)
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'rejected',
+      fellThrough: true,
+    })
+    expect(decisions).toEqual([])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('keeps claiming native Bash escalations at the configured maxMode', async () => {
+    const fixture = makeFixture()
+    ptcBash(fixture, 'native', {
+      command: 'cargo build',
+      sandbox_permissions: 'danger-full-access',
+    })
+    expect((await fixture.answer('native')).outcome).toBe('allowed-once')
+    expect(fixture.injected).toHaveLength(1)
+  })
+})
+
+describe('cmd-permit external decision reporting', () => {
+  it('reports an allowlisted external command with its winning rule', async () => {
+    const { decisions, provider } = recordingProvider(externalCommand('cargo build'))
+    const fixture = makeFixture({}, provider)
+    expect((await fixture.answer(undefined, 'acp:agy')).outcome).toBe('allowed-once')
+    expect(decisions.map(({ decision }) => decision)).toEqual([
+      { source: 'cmd-permit', outcome: 'allowed', via: 'cargo' },
+    ])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('reports a high-risk deferral for a built-in irreversibility shape', async () => {
+    const { decisions, provider } = recordingProvider(externalCommand('sudo cargo build'))
+    const fixture = makeFixture({}, provider)
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(decisions.map(({ decision }) => decision)).toEqual([
+      { source: 'cmd-permit', outcome: 'high-risk' },
+    ])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('reports a high-risk deferral for a configured deny shape', async () => {
+    const { decisions, provider } = recordingProvider(externalCommand('cargo build'))
+    const fixture = makeFixture({ denyShape: vol(['cargo build']) }, provider)
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(decisions.map(({ decision }) => decision)).toEqual([
+      { source: 'cmd-permit', outcome: 'high-risk' },
+    ])
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('reports nothing when an uncovered external command falls through', async () => {
+    const { decisions, provider } = recordingProvider(externalCommand('npm install'))
+    const fixture = makeFixture({}, provider)
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(decisions).toEqual([])
+  })
+
+  it('reports nothing for native Bash approvals', async () => {
+    const { decisions, provider } = recordingProvider(externalCommand('cargo build'))
+    const fixture = makeFixture({}, provider)
+    ptcBash(fixture, 'native', { command: 'cargo build', sandbox_permissions: 'workspace-write' })
+    expect((await fixture.answer('native')).outcome).toBe('allowed-once')
+    expect(decisions).toEqual([])
+  })
+
+  it('keeps the decision when the provider exposes only approval evidence', async () => {
+    const fixture = makeFixture({}, { approvalEvidence: () => externalCommand('cargo build') })
+    expect((await fixture.answer(undefined, 'acp:agy')).outcome).toBe('allowed-once')
+    expect(fixture.injected).toEqual([])
+  })
+
+  it('keeps the decision when reporting throws', async () => {
+    let reports = 0
+    const { provider } = recordingProvider(externalCommand('cargo build'), () => {
+      reports += 1
+      throw new Error('provider log is unavailable')
+    })
+    const fixture = makeFixture({}, provider)
+    expect((await fixture.answer(undefined, 'acp:agy')).outcome).toBe('allowed-once')
+    expect(reports).toBe(1)
+    expect(fixture.injected).toEqual([])
+  })
+})

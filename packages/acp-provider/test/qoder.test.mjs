@@ -9,7 +9,7 @@ import { configuredBackends } from '../src/config.ts'
 import { antigravityDialect, parseCatalog, qoderDialect } from '../src/dialect.ts'
 import plugin from '../src/index.js'
 import { AcpRuntime } from '../src/runtime.ts'
-import { makeHost } from './fixtures/host.mjs'
+import { makeCatalogCache, makeHost } from './fixtures/host.mjs'
 
 const RECORD_TYPE = 'plugin:acp-provider/tool-call'
 const QODER = 'acp-qoder'
@@ -226,6 +226,88 @@ describe('qoder dialect', () => {
   })
 })
 
+const effortLevels = (currentValue, options) => ({
+  id: 'reasoning_effort',
+  type: 'select',
+  category: 'thought_level',
+  currentValue,
+  options: options.map((value) => ({ value, name: value })),
+})
+const qoderSessionNew = (configOptions) => ({
+  configOptions: [
+    {
+      id: 'model',
+      type: 'select',
+      currentValue: 'smodel',
+      options: [{ value: 'smodel', name: 'Sonus (default)' }],
+    },
+    ...configOptions,
+  ],
+})
+
+describe('qoder none thinking level', () => {
+  it('hides none from the session controls without reordering the rest', async () => {
+    const catalog = await qoderDialect.parseCatalog(
+      qoderSessionNew([effortLevels('high', ['none', 'xhigh', 'high', 'low'])]),
+    )
+    assert.deepEqual(catalog, {
+      models: [
+        {
+          id: 'smodel',
+          name: 'Sonus (default)',
+          efforts: [
+            { id: 'xhigh', name: 'xhigh' },
+            { id: 'high', name: 'high' },
+            { id: 'low', name: 'low' },
+          ],
+          defaultEffort: 'high',
+        },
+      ],
+      defaultModel: 'smodel',
+      defaultEffort: 'high',
+    })
+  })
+
+  it('falls back to the first remaining level when none is the default', async () => {
+    const catalog = await qoderDialect.parseCatalog(
+      qoderSessionNew([effortLevels('none', ['none', 'xhigh', 'low'])]),
+    )
+    assert.equal(catalog.defaultEffort, 'xhigh')
+    assert.equal(catalog.models[0].defaultEffort, 'xhigh')
+    assert.deepEqual(
+      catalog.models[0].efforts.map(({ id }) => id),
+      ['xhigh', 'low'],
+    )
+  })
+
+  it('omits efforts and the default effort when none is the only level', async () => {
+    const catalog = await qoderDialect.parseCatalog(
+      qoderSessionNew([effortLevels('none', ['none'])]),
+    )
+    assert.deepEqual(catalog, {
+      models: [{ id: 'smodel', name: 'Sonus (default)' }],
+      defaultModel: 'smodel',
+    })
+    assert.equal('defaultEffort' in catalog, false)
+  })
+
+  it('hides none from the ladder a probe discovers for another model', async () => {
+    const probed = []
+    const catalog = await qoderDialect.parseCatalog(qoderSessionNew([]), {
+      async setModel(modelId) {
+        probed.push(modelId)
+        return qoderSessionNew([effortLevels('none', ['none', 'max', 'medium'])])
+      },
+    })
+    assert.deepEqual(probed, ['smodel'])
+    assert.deepEqual(
+      catalog.models[0].efforts.map(({ id }) => id),
+      ['max', 'medium'],
+    )
+    assert.equal(catalog.models[0].defaultEffort, 'max')
+  })
+})
+
 describe('qoder backend over the fake ACP wire', () => {
   it('registers both presets and providers without cross-talk', async () => {
     host = await makeHost(plugin, { qoder: true })
@@ -259,7 +341,7 @@ describe('qoder backend over the fake ACP wire', () => {
     const info = await adapter.resolveModel(QODER, MODEL)
     assert.deepEqual(
       info.reasoning.efforts.map(({ id }) => id),
-      ['xhigh', 'high', 'low', 'max', 'medium', 'none'],
+      ['xhigh', 'high', 'low', 'max', 'medium'],
     )
     assert.equal(info.reasoning.defaultEffort, 'xhigh')
     const trace = await host.trace('qoder')
@@ -285,6 +367,7 @@ describe('qoder backend over the fake ACP wire', () => {
       host.root,
       new WeakMap(),
       () => undefined,
+      makeCatalogCache(),
     )
     try {
       const catalog = await runtime.catalog()
@@ -296,7 +379,7 @@ describe('qoder backend over the fake ACP wire', () => {
           defaultEffort,
           efforts.map(({ id: effort }) => effort),
         ]),
-        [[MODEL, 'xhigh', ['xhigh', 'high', 'low', 'max', 'medium', 'none']]],
+        [[MODEL, 'xhigh', ['xhigh', 'high', 'low', 'max', 'medium']]],
       )
       const trace = await readJournal(journal)
       assert.equal(
@@ -358,6 +441,7 @@ describe('qoder backend over the fake ACP wire', () => {
       host.root,
       new WeakMap(),
       () => undefined,
+      makeCatalogCache(),
     )
     const signal = new AbortController().signal
     const turn = (text) => ({

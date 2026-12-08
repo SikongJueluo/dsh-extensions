@@ -6,7 +6,9 @@ import type {
   ExternalToolLocation,
 } from '@dsh-extensions/ui/host/tool-call-node'
 
-const RECORD_TYPE = 'plugin:acp-provider/tool-call'
+const TOOL_CALL_TYPE = 'plugin:acp-provider/tool-call'
+const APPROVAL_TYPE = 'plugin:acp-provider/approval-decision'
+const APPROVAL_ID_PREFIX = 'acp-approval:'
 const KINDS = [
   'read',
   'edit',
@@ -19,9 +21,13 @@ const KINDS = [
   'other',
 ] as const
 const STATUSES = ['pending', 'in_progress', 'completed', 'failed'] as const
+const APPROVAL_SOURCES = ['cmd-permit', 'auto-permit'] as const
+const APPROVAL_OUTCOMES = ['allowed', 'deferred', 'high-risk', 'container-guard'] as const
+const APPROVAL_DETAIL_CHARS = 80
 
-interface ToolCallEvent {
+interface PluginRecordEvent {
   readonly type: string
+  readonly seq: number
   readonly data: unknown
   readonly ignorable?: true
 }
@@ -30,16 +36,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function known<T extends string>(values: readonly T[], value: unknown): T | undefined {
+  return values.find((candidate) => candidate === value)
+}
+
 function takeString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
+/** Collapse one label to a single trimmed line, dropping blank input. */
+function oneLine(value: unknown): string | undefined {
+  const flat = takeString(value)?.replaceAll(/\s+/gu, ' ').trim()
+  return flat === undefined || flat === '' ? undefined : flat
+}
+
+/** Cut one label to the display budget, marking the cut with an ellipsis. */
+function clipped(text: string): string {
+  const chars = Array.from(text)
+  if (chars.length <= APPROVAL_DETAIL_CHARS) return text
+  return `${chars.slice(0, APPROVAL_DETAIL_CHARS - 1).join('')}…`
+}
+
 function takeKind(value: unknown): ExternalToolCallRecord['kind'] {
-  return KINDS.find((kind) => kind === value)
+  return known(KINDS, value)
 }
 
 function takeStatus(value: unknown): ExternalToolCallRecord['status'] {
-  return STATUSES.find((status) => status === value)
+  return known(STATUSES, value)
 }
 
 function takeLocations(value: unknown): readonly ExternalToolLocation[] | undefined {
@@ -73,15 +96,25 @@ function takeDiffs(value: unknown): readonly ExternalToolDiff[] | undefined {
   return kept.length === 0 ? undefined : kept
 }
 
-/**
- * Narrow one plugin event into the record the shared projection layer consumes.
- * @param event - client session event to inspect.
- * @returns the record for this plugin's events, otherwise undefined.
- */
-export function acpToolCallRecord(event: ToolCallEvent): ExternalToolCallRecord | undefined {
-  if (event.ignorable !== true || event.type !== RECORD_TYPE) return undefined
-  const data: unknown = event.data
-  if (!isRecord(data)) return undefined
+/** Render the inline verdict marker a decided command row carries. */
+function approvalMark(
+  source: (typeof APPROVAL_SOURCES)[number],
+  outcome: (typeof APPROVAL_OUTCOMES)[number],
+  data: Record<string, unknown>,
+): string {
+  const head = `${source} `
+  if (outcome === 'allowed') {
+    const via = oneLine(data.via)
+    return source === 'cmd-permit' && via !== undefined ? `${head}✓ (${via})` : `${head}✓`
+  }
+  if (outcome === 'deferred') {
+    const detail = oneLine(data.reason) ?? oneLine(data.category)
+    return detail === undefined ? `${head}✎ deferred` : `${head}✎ deferred: ${clipped(detail)}`
+  }
+  return `${head}⚠ ${outcome}`
+}
+
+function toolCallRecord(data: Record<string, unknown>): ExternalToolCallRecord | undefined {
   const { toolCallId, phase } = data
   if (typeof toolCallId !== 'string' || toolCallId === '') return undefined
   if (phase !== 'start' && phase !== 'update') return undefined
@@ -99,6 +132,7 @@ export function acpToolCallRecord(event: ToolCallEvent): ExternalToolCallRecord 
   return {
     toolCallId,
     phase,
+    origin: 'tool-call',
     ...(name === undefined ? {} : { name }),
     ...(kind === undefined ? {} : { kind }),
     ...(status === undefined ? {} : { status }),
@@ -112,4 +146,37 @@ export function acpToolCallRecord(event: ToolCallEvent): ExternalToolCallRecord 
     ...(diffs === undefined ? {} : { diffs }),
     ...(data.truncated === true ? { truncated: true } : {}),
   }
+}
+
+function approvalRecord(
+  event: PluginRecordEvent,
+  data: Record<string, unknown>,
+): ExternalToolCallRecord | undefined {
+  const source = known(APPROVAL_SOURCES, data.source)
+  const outcome = known(APPROVAL_OUTCOMES, data.outcome)
+  if (source === undefined || outcome === undefined) return undefined
+  const declaredId = takeString(data.toolCallId)
+  const toolCallId =
+    declaredId === undefined || declaredId === '' ? `${APPROVAL_ID_PREFIX}${event.seq}` : declaredId
+  const command = takeString(data.command)
+  return {
+    toolCallId,
+    phase: 'update',
+    origin: 'approval',
+    approval: approvalMark(source, outcome, data),
+    ...(command === undefined ? {} : { command }),
+  }
+}
+
+/**
+ * Narrow one plugin event into the record the shared projection layer consumes.
+ * @param event - client session event to inspect.
+ * @returns the record for this plugin's events, otherwise undefined.
+ */
+export function acpToolCallRecord(event: PluginRecordEvent): ExternalToolCallRecord | undefined {
+  if (event.ignorable !== true) return undefined
+  if (event.type !== TOOL_CALL_TYPE && event.type !== APPROVAL_TYPE) return undefined
+  const data: unknown = event.data
+  if (!isRecord(data)) return undefined
+  return event.type === APPROVAL_TYPE ? approvalRecord(event, data) : toolCallRecord(data)
 }

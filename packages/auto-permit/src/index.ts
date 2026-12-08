@@ -21,7 +21,15 @@ export type { AutoPermitSettings } from './settings.js'
 export { collectEvidence } from './evidence.js'
 export { containerRisk, isMutableFileDependent, CONTAINER_RISKS } from './container.js'
 export { isHighRisk } from './rules.js'
-export { judge, buildJudgeMessage, JUDGE_LIMITS, PROMPT_VERSION, SYSTEM_PROMPT } from './judge.js'
+export {
+  judge,
+  buildJudgeMessage,
+  JUDGE_LIMITS,
+  PROMPT_VERSION,
+  SYSTEM_PROMPT,
+  EXTERNAL_PROMPT_VERSION,
+  EXTERNAL_SYSTEM_PROMPT,
+} from './judge.js'
 export type { JudgeCategory, JudgeResult, Verdict } from './judge.js'
 export { buildNoticeMessage } from './notice.js'
 
@@ -62,6 +70,35 @@ export function deliverNotice(
       agent.id,
       errorTag(error),
     )
+  }
+}
+
+export interface ExternalApprovalDecision {
+  readonly source: 'cmd-permit' | 'auto-permit'
+  readonly outcome: 'allowed' | 'deferred' | 'high-risk' | 'container-guard'
+  readonly via?: string
+  readonly category?: string
+  readonly reason?: string
+}
+
+interface ApprovalDecisionRecorder {
+  recordApprovalDecision(request: ApprovalRequest, decision: ExternalApprovalDecision): unknown
+}
+
+/** Report one external decision to an optional ACP provider; failures never change the outcome. */
+function reportApprovalDecision(
+  ctx: Context,
+  req: ApprovalRequest,
+  decision: ExternalApprovalDecision,
+): void {
+  try {
+    const provider: unknown = ctx.get('acpProvider')
+    if (typeof provider !== 'object' || provider === null) return
+    const record = (provider as Partial<ApprovalDecisionRecorder>).recordApprovalDecision
+    if (typeof record !== 'function') return
+    record.call(provider, req, decision)
+  } catch (error) {
+    warnQuietly(ctx.logger, 'auto-permit: decision report failed (%s)', errorTag(error))
   }
 }
 
@@ -158,8 +195,23 @@ async function answerExternalCommand(
   )
   const command = external.command.slice(0, 160)
   const cmdPermit = cmdPermitOf(ctx.get('cmdPermit'))
+  const container = containerRisk(external.command)
+  if (container !== undefined) {
+    ctx.logger.info(
+      'auto-permit: container boundary (%s) for external command, deferring to human: %s',
+      container,
+      command,
+    )
+    reportApprovalDecision(ctx, req, {
+      source: 'auto-permit',
+      outcome: 'container-guard',
+      reason: container,
+    })
+    return next()
+  }
   if (isHighRisk(external.command) || (cmdPermit?.isHighRisk(external.command) ?? false)) {
     ctx.logger.info('auto-permit: high-risk external command, deferring to human: %s', command)
+    reportApprovalDecision(ctx, req, { source: 'auto-permit', outcome: 'high-risk' })
     return next()
   }
 
@@ -174,6 +226,11 @@ async function answerExternalCommand(
         'auto-permit: unbounded external write scope, deferring to human: %s',
         command,
       )
+      reportApprovalDecision(ctx, req, {
+        source: 'auto-permit',
+        outcome: 'deferred',
+        reason: 'unbounded write access leaves no trusted write boundary',
+      })
       return next()
     }
     evidence.authorizedWritableRoots =
@@ -184,6 +241,7 @@ async function answerExternalCommand(
   const claim = cmdPermit?.claim(external.command, external.sandboxPermissions)
   if (claim !== undefined) {
     ctx.logger.info('auto-permit: cmd-permit allowlisted (%s): %s', claim.via, command)
+    reportApprovalDecision(ctx, req, { source: 'auto-permit', outcome: 'allowed', via: claim.via })
     return 'allowed-once'
   }
 
@@ -203,6 +261,11 @@ async function answerExternalCommand(
       result.steps ?? 1,
       command,
     )
+    reportApprovalDecision(ctx, req, {
+      source: 'auto-permit',
+      outcome: 'allowed',
+      ...(result.reason === undefined ? {} : { reason: result.reason }),
+    })
     return 'allowed-once'
   }
   ctx.logger.info(
@@ -211,6 +274,12 @@ async function answerExternalCommand(
     result.reason ?? 'no reason recorded',
     command,
   )
+  reportApprovalDecision(ctx, req, {
+    source: 'auto-permit',
+    outcome: 'deferred',
+    ...(result.category === undefined ? {} : { category: result.category }),
+    ...(result.reason === undefined ? {} : { reason: result.reason }),
+  })
   return next()
 }
 

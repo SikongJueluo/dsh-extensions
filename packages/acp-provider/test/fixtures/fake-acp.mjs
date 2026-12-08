@@ -245,10 +245,14 @@ for await (const line of lines) {
       result(id, state)
     }
   } else if (method === 'session/close') {
-    assert.ok(sessions.delete(sessionId))
-    mcpServers.delete(sessionId)
-    assert.equal(held.has(sessionId), false, 'working session must not be evicted')
-    result(id, {})
+    if (behavior === 'reject-probe-close') {
+      send({ id, error: { code: -32000, message: 'probe cleanup refused' } })
+    } else {
+      assert.ok(sessions.delete(sessionId))
+      mcpServers.delete(sessionId)
+      assert.equal(held.has(sessionId), false, 'working session must not be evicted')
+      result(id, {})
+    }
   } else if (method === 'session/set_model' || method === 'session/set_mode') {
     if (behavior === 'qoder' && method === 'session/set_mode') {
       const state = sessions.get(sessionId)

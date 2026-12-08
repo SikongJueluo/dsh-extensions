@@ -83,16 +83,30 @@ function antigravityCatalog(sessionNew: unknown): AcpCatalog {
   return { models, defaultModel: model.current, ...(defaultEffort ? { defaultEffort } : {}) }
 }
 
+/**
+ * Drops the `none` thought level: Qoder advertises it but rejects it upstream.
+ * @param levels - Advertised thought levels, when the backend sent any.
+ * @returns The remaining levels, or `undefined` when nothing is left.
+ */
+function withoutNone(levels: ReturnType<typeof configSelect>) {
+  if (levels === undefined) return undefined
+  const entries = levels.entries.filter(({ id: effort }) => effort !== 'none')
+  const [first] = entries
+  if (first === undefined) return undefined
+  return { ...levels, entries, current: levels.current === 'none' ? first.id : levels.current }
+}
+
 async function qoderCatalog(sessionNew: unknown, probe?: AcpCatalogProbe): Promise<AcpCatalog> {
   const { entries, current } = catalogModels(sessionNew)
   const levels = configSelect(sessionNew, 'thought_level')
   const models: AcpCatalogModel[] = []
   for (const entry of entries) {
-    const advertised =
+    const advertised = withoutNone(
       (entry.id === current ? levels : undefined) ??
-      (probe === undefined
-        ? undefined
-        : configSelect(await probe.setModel(entry.id), 'thought_level'))
+        (probe === undefined
+          ? undefined
+          : configSelect(await probe.setModel(entry.id), 'thought_level')),
+    )
     models.push(
       advertised
         ? { ...entry, efforts: advertised.entries, defaultEffort: advertised.current }

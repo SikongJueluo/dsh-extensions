@@ -90,6 +90,42 @@ function externalCommandEvidence(ctx: Context, req: ApprovalRequest): CommandEvi
   return { command: evidence.command, mode: evidence.sandboxPermissions, suppressNotice: true }
 }
 
+interface ExternalApprovalDecision {
+  readonly source: 'cmd-permit' | 'auto-permit'
+  readonly outcome: 'allowed' | 'deferred' | 'high-risk' | 'container-guard'
+  readonly via?: string
+  readonly category?: string
+  readonly reason?: string
+}
+
+interface ApprovalDecisionSink {
+  recordApprovalDecision(req: ApprovalRequest, decision: ExternalApprovalDecision): void
+}
+
+function isApprovalDecisionSink(value: unknown): value is ApprovalDecisionSink {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'recordApprovalDecision' in value &&
+    typeof value.recordApprovalDecision === 'function'
+  )
+}
+
+/** Report one external verdict; a missing or failing provider never changes the decision. */
+function reportDecision(
+  ctx: Context,
+  req: ApprovalRequest,
+  decision: ExternalApprovalDecision,
+): void {
+  const provider: unknown = ctx.get('acpProvider')
+  if (!isApprovalDecisionSink(provider)) return
+  try {
+    provider.recordApprovalDecision(req, decision)
+  } catch (error) {
+    ctx.logger.warn('cmd-permit: approval decision report failed: %o', error)
+  }
+}
+
 /** The `cmdPermit` service and approval answerer. */
 export class CmdPermit extends Service {
   static Config = Config
@@ -167,13 +203,27 @@ export class CmdPermit extends Service {
 
           if (this.isHighRisk(source.command)) {
             ctx.logger.info('cmd-permit: high-risk shape, deferring: %s', command)
+            if (source.suppressNotice) {
+              reportDecision(ctx, req, { source: 'cmd-permit', outcome: 'high-risk' })
+            }
+            return await next()
+          }
+
+          if (source.suppressNotice && source.mode === 'danger-full-access') {
+            ctx.logger.info('cmd-permit: unbounded external write scope, deferring: %s', command)
             return await next()
           }
 
           const decision = this.claim(source.command, source.mode)
           if (decision !== undefined) {
             ctx.logger.info('cmd-permit: allowlisted (%s): %s', decision.via, command)
-            if (!source.suppressNotice) {
+            if (source.suppressNotice) {
+              reportDecision(ctx, req, {
+                source: 'cmd-permit',
+                outcome: 'allowed',
+                via: decision.via,
+              })
+            } else {
               const agent: NoticeAgent = req.agent
               notify(ctx, agent, source.command, source.mode, decision.via)
             }

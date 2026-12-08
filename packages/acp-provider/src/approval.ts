@@ -3,6 +3,7 @@ import type {
   ApprovalRequest,
   ApprovalService,
 } from '@deepseek-ai/dsh-user-approval'
+import type { ApprovalTarget } from './decision-records.js'
 import { isRecord } from './transport.js'
 import type { AcpDialect, ExternalCommandApprovalEvidence } from './types.js'
 
@@ -15,8 +16,24 @@ interface ApprovalContext {
   evidence: WeakMap<ApprovalRequest, ExternalCommandApprovalEvidence>
 }
 
+const targets = new WeakMap<ApprovalRequest, ApprovalTarget>()
+
+/**
+ * Read the command facts captured for one live approval request.
+ * @param req - the approval request an external answerer is deciding.
+ * @returns the captured target while the request is pending, else undefined.
+ */
+export function approvalTargetOf(req: ApprovalRequest): ApprovalTarget | undefined {
+  return targets.get(req)
+}
+
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined
+}
+
+/** Keep one opaque identifier verbatim: trimming it would split it from the row it joins. */
+function rawIdentifier(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
 }
 
 function commandInput(
@@ -60,10 +77,17 @@ export async function requestPermission(
     : (nonEmptyString(toolCall.title) ?? `ACP requests approval for ${name}`)
   const req: ApprovalRequest = { agent, toolName: `acp:${name}`, reason, signal }
   if (proof) evidence.set(req, proof)
+  const toolCallId = rawIdentifier(toolCall.toolCallId)
+  targets.set(req, {
+    session: agent.session,
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(command === undefined ? {} : { command: command.command }),
+  })
   try {
     const outcome = await approval.request(req)
     return signal.aborted ? 'cancelled' : outcome
   } finally {
     evidence.delete(req)
+    targets.delete(req)
   }
 }

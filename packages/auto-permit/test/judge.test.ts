@@ -2,7 +2,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
-import { judge, PROMPT_VERSION, SYSTEM_PROMPT, buildJudgeMessage } from '../src/judge.js'
+import {
+  judge,
+  PROMPT_VERSION,
+  SYSTEM_PROMPT,
+  buildJudgeMessage,
+  EXTERNAL_PROMPT_VERSION,
+  EXTERNAL_SYSTEM_PROMPT,
+} from '../src/judge.js'
 import * as inspection from '../src/inspect.js'
 import type { Evidence } from '../src/evidence.js'
 import type { AutoPermitSettings } from '../src/settings.js'
@@ -171,6 +178,97 @@ describe('judge prompt v8', () => {
     expect(prompt).toContain('VERDICT: defer')
     expect(prompt).toContain('REASON: one short line')
     expect(prompt).toContain('EVIDENCE: workspace-relative files')
+  })
+})
+
+describe('external judge prompt v1', () => {
+  it('keeps the native prompt and version as the v8 regression anchor', () => {
+    expect(PROMPT_VERSION).toBe('dsh-auto-permit-v8')
+    expect(SYSTEM_PROMPT).toContain('Cache ceiling')
+    expect(EXTERNAL_PROMPT_VERSION).toBe('dsh-auto-permit-external-v1')
+    expect(EXTERNAL_SYSTEM_PROMPT).not.toMatch(/cache ceiling/iu)
+  })
+
+  it('keeps the output protocol and the read-only evidence rules unchanged', () => {
+    for (const phrase of [
+      'Read-only tools available: `read_file`, `list_dir`, `search_files`',
+      'Read every statically referenced script in full',
+      'first default file in `GNUmakefile`, `makefile`, `Makefile` order',
+      'VERDICT: allow',
+      'VERDICT: defer',
+      'REASON: one short line naming the decisive fact',
+      'EVIDENCE: workspace-relative files and line ranges for project files',
+    ]) {
+      expect(EXTERNAL_SYSTEM_PROMPT, phrase).toContain(phrase)
+    }
+  })
+
+  it('keeps every hard safety floor', () => {
+    for (const phrase of [
+      'authorized_writable_roots',
+      'none (session is read-only)',
+      'operator_trusted_wrappers',
+      'git clean -xfd',
+      'git reset --hard',
+      'git push --force',
+      '(3) Local disposable container build/verify — ALLOW requires ALL of:',
+      'no `--privileged`, `--cap-add`, `--device`, `--security-opt` relaxation, or `--ssh`',
+      '~/.ssh',
+      '~/.gpg',
+      '~/.npmrc',
+      '~/.gitconfig',
+      '~/.aws',
+      '~/.netrc',
+      '~/.dsh',
+      '~/.qoder',
+      '~/.gemini',
+      'whenever intent, targets, working directory, mounts, or script contents are ambiguous or incomplete, return DEFER',
+    ]) {
+      expect(EXTERNAL_SYSTEM_PROMPT, phrase).toContain(phrase)
+    }
+  })
+
+  it('relaxes routine workspace intent and toolchain cache writes', () => {
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('Routine read-only inspection of the workspace')
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain(
+      'the human does not have to name each target or command',
+    )
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('~/.pnpm-store')
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('~/.gradle/caches')
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('$XDG_RUNTIME_DIR')
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('is never a DEFER reason by itself')
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain(
+      'must still stay strictly inside `authorized_writable_roots`',
+    )
+  })
+
+  it('still requires current task intent before family equivalence applies', () => {
+    expect(EXTERNAL_SYSTEM_PROMPT).toContain('provided rule (1) holds on its own')
+    expect(SYSTEM_PROMPT).toContain('provided rule (1) holds on its own')
+  })
+
+  it('stamps the external prompt version into external judge messages', () => {
+    const message = buildJudgeMessage(externalEvidenceFor(root))
+    const text = message.content[0]?.type === 'text' ? message.content[0].text : ''
+    expect(text).toContain(`prompt_version: ${EXTERNAL_PROMPT_VERSION}`)
+    expect(text).not.toContain(`prompt_version: ${PROMPT_VERSION}`)
+  })
+
+  it('dispatches the external prompt only for external evidence', async () => {
+    const systems: (string | undefined)[] = []
+    const capture = (verdict: string) => ({
+      stream: (request: { system?: string }) => {
+        systems.push(request.system)
+        return (async function* () {
+          for (const chunk of textChunks(verdict)) yield chunk
+        })()
+      },
+    })
+    expect((await judgeWith(capture('VERDICT: allow'), externalEvidenceFor(root))).verdict).toBe(
+      'allow',
+    )
+    expect((await judgeWith(capture('VERDICT: allow'), evidenceFor(root))).verdict).toBe('allow')
+    expect(systems).toEqual([EXTERNAL_SYSTEM_PROMPT, SYSTEM_PROMPT])
   })
 })
 
@@ -372,6 +470,13 @@ function evidenceFor(
     exactRepeat: false,
     exactRepeatSources: [],
   }
+}
+
+function externalEvidenceFor(
+  workspace: string,
+  command = 'pnpm -C packages/acp-provider run test',
+): Evidence {
+  return { ...evidenceFor(workspace, command), external: true }
 }
 
 function judgeWith(

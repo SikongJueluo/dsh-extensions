@@ -27,13 +27,15 @@ export interface ExternalToolLocation {
 }
 
 /**
- * Host-recorded projection of one external tool call. Raw input, output and
- * diff bodies are byte-bounded before they land, and `truncated` stays set for
- * the call once any retained text was cut.
+ * Host-recorded projection of one external tool call or the decision that
+ * admitted it. Raw input, output and diff bodies are byte-bounded before they
+ * land, and `truncated` stays set once any retained text was cut.
  */
 export interface ExternalToolCallRecord {
   readonly toolCallId: string
   readonly phase: 'start' | 'update'
+  readonly origin?: 'tool-call' | 'approval'
+  readonly approval?: string
   readonly name?: string
   readonly kind?: ExternalToolKind
   readonly status?: ExternalToolStatus

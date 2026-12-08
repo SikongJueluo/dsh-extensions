@@ -56,6 +56,15 @@ export interface AcpCatalogProbe {
   setModel(modelId: string): Promise<unknown>
 }
 
+/** Approval verdict an external answerer reports back to this provider. */
+export interface ExternalApprovalDecision {
+  readonly source: 'cmd-permit' | 'auto-permit'
+  readonly outcome: 'allowed' | 'deferred' | 'high-risk' | 'container-guard'
+  readonly via?: string
+  readonly category?: string
+  readonly reason?: string
+}
+
 export interface AcpDialect {
   readonly spawnArgs?: (
     baseArgs: readonly string[],

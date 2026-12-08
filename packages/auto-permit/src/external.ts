@@ -82,6 +82,7 @@ export function collectExternalEvidence(
   return {
     ...base,
     call,
+    external: true,
     resolvedWorkdir: resolveWorkdir(evidence.workdir, base.effectiveCwd),
     exactRepeat: false,
     exactRepeatSources: [],

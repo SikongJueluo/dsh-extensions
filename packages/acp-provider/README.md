@@ -30,9 +30,11 @@ backends:
 
 每个后端复用一个进程。会话映射写入独立物理存储域 `acp_provider`（DSH 域名不接受连字符）。驱逐空闲会话不删除持久映射，`idleShutdownMs: 0` 禁用空闲进程退出。恢复失败会中止请求并提示另开会话，不会偷偷新建。DSH fork 使用自己的会话标识，不会接管父会话。模型只接收新增的用户内容；内部工具调用写入独立的插件记录，不进入回复正文（见下文「工具调用卡片」）。
 
+**目录缓存。** 最近一次探测到的 `AcpCatalog` 另存独立物理存储域 `acp_provider_catalog`（`version: 1`，`per-record` 布局，坏记录 `backup-and-skip`），键是 `(backendId, command, args)` 的 SHA-256；不改动 `acp_provider` v1 的版本号与表结构。子进程未启动时 `catalog()` 先读持久缓存，命中就直接返回，不拉起任何子进程、不设 TTL 后台刷新；缓存未命中或真实建连（`openSession`）时用实时 `session/new` 探测并回写。改 `command` 或 `args` 自然落到新键而重新探测；`systemPromptAppend` 不参与键，因此只改提示词追加文本不会失效缓存。缓存读写失败只留一行 warn，不影响目录返回。
+
 **通用后端按能力接入。** 只使用该会话实际公布的模型、强度和模式；没有对应的思考强度就不展示。能列出模型不等于能执行对话：后端若不能表示并确认会话要求的权限模式，会在发送用户文本前报不兼容，不会猜测参数或降级到无权限约束的执行。
 
-**目录探测与思考强度。** `parseCatalog(sessionNew, probe)` 拿到的 `probe.setModel(modelId)` 复用当前会话的配置控件并返回更新后的 wire 配置，因此探测既不会与远端会话状态漂移，也不需要发送 `session/prompt`。Qoder 只在切到具体模型后才下发 `thought_level`（`reasoning_effort`，`none`…`max`）：方言在目录探测时对没有强度的模型逐个切换，读出档位与默认值，并把默认模型的默认强度提升为目录默认；没有 `probe` 时不虚构强度。
+**目录探测与思考强度。** `parseCatalog(sessionNew, probe)` 拿到的 `probe.setModel(modelId)` 复用当前会话的配置控件并返回更新后的 wire 配置，因此探测既不会与远端会话状态漂移，也不需要发送 `session/prompt`。Qoder 只在切到具体模型后才下发 `thought_level`（`reasoning_effort`，`none`…`max`）：方言在目录探测时对没有强度的模型逐个切换，读出档位与默认值，并把默认模型的默认强度提升为目录默认；没有 `probe` 时不虚构强度。Qoder 方言会滤掉 `id === 'none'` 这一档：`qodercli 1.1.105` 会宣告它，但发给 `smodel`（`generation.reasoning.enabled = false`）会被上游直接返回 HTTP 400，切到 `low` 即正常。默认强度是 `none` 时回退为过滤后的首档，过滤后为空则整个模型和目录都不带 `efforts` / `defaultEffort`，不展示空列表。
 
 **图片与文件输入。** `initialize` 返回的 `agentCapabilities.promptCapabilities` 决定模型目录的 `inputModalities`（`listModels` 与 `resolveModel`）；`capabilities.image: true|false` 显式覆写协商结果，两者皆未声明时默认仅文本。图片按 `2048px` 长边、单图 `10 MB` 的预算规范化后以 base64 `image` 块内联发送，句柄文本（`requestImageHandleText` / `offloadedImageText`）先行；后端不支持图片时退化为 `textOnlyImageText` 占位，绝不静默丢图——后端支持图片而宿主未挂载附件服务时直接抛 `UNSUPPORTED_CONTENT`。文件以 `resource_link`（`file://` 宿主机只读路径）+ `fileHandleText` 句柄透传，拿不到宿主机路径时降级为无路径句柄；不做正文自动内联。纯图片或纯文件（无文字）消息照常触发 `session/prompt`。
 
@@ -48,6 +50,8 @@ backends:
 
 ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-permit` 可以复用命令证据。审批服务不可用时拒绝或取消。模式是给后端的协议设置，不是操作系统沙箱，无法阻止后端自行执行未上报的操作。只注册可信的程序，并在隔离 Web 实例验收。
 
+**审批决策留痕。** 外部命令不走 DSH 的 bwrap 沙箱，因此它的审批结论不会体现在工具调用记录里。`CmdPermit` / `AutoPermit` 作出放行或退回后，经 `ctx.get('acpProvider')?.recordApprovalDecision(req, decision)` 这条零包依赖的可选回调上报 `{ source, outcome, via?, category?, reason? }`（`outcome` 取 `allowed` / `deferred` / `high-risk` / `container-guard`）；本插件按 `req` 关联的会话与 `toolCallId` 写入有界截断的 `ignorable` 记录 `plugin:acp-provider/approval-decision`。它不改写只读的 `ApprovalRequest`，不进 `deriveMessages()` 与 inbox，因此不会因为留痕触发多余回合；回调缺失或抛错时审批结论不受影响。原生 `bash` 审批不经过这条通道，仍走原有 notice。
+
 **MCP 工具桥：**默认把当前 Agent 作用域的工具通过本地 HTTP 暴露给 ACP。`tools.enabled: false` 关闭桥接，`tools.allow` 限定允许列表，`tools.deny` 追加排除。`bash`、`read`、`write`、`edit`、`glob`、`grep`、`plugin_manager` 和 `spine_*` 始终排除。工具调用仅在活跃回合中执行，会话历史继续用 ACP 自身的进度与回复。后端可用 `tools.serverName` 改 MCP 名称，`tools.warnTokenThreshold` 调整 schema 体量告警（默认 `16000`）。工具结果里的 `image` / `file` 块按输入图片同一预算（长边 `2048px`、单图 `10 MB`）转成 MCP 标准 `ImageContent` 与 `ResourceLink`：图片先给 `requestImageHandleText` 句柄再给字节，`file` 有宿主机路径时产出 `resource_link`（`uri` / `name`）+ `fileHandleText`，没有路径只回句柄文本，不伪造 URI。已 offload 的图片只回占位文本、不读字节；后端未协商图片能力或宿主未挂载附件服务时降级为 text-only 占位；读图失败（损坏、超限）不吞异常，该次工具调用返回 `isError: true`。
 
 在仓库根目录运行 `pnpm --filter dsh-acp-provider test`；构建后运行 `pnpm --filter dsh-acp-provider smoke`。构建同时产出 `lib/index.js`（Host）与 `lib/client.js`（浏览器半，无 CSS）。两者的 ACP 子进程均为本地 fixture，不使用真实账号。编写或修改 adapter 测试时，涉及文件或图片的用例必须先经宿主核心的 `projectFilesToText` / `projectImagesForTextModel` 投影再喂给 adapter，避免跳过真实宿主投影链路。
@@ -57,6 +61,8 @@ ACP 审批在活跃回合内交给 DSH 原生审批，`cmd-permit` 与 `auto-per
 **工具调用卡片（浏览器半）。** 活跃回合内的 ACP `tool_call` / `tool_call_update` 经 `appendPluginRecord(agent.session, 'plugin:acp-provider/tool-call', record)` 写进会话日志：`ignorable` 插件记录，不进 `deriveMessages()`，不占模型上下文与统计，刷新与 fork 自动保留。Host 按 `toolCallId` 合并快照、丢弃无可见变化的重复心跳，`rawInput`、`output` 与每条 diff 文本按 `16 KiB` 字节上限截断并置 `truncated: true`；工具状态不再拼进 `reasoning-delta`，思考区只留模型自己的思考。
 
 浏览器半用 `@dsh-extensions/ui/host/tool-call-node` 把记录投影成宿主原版 `tool-call` 节点，由 `dsh-client-ui-tool` 的 `ToolCallTree` / `ToolRow` 渲染：`execute` 走 `bash` 行与 `TerminalBlock`，带 diff 的 `edit` 走 `DiffBlock` 与行尾 `+N -M`，`read` 保留可点击的 `file_path`，`search` 映射到 `grep`，其余（MCP、自定义、`think`、`fetch`）落通用行。这些节点不设 `groupTree`，因此自动进入 DSH 原生执行过程折叠区与顶部运行态条。`read` 不合成宿主读结果信封，展开内容仍是 ACP 原始输出。
+
+**审批标记。** 同一个 `ConversationNodeDefinition` 也匹配 `plugin:acp-provider/approval-decision`，把决策排版成一条短标记（`cmd-permit ✓ (pnpm)`、`auto-permit ✓`、`auto-permit ✎ deferred: <理由>`、`auto-permit ⚠ high-risk` / `⚠ container-guard`）追加到对应命令 `ToolRow` 的 `description` 末尾，不新增行。决策先于 `tool_call` 到达（或记录缺 `toolCallId`）时兜底一条紧凑的宿原版 `ToolResultNode` 行；同 `toolCallId` 的 `tool_call` 后来到达时按节点 id 合并，节点由兜底行原位升级为正常命令行，不会叠成两行。客户端仍然没有自定义组件、没有 CSS。
 
 浏览器半不导入 `@deepseek-ai/dsh-session` 的 `pluginRecordOf`：该包入口带 `node:path`，进不了 Vite 产物。客户端因此按同一条规则自己判 `ignorable === true` 与 `type`，再逐字段收窄 `event.data`；契约只在 `lib/client.js` 里多出这层校验，不请求任何宿主模块。
 

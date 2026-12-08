@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
-import { apply, Config } from '../src/index.js'
+import {
+  apply,
+  Config,
+  CONTAINER_RISKS,
+  EXTERNAL_SYSTEM_PROMPT,
+  SYSTEM_PROMPT,
+} from '../src/index.js'
 
 const WRAPPERS = { 'vivado-run': { description: 'Local Vivado toolchain entry' } }
 
@@ -25,7 +31,10 @@ interface Fixture {
     content?: { type: string; text?: string }[]
   }[]
   appended: unknown[]
-  llmCalls: { messages: { content: { type: string; text?: string }[] }[] }[]
+  llmCalls: {
+    system?: string
+    messages: { content: { type: string; text?: string }[] }[]
+  }[]
   answer(
     callId: string | undefined,
     toolName?: string,
@@ -908,5 +917,226 @@ describe('auto-permit answerer over ACP evidence', () => {
     expect((await fixture.answer('native')).outcome).toBe('allowed-once')
     expect(approvalEvidence).not.toHaveBeenCalled()
     expect(fixture.injected).toHaveLength(1)
+  })
+})
+
+function decisionRecorder() {
+  const decisions: unknown[] = []
+  const recordApprovalDecision = vi.fn((_request: unknown, decision: unknown) => {
+    decisions.push(decision)
+  })
+  return { recordApprovalDecision, decisions }
+}
+
+describe('external judge prompt selection', () => {
+  it('sends the external prompt and prompt version for an ACP command', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      verdicts: ['VERDICT: allow\nREASON: routine workspace test run'],
+      workspace: WORKSPACE,
+      acpProvider: {
+        approvalEvidence: () => externalCommand('pnpm -C packages/acp-provider run test'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+    })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(fixture.llmCalls[0]?.system).toBe(EXTERNAL_SYSTEM_PROMPT)
+    expect(fixture.llmCalls[0]?.messages[0]?.content[0]?.text).toContain(
+      'prompt_version: dsh-auto-permit-external-v1',
+    )
+  })
+
+  it('keeps the native prompt and version on the bash path', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      verdicts: ['VERDICT: allow'],
+      workspace: WORKSPACE,
+      acpProvider: {
+        approvalEvidence: () => externalCommand('pnpm run test'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+    })
+    directBash(fixture, 'native', { command: 'uv sync', sandbox_permissions: 'workspace-write' })
+    expect((await fixture.answer('native')).outcome).toBe('allowed-once')
+    expect(fixture.llmCalls[0]?.system).toBe(SYSTEM_PROMPT)
+    expect(fixture.llmCalls[0]?.messages[0]?.content[0]?.text).toContain(
+      'prompt_version: dsh-auto-permit-v8',
+    )
+    expect(write.recordApprovalDecision).not.toHaveBeenCalled()
+  })
+})
+
+describe('external decision reporting', () => {
+  it('reports the container guard and never calls the judge', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      acpProvider: {
+        approvalEvidence: () => externalCommand('podman run --privileged alpine true'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+      verdicts: ['VERDICT: allow'],
+    })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'rejected',
+      fellThrough: true,
+    })
+    expect(fixture.llmCalls).toEqual([])
+    expect(write.decisions).toEqual([
+      { source: 'auto-permit', outcome: 'container-guard', reason: CONTAINER_RISKS.privilege },
+    ])
+  })
+
+  it('reports high-risk shapes and never calls the judge', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      acpProvider: {
+        approvalEvidence: () => externalCommand('sudo cargo build'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+      verdicts: ['VERDICT: allow'],
+    })
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.llmCalls).toEqual([])
+    expect(write.decisions).toEqual([{ source: 'auto-permit', outcome: 'high-risk' }])
+  })
+
+  it('reports a denyShape from the mounted cmd-permit oracle', async () => {
+    const write = decisionRecorder()
+    const claim = vi.fn(() => ({ via: 'cargo' }))
+    const fixture = makeFixture(
+      { isHighRisk: () => true, claim },
+      {
+        acpProvider: {
+          approvalEvidence: () => externalCommand('cargo build'),
+          recordApprovalDecision: write.recordApprovalDecision,
+        },
+        verdicts: ['VERDICT: allow'],
+      },
+    )
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(claim).not.toHaveBeenCalled()
+    expect(fixture.llmCalls).toEqual([])
+    expect(write.decisions).toEqual([{ source: 'auto-permit', outcome: 'high-risk' }])
+  })
+
+  it('reports a deferred decision for an unbounded sandbox policy', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      acpProvider: {
+        approvalEvidence: () => externalCommand('cargo build'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+      sandboxPolicy: {
+        resolve: () => ({ mode: 'danger-full-access', workspaceRoot: WORKSPACE }),
+      },
+      verdicts: ['VERDICT: allow'],
+    })
+    expect((await fixture.answer(undefined, 'acp:agy')).fellThrough).toBe(true)
+    expect(fixture.llmCalls).toEqual([])
+    expect(write.decisions).toEqual([
+      {
+        source: 'auto-permit',
+        outcome: 'deferred',
+        reason: 'unbounded write access leaves no trusted write boundary',
+      },
+    ])
+  })
+
+  it('reports an allow claimed by cmd-permit with its via', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(
+      { isHighRisk: () => false, claim: () => ({ via: 'cargo' }) },
+      {
+        acpProvider: {
+          approvalEvidence: () => externalCommand('cargo build'),
+          recordApprovalDecision: write.recordApprovalDecision,
+        },
+      },
+    )
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(write.decisions).toEqual([{ source: 'auto-permit', outcome: 'allowed', via: 'cargo' }])
+  })
+
+  it('reports a judge allow with its reason', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      verdicts: ['VERDICT: allow\nREASON: workspace test run within authorized roots'],
+      workspace: WORKSPACE,
+      acpProvider: {
+        approvalEvidence: () => externalCommand('pnpm run test'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+    })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(write.decisions).toEqual([
+      {
+        source: 'auto-permit',
+        outcome: 'allowed',
+        reason: 'workspace test run within authorized roots',
+      },
+    ])
+  })
+
+  it('reports a judge defer with its category and reason', async () => {
+    const write = decisionRecorder()
+    const fixture = makeFixture(undefined, {
+      verdicts: ['VERDICT: defer\nREASON: unrecoverable deletion'],
+      workspace: WORKSPACE,
+      acpProvider: {
+        approvalEvidence: () => externalCommand('pnpm run test'),
+        recordApprovalDecision: write.recordApprovalDecision,
+      },
+    })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'rejected',
+      fellThrough: true,
+    })
+    expect(write.decisions).toEqual([
+      {
+        source: 'auto-permit',
+        outcome: 'deferred',
+        category: 'policy',
+        reason: 'unrecoverable deletion',
+      },
+    ])
+  })
+
+  it('ignores a provider without a decision recorder', async () => {
+    const fixture = makeFixture(
+      { isHighRisk: () => false, claim: () => ({ via: 'cargo' }) },
+      { acpProvider: { approvalEvidence: () => externalCommand('cargo build') } },
+    )
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+  })
+
+  it('keeps the decision when the recorder throws', async () => {
+    const recordApprovalDecision = vi.fn(() => {
+      throw new Error('recorder down')
+    })
+    const fixture = makeFixture(undefined, {
+      verdicts: ['VERDICT: allow\nREASON: grounded in user request'],
+      workspace: WORKSPACE,
+      acpProvider: {
+        approvalEvidence: () => externalCommand('pnpm run test'),
+        recordApprovalDecision,
+      },
+    })
+    expect(await fixture.answer(undefined, 'acp:agy')).toEqual({
+      outcome: 'allowed-once',
+      fellThrough: false,
+    })
+    expect(recordApprovalDecision).toHaveBeenCalledTimes(1)
   })
 })
