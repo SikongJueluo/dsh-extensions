@@ -40,7 +40,7 @@
 - **安全搜索根（复用 `@deepseek-ai/dsh-sandbox`，严守 `read-only` 语义）**：
   - `workspace-write`：`workspaceWritableRoots(policy)` + 固定无凭据系统只读根（`/nix/store`、`/usr`）；
   - `read-only`：`[realpath(policy.workspaceRoot)]`（校验为存在目录，不含 `additionalWritableRoots`）+ 固定无凭据系统只读根（`/nix/store`、`/usr`）；
-  - 根包含校验必须按路径段边界匹配（拒绝 `/nix/store-evil` 或 `/workspace-evil` 前缀碰撞），固定系统根若存在符号链接则同步纳入其规范化实路径；任何根校验异常（含 `SandboxInvalidRootError`）均 fail-closed 退回人工。
+  - 根包含校验必须按路径段边界匹配（拒绝 `/nix/store-evil` 或 `/workspace-evil` 前缀碰撞），固定系统根若存在符号链接则同步纳入其规范化实路径；任何根校验异常（含 `SandboxInvalidRootError`）均 fail-closed 退回人工。固定系统根在主机上缺失（ENOENT）只表示该根不授予，不视为根校验异常；根存在但无法解析仍整体 fail-closed（2026-12-09 用户确认）。
 - **敏感路径黑名单基线（字面路径与 `realpath` 双查，大小写不敏感）**：
   - **敏感目录段**：`.ssh`、`.gnupg`、`.gpg`、`.aws`、`.kube`、`.docker`、`.dsh`、`.password-store`、`.qoder`、`.gemini`；
   - **敏感根与组合路径**：`$DSH_HOME`（若非空，含字面与 `realpath`）、`~/.dsh`、`~/.config/gh`、任意路径中的连续段 `.git/config`（既拦截含 token 的 git 配置与 GitHub CLI 凭据，又不误伤普通 `config` 或 `gh` 源码文件）；
