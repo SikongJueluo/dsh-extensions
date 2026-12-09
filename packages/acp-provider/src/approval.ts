@@ -6,6 +6,7 @@ import type {
   ApprovalService,
 } from '@deepseek-ai/dsh-user-approval'
 import { appendApprovalDecision, type ApprovalTarget } from './decision-records.js'
+import { allowsSafeReadOrSearch } from './safe-read.js'
 import { isRecord } from './transport.js'
 import type { AcpDialect, ExternalCommandApprovalEvidence } from './types.js'
 import { allowsWorkspaceWriteFileEdit } from './workspace-write.js'
@@ -106,6 +107,10 @@ export async function requestPermission(
     appendApprovalDecision(target, { source: 'workspace-write', outcome: 'allowed' }, logger)
     return 'allowed-once'
   }
+  if (safeReadVerdict(toolCall, sandboxPolicy, cwd, backendCwd, logger)) {
+    appendApprovalDecision(target, { source: 'safe-read', outcome: 'allowed' }, logger)
+    return 'allowed-once'
+  }
   const req: ApprovalRequest = { agent, toolName: `acp:${name}`, reason, signal }
   if (proof) evidence.set(req, proof)
   targets.set(req, target)
@@ -131,6 +136,23 @@ function workspaceWriteVerdict(
     return allowsWorkspaceWriteFileEdit(toolCall, policy, cwd, backendCwd)
   } catch (error) {
     logger?.warn('acp-provider: workspace-write roots unusable: %s', String(error))
+    return false
+  }
+}
+
+/** Refuse when the policy or its roots cannot be resolved, as the write verdict does. */
+function safeReadVerdict(
+  toolCall: Record<string, unknown>,
+  policy: SandboxExecutionPolicy | undefined,
+  cwd: string,
+  backendCwd: string | undefined,
+  logger?: Pick<Logger, 'warn'>,
+): boolean {
+  if (policy === undefined) return false
+  try {
+    return allowsSafeReadOrSearch(toolCall, policy, cwd, backendCwd)
+  } catch (error) {
+    logger?.warn('acp-provider: safe read roots unusable: %s', String(error))
     return false
   }
 }

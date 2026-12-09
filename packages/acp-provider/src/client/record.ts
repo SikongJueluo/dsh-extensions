@@ -21,7 +21,7 @@ const KINDS = [
   'other',
 ] as const
 const STATUSES = ['pending', 'in_progress', 'completed', 'failed'] as const
-const APPROVAL_SOURCES = ['cmd-permit', 'auto-permit', 'workspace-write'] as const
+const APPROVAL_SOURCES = ['cmd-permit', 'auto-permit', 'workspace-write', 'safe-read'] as const
 const APPROVAL_OUTCOMES = ['allowed', 'deferred', 'high-risk', 'container-guard'] as const
 const APPROVAL_DETAIL_CHARS = 80
 

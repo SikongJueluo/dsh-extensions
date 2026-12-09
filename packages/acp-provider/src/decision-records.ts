@@ -9,7 +9,7 @@ const RECORD_TYPE = 'plugin:acp-provider/approval-decision'
 const MAX_COMMAND_BYTES = 320
 const MAX_LABEL_BYTES = 120
 const MAX_REASON_BYTES = 512
-const SOURCES = ['cmd-permit', 'auto-permit', 'workspace-write'] as const
+const SOURCES = ['cmd-permit', 'auto-permit', 'workspace-write', 'safe-read'] as const
 const OUTCOMES = ['allowed', 'deferred', 'high-risk', 'container-guard'] as const
 
 /**
