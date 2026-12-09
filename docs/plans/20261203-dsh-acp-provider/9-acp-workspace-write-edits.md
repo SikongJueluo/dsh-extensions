@@ -103,3 +103,29 @@
 1. 在 `packages/acp-provider/package.json` 补充 `@deepseek-ai/dsh-sandbox`（peer + dev `catalog:`），新建薄路径核对模块（复用 `workspaceWritableRoots(policy)`、并集路径提取、祖先 `realpath` 防软链逃逸与 `.git` 段拒绝）并接入 `approval.ts` / `runtime.ts`；在 `types.ts`、`decision-records.ts`、`client/record.ts` 增加 `'workspace-write'` 来源标记；在 `service.ts` 移除 `writeAccessUi: false`；补齐全部单测与 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)，跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- Met：
+  - **工作区内 `edit` / `move` 自动放行与 `session-write-access` 联动**：[packages/acp-provider/src/workspace-write.ts](../../../packages/acp-provider/src/workspace-write.ts) 复用 `@deepseek-ai/dsh-sandbox` 的 `workspaceWritableRoots(policy)`，[packages/acp-provider/src/runtime.ts](../../../packages/acp-provider/src/runtime.ts) 经 `ctx.sandboxPolicy.resolve({ session })` 透传动态授权目录，[packages/acp-provider/src/approval.ts](../../../packages/acp-provider/src/approval.ts) 命中后直接返回 `'allowed-once'` 并写入 `ignorable` 记录 `plugin:acp-provider/approval-decision`（`source: 'workspace-write', outcome: 'allowed'`），[packages/acp-provider/src/client/record.ts](../../../packages/acp-provider/src/client/record.ts) 扩展了 `'workspace-write'` 来源白名单且客户端保持零 UI / 零 CSS。
+  - **fail-closed 安全红线**：覆盖 `../` 穿越、同前缀目录碰撞、`/tmp`、文件/父目录软链逃逸、悬空软链、`missing/../link` 尾段复活、尾斜杠/双斜杠、`locations` 与 `rawInput` 并集伪造、解析前后 `.git` 段、`delete` / `read` / 空路径 / NUL / 异常结构、`move` 少于 2 个不同端点、会话 `backendCwd !== cwd`、`read-only`、缺失 `sandboxPolicy` 与 `SandboxInvalidRootError`。复核实跑 `dsh-acp-provider` **15 文件 / 201 用例**（含 [packages/acp-provider/test/workspace-write.test.mjs](../../../packages/acp-provider/test/workspace-write.test.mjs) 33 例端到端测试）与 `smoke.mjs`、`typecheck` 全绿。
+  - **开放 `session-write-access` UI 面板与单包收口**：[packages/acp-provider/src/service.ts](../../../packages/acp-provider/src/service.ts) 仅移除 `writeAccessUi: false`（保留 `preset-kit` 与 `session-write-access` 通用开关），[packages/acp-provider/package.json](../../../packages/acp-provider/package.json) 补齐 `@deepseek-ai/dsh-sandbox`（peer + dev `catalog:`），[packages/acp-provider/test/integration.test.mjs](../../../packages/acp-provider/test/integration.test.mjs) 与 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md) 同步更新；实现提交 `vsunwlnp`（`ddd02c5d`，15 文件）严格收敛在 `packages/acp-provider` + `pnpm-lock.yaml`，复核 `format` / `comments` / `lint` / `dead-code` / `client` **5/5 ok**，Boundary 零越界。
+  - **独立审查**：3 轮收敛（R1 `rework` 暴露 6 项阻塞；R2 / R3 子代理中途崩溃前又捕获 5 项深层边界问题——单端点 `move`、`missing/../link` 尾段复活、尾/双斜杠、`cwd='/'` 与 `backendCwd` 漂移；合计 10 项阻塞均修复并补齐端到端回归测试后，R3 复核 `Round 3 · change-id vsunwlnp — pass`）。
+  - **人工验收**：重建并重启 `dsh-web.service`（`2026-12-09 14:01:18 CST` 晚于 `lib/{index,client}.js` 构建时间 `02:08:06 CST`）后，3 条真机红线由用户确认通过。
+- Not met（已裁决偏差）：
+  - 契约 Automated 1 / Manual 红线 1 原预期文件类 `ToolRow` 副标题行内展示 `· workspace-write ✓`。落地时核实宿主原版文件类（`edit` / `move`）`ToolRow` 仅以 `file_path` 渲染副标题、没有 `description` 槽位，且本轮 Boundary 禁改 `packages/ui`。经用户当场裁决：保持仅落盘 `plugin:acp-provider/approval-decision` 会话留痕、不修改 `packages/ui`，[packages/acp-provider/README.md](../../../packages/acp-provider/README.md) 已如实对齐。
+- Carried：
+  - 若需在文件类 `ToolRow` 行内展示审批来源标记，需在涉及 `packages/ui` 的后续闭环单独扩展；
+  - 工作区外只读文件访问（`kind === 'read'`）仍按保守策略走人工确认，留待下一闭环评估。
+
+### Environment and harness
+
+- 讨论阶段未按工具 `kind` 逐一核实宿主原版 `ToolRow` 的渲染字段，误以为文件类卡片也有 `description` 槽位，造成上述契约内 UI 偏差；后续 `loop-discuss` 涉及宿主卡片展示位时需先按 `kind` 核对原版模型。
+- 独立审查 R2 / R3 出现子代理中途崩溃与一次长时卡顿，属运行时波动；本轮未暴露新的仓库工装或质量门禁摩擦。
+
+### Input to the next loop
+
+- Big circle：`dsh-acp-provider` 的核心体验闭环已覆盖命令审批与可见性、工作区文件写放行及 `session-write-access` 联动，剩余待评估项集中在工作区外 `read` 权限策略（以及可选的文件类 `ToolRow` 审批来源徽标）。
+- New starting point：`vsunwlnp`（Loop 9 实现）与本 Review 提交叠在 `main`（`nzruqvzr`）之上；下一圈聚焦评估 ACP 工作区外 `read` 权限方案。
