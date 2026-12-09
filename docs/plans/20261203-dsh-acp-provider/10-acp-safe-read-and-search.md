@@ -120,3 +120,27 @@
 1. 在 `packages/acp-provider` 中新建薄模块实现敏感路径黑名单与 `read` / `search` 判定逻辑并接入 `src/approval.ts`；在 `src/types.ts`、`src/decision-records.ts`、`src/client/record.ts` 补齐 `'safe-read'` 来源白名单；补齐端到端单测并更新 [packages/acp-provider/README.md](../../../packages/acp-provider/README.md)，跑通全量 `pnpm check:quality`。
 2. 独立审查：实现与自动化验收全部通过后，启动未参与编写的独立 sub-agent 对照本契约审查代码与测试；**每份审核报告首行必须标明 `Round N · change-id <id>`**；若有阻塞问题则修复并复审直至通过，最多 3 轮；超过 3 轮未收敛则立即停止并汇报，不再强改。
 3. 交接复盘：独立审查通过且人工验收红线清单交付用户确认后，主动提示进入 `loop-iterate`。
+
+## Review
+
+### Against expectations
+
+- Met：
+  - **安全只读与受限搜索放行及留痕**：[packages/acp-provider/src/safe-read.ts](../../../packages/acp-provider/src/safe-read.ts) 按目标类型分别判定——`read` 普通文件在 `read-only` / `workspace-write` 下仅查敏感黑名单，目录型 `read` 与 `search` 额外校验解析后按路径段边界落在安全搜索根内（`workspace-write` 用 `workspaceWritableRoots` + `/nix/store` + `/usr`，`read-only` 仅 `realpath(workspaceRoot)` + 系统根，排除 `additionalWritableRoots`）；[packages/acp-provider/src/approval.ts](../../../packages/acp-provider/src/approval.ts) 接入 `safeReadVerdict`（异常 fail-closed + warn），命中写入 `ignorable` 记录 `{ toolCallId, source: 'safe-read', outcome: 'allowed' }` 并返回 `'allowed-once'`。
+  - **敏感路径与逃逸红线 fail-closed**：13 个路径字段并集提取；覆盖 10 个敏感目录段、`.git/config`、`.config/gh`、`$DSH_HOME`（字面与实路径，缺失/环路整体 fail-closed）、敏感文件名与 `.env.*`（3 项模板豁免）、密钥前后缀与 8 个系统敏感路径，大小写不敏感并在原始拼写、`.`/`..` 折叠拼写与 `realpathSync.native` 上三查；软链逃逸、悬空软链、FIFO/设备、双斜杠、文件尾斜杠、NUL、空路径、异常结构、同前缀碰撞、广域搜索、`backendCwd !== cwd`、`danger-full-access`、缺失策略与异常根均 fail-closed。复核实跑 `dsh-acp-provider` **16 文件 / 220 用例**（含 [packages/acp-provider/test/safe-read.test.mjs](../../../packages/acp-provider/test/safe-read.test.mjs) 19 例经真实 `requestPermission` 桥的端到端测试）与 `smoke.mjs`、`typecheck` 全绿。
+  - **单包隔离、零 UI 客户端与文档**：实现提交 `xposzrlt`（`4dddbbfa`，7 文件，+856/-7）全部收敛在 `packages/acp-provider/`，[types.ts](../../../packages/acp-provider/src/types.ts)、[decision-records.ts](../../../packages/acp-provider/src/decision-records.ts) 与 [client/record.ts](../../../packages/acp-provider/src/client/record.ts) 补齐 `'safe-read'` 白名单且客户端保持零 UI / 零 CSS，[README.md](../../../packages/acp-provider/README.md) 已同步；契约修订 `uxknvrou`（`00886ebf`）按用户裁决补录固定系统根 `ENOENT` 规则；复核 `format` / `comments` / `lint` / `dead-code` / `client` **5/5 ok**，Boundary 零越界。
+  - **独立审查**：1 轮收敛（`Round 1 · change-id xposzrltrstv` PASS），期间捕获并修复 5 处绕过/边界问题与 2 处测试口径问题。
+  - **人工验收**：`dsh-web.service` 重启时间（`2026-12-09 20:19:51 CST`）晚于构建时间（`15:53:53 CST`），3 条真机红线由用户确认通过。
+- Not met：无。
+- Carried：无阻塞项；两处环境残余事实留档——本机缺失 `/etc/gshadow` / `/etc/sudoers.d` / `/run/secrets`，且无法造真实 `/usr-evil` / `/nix/store-evil` 路径（由同一 `contained` 实现与工作区同前缀用例保障）；文件/只读类 `ToolRow` 行内徽标按既定边界不改 `packages/ui`。
+
+### Environment and harness
+
+- 运行时 `~/.agents/skills/loop-discuss/SKILL.md` 落后于用户 `skills` 源，导致评审未按 `commit-id` 冻结层而产生重读返工（属仓库外 Nix / skills 部署项，由用户在外部配置侧更新）。
+- 契约写作时未核对 Ubuntu CI 无 `/nix/store` 与本机的差异，评审期临时补录 `uxknvrou`；后续 `loop-discuss` 遇到固定系统路径与 fail-closed 规则时应明确区分 `ENOENT`（不授予）与不可解析（整体 fail-closed）。
+- 本仓构建与质量门禁无新摩擦；不新增仅服务于单次审查的 `probe.mjs` 夹具，避免引入额外测试维护面。
+
+### Input to the next loop
+
+- Big circle：Loop 1–10 围绕 `dsh-acp-provider` 的完整体验大圈（Preset 隔离、多路复用、HTTP MCP 与多模态结果、原生命令审批与决策留痕、技能挂载与多模态输入、原版 `ToolRow` 卡片、`AcpDialect` 与 Qoder 双后端、目录缓存、流式 `file:///` 跳转与 Context 对齐、工作区文件写放行与 `session-write-access` 联动、安全只读与受限搜索放行）已全部验收收口。
+- New starting point：`main`（`nzruqvzr`）之上叠有 Loop 9–10 全部本地提交（`ywyoyuvx` → `vsunwlnp` → `rsmwlplv` → `xlwxmpum` → `xposzrlt` → `uxknvrou` → 本 Review 提交），用户确认本系列收尾，按需合并推进 `main` 即可。
