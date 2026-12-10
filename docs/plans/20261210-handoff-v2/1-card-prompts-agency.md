@@ -70,3 +70,39 @@
 4. 受限预设：`choice.ts` 加 `preset` 选择；客户端与 `command.ts` 的默认解析改成链式；`spawn.ts` 去掉创建前抛错，改为创建后复核 + 回滚；补上述用例。
 5. 独立复核：实现与自动化验收通过后，开一个未参与实现的 subagent，按本契约审代码与测试；有阻断问题就修，最多 3 轮，记录被审的 change id 并在结论落地前冻结该层。
 6. 转入 `loop-iterate` 复盘。
+
+## Review
+
+### Reviewed revision
+
+- 第 1 轮：`ysszpzyq..lnutwptu`（契约 + 四个功能层），3 个阻断——记住/恢复的 exclusive 路由仍被 `modelPolicyIssue` 挡住、宿主解析链缺目录兜底、team/goal 未进 sidecar 导致重试丢失。
+- 第 2 轮：`ysszpzyq..lqwmokpx`（加两轮修复层 `wlwvvsvk` / `lqwmokpx`），**PASS**；A/B/C 三个分工问题均判可接受。
+- 之后只追加 `mlrzynyq`（smoke 断言随英文提示词更新，仅测试文案），未再送审，由全量门禁覆盖——记为流程缺口，下一轮送审前先冻结。
+- 第 1 轮评审者上下文耗尽中断；`review` route 报 coding-plan 窗口耗尽，回退 `execute` 完成第 2 轮。
+
+### Against expectations
+
+- Met：
+  - 卡片：选模型直落强度页（`chains a model pick straight into its effort selector`）；子页「← 返回」不取消（`steps back out of a selector…`）；摘要页 X = 取消；`Dialog` 支持返回位并抑制子页关闭钮。
+  - 英文简报：`briefInstruction()` / `bootstrapPrompt()` 无 CJK 且带 matt 五要素（`test/brief.test.ts` 6 项）。
+  - 执行形态：team/goal 开关按能力检测出现，spawn 在首条 prompt 前开启（`followups: 0` 断言），缺失/失败只通知；重试经 sidecar + `agencyOn` 预填保留选择。
+  - 受限预设：`{kind:'preset'}` 语义贯通 client/wire/sidecar；spawn 不预设路由、创建后复核、失败 dispose 且错误点名会话；链式解析覆盖反向与目录兜底。
+  - 回归：host 27 项、vitest 30 项、smoke 全绿；`pnpm check:quality` 14 步全绿。
+- Not met：自动化项无。Manual 项（卡片观感、返回位是否自然）待用户重启宿主后实机确认；样本见两张 storybook 截图（`handoff-picker--summary` / `--model-picker`，light 主题）。
+- Carried（并入下一轮）：
+  - 无模型目录缓存时，受限预设的模型行只能显示「由目标预设决定」，预览不到具体模型——要 ACP 侧声明 `models.default` 才能解决。
+  - `handle.dispose()` 不删除已持久化会话，绑定失败会留一条冷会话（错误信息已点名）。
+  - `defaultChoiceIssue` 仍由卡片阻断提交，其正确性依赖宿主链完整（目录加载失败时宿主与卡片可能不同步）。
+
+### Environment and harness
+
+- `AGENTS.md`：迭代期 `--only` 集合加入 `smoke` 并写明「改提示词或用户可见文案必须带上」；新增 `pnpm shot <story>` 一行；委派段补三条——评审 prompt 钉死 revset 与文件清单、route 不可用换 `execute`、jj change id 从 `jj log` 复制。
+- `scripts/story-shot.mjs` + 根 `shot` 脚本：把 storybook 静态页截图到 `$DSH_SCRATCH`，客户端观感验收不再需要手搓 demo（浏览器异步 spawn，静态服务与浏览器同进程）。
+- `.storybook`：纳入 `packages/handoff/src/client/**/*.stories.tsx`，补 `@source`；新增 `handoff-picker--{summary,model-picker,effort-picker}` 三个 story。
+- `session-tmp` 提示词：把「`/tmp/x` 与 `$DSH_SCRATCH/x` 是同一个文件、文件工具按后者拼写」说清楚——本轮就是因为这条只写了一半，截图在 `/tmp` 下 `read_image` 读不到。
+
+### Input to the next loop
+
+- Big circle：维持「任意两会话间一键续力」不变。
+- New starting point：`/handoff` 的新会话路径、英文简报、team/goal 开关、受限预设模型解析都已落地；下一轮从「交接给已存在的会话」切入，`choice` / wire / sidecar 已留好扩展位，需要新判的是目标会话的模型与预设语义（已有会话的 route 不能由新会话参数覆盖）。
+
