@@ -6,6 +6,7 @@ export { default, Config } from './service.js'
 export type {
   Config as JjWorkspaceConfig,
   CreatedWorkspace,
+  CreateDetachedWorkspaceRequest,
   CreateWorkspaceRequest,
   JjCreatedFields,
 } from './service.js'

@@ -91,6 +91,7 @@ function makeHost({
   defaultSelection,
   sessions = [],
   promptFails = false,
+  worktreeCalls,
 } = {}) {
   const state = {
     commandDefs: new Map(),
@@ -100,6 +101,7 @@ function makeHost({
     routes: [],
     agency: [],
     prompts: [],
+    workspaces: [],
     disposed: [],
     bindModel: undefined,
     domains,
@@ -186,6 +188,34 @@ function makeHost({
       return () => {}
     },
   }
+  const worktrees =
+    worktreeCalls === undefined
+      ? undefined
+      : {
+          async status() {
+            return worktreeCalls.status
+          },
+          ...(worktreeCalls.detached === false
+            ? {}
+            : {
+                async createDetached(request) {
+                  worktreeCalls.records.push({ kind: 'detached', request })
+                  if (worktreeCalls.failDetached === true) throw new Error('jj workspace failed')
+                  return {
+                    path: '/repo/.agents/worktrees/new',
+                    vcs: 'jj',
+                    workspace: request.name ?? 'generated',
+                    bookmark: request.name ?? 'generated',
+                    baseChange: 'abc123',
+                  }
+                },
+              }),
+          async create(agent, request) {
+            worktreeCalls.records.push({ kind: 'create', request, session: String(agent.id) })
+            if (worktreeCalls.failCreate === true) throw new Error('git worktree failed')
+            return { path: '/repo/.agents/worktrees/git', vcs: 'git' }
+          },
+        }
   return {
     state,
     storages: {
@@ -196,8 +226,10 @@ function makeHost({
       agentDefaultModel,
       connection,
       webServer,
+      ...(worktrees === undefined ? {} : { worktrees }),
     },
     presets,
+    worktreeCalls,
   }
 }
 
@@ -240,6 +272,7 @@ async function boot({
   defaultSelection,
   sessions,
   promptFails = false,
+  worktreeCalls,
   withChannel = true,
   withSessionController = true,
   userQuestions,
@@ -255,6 +288,7 @@ async function boot({
     defaultSelection,
     sessions,
     promptFails,
+    worktreeCalls,
   })
   const root = new Context()
   for (const [name, value] of Object.entries(host.storages)) {
@@ -438,6 +472,7 @@ async function writeSidecar(
     team = false,
     goal = false,
     delivery,
+    workspaceCreated,
   } = {},
 ) {
   const dir = `${cwd}/.dsh/handoff`
@@ -459,6 +494,7 @@ async function writeSidecar(
         ...(team ? { team: true } : {}),
         ...(goal ? { goal: true } : {}),
         ...(delivery === undefined ? {} : { delivery }),
+        ...(workspaceCreated === undefined ? {} : { workspaceCreated }),
       },
       null,
       2,
@@ -1771,6 +1807,212 @@ test('--to resolves a delivery target by a title fragment', async () => {
     assert.match(answer.text, /Cold but running session/u)
     await completeDeliveryBrief(host, 'origin-deliver-by-title')
     assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+const JJ_BOOKMARKS = ['main', 'dev']
+
+test('the card offers workspace creation with the repository baselines', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-card')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'create through the card')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'creation pick',
+    )
+    assert.deepEqual(
+      pick.workspaceCreate.baselines.map((row) => row.from),
+      ['@-', '@', 'main', 'dev'],
+      'committed and working baselines lead, then every bookmark',
+    )
+    await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      createWorkspace: { name: 'ws-1', from: 'main' },
+    })
+    assert.equal((await pending).kind, 'success')
+    await completeBrief(host, 'origin-create-card')
+    const detached = worktreeCalls.records.find((row) => row.kind === 'detached')
+    assert.equal(detached.request.name, 'ws-1')
+    assert.equal(detached.request.from, 'main')
+    assert.equal(String(detached.request.sessionId), 'origin-create-card')
+    assert.equal(
+      worktreeCalls.records.some((row) => row.kind === 'create'),
+      false,
+      'the clean order never falls back',
+    )
+    const created = host.state.createdAgents.at(-1)
+    assert.equal(created.meta.cwd, '/repo/.agents/worktrees/new')
+    const bootstrap = await until(
+      () => host.state.followups.get(String(created.sessionId))?.at(-1),
+      3000,
+      'bootstrap prompt',
+    )
+    assert.ok(
+      bootstrap.content[0].text.includes('another workspace'),
+      'the successor knows it is elsewhere',
+    )
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a stock Git host falls back to creating the workspace from the fresh session', async () => {
+  const presets = makePresets()
+  const worktreeCalls = {
+    status: { kind: 'git' },
+    detached: false,
+    records: [],
+  }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-git')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'create on git')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'git creation pick',
+    )
+    assert.deepEqual(
+      pick.workspaceCreate.baselines.map((row) => row.from),
+      [undefined],
+      'a git host only promises HEAD',
+    )
+    await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      createWorkspace: {},
+    })
+    assert.equal((await pending).kind, 'success')
+    const { briefPath } = await completeBrief(host, 'origin-create-git')
+    const created = host.state.createdAgents.at(-1)
+    const call = worktreeCalls.records.find((row) => row.kind === 'create')
+    assert.equal(call.session, String(created.sessionId), 'the fresh session creates it')
+    assert.equal(created.meta.cwd, origin.cwd, 'the session starts in the origin workspace')
+    const recorded = await until(
+      async () => {
+        let row
+        try {
+          row = await metaFor(briefPath)
+        } catch (error) {
+          if (error instanceof SyntaxError) return undefined
+          throw error
+        }
+        return row.workspaceCreated === undefined ? undefined : row
+      },
+      3000,
+      'workspace record',
+    )
+    assert.equal(recorded.workspaceCreated.path, '/repo/.agents/worktrees/git')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a failed detached creation leaves no session and keeps the record retryable', async () => {
+  const presets = makePresets()
+  const worktreeCalls = {
+    status: { kind: 'jj', bookmarks: JJ_BOOKMARKS },
+    records: [],
+    failDetached: true,
+  }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-fail')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'create that fails')
+    await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      createWorkspace: {},
+    })
+    assert.equal((await pending).kind, 'success')
+    const briefMsg = await until(
+      () => host.state.followups.get('origin-create-fail')?.[0],
+      3000,
+      'briefing followup',
+    )
+    const briefPath = briefMsg.content[0].text.match(/\S+handoff\.md/u)?.[0]
+    await writeFile(briefPath, `# Goal\nfail\n${COMPLETE}\n`, 'utf8')
+    const notice = await until(
+      () => {
+        const messages = host.state.followups.get('origin-create-fail') ?? []
+        const joined = messages.map((message) => message.content[0].text).join('\n')
+        return joined.includes('新建工作区失败') ? joined : undefined
+      },
+      3000,
+      'creation failure notice',
+    )
+    assert.ok(notice.length > 0)
+    assert.equal(host.state.createdAgents.length, 0, 'no session was made')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a retried creation reuses the workspace a previous attempt recorded', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-retry')
+    await writeSidecar(origin.cwd, {
+      task: 'reuse the workspace',
+      originSession: 'origin-create-retry',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      workspaceCreated: { path: '/repo/.agents/worktrees/old', name: 'old', vcs: 'jj' },
+    })
+    const answer = await handoff(host, origin.agent, '')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const created = await until(() => host.state.createdAgents.at(-1), 3000, 'reused spawn')
+    assert.equal(created.meta.cwd, '/repo/.agents/worktrees/old')
+    assert.equal(worktreeCalls.records.length, 0, 'nothing was created twice')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('--workspace new carries the requested name and baseline', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-cli')
+    const answer = await handoff(
+      host,
+      origin.agent,
+      '--workspace new --new-name ws-cli --base @ cli creation',
+    )
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    await completeBrief(host, 'origin-create-cli')
+    const detached = worktreeCalls.records.find((row) => row.kind === 'detached')
+    assert.equal(detached.request.name, 'ws-cli')
+    assert.equal(detached.request.from, '@')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('an unknown baseline fails fast and names the choices', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-base-bad')
+    const answer = await handoff(host, origin.agent, '--workspace new --base nope task')
+    assert.equal(answer.kind, 'error', JSON.stringify(answer))
+    assert.match(answer.text, /不在可选基线里/u)
+    assert.match(answer.text, /main/u)
+    assert.equal(host.state.createdAgents.length, 0)
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }

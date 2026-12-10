@@ -130,6 +130,17 @@ export type CreatedWorkspace =
 /** A creation request that also says which entry point started it. */
 export type CreateWorkspaceRequest = CreateWorktreeRequest & { origin?: JjTaskOrigin }
 
+/**
+ * Create a jj workspace for a live Session without switching its directory.
+ * `sessionId` only decides the repository and the sandbox policy; a non-jj repository has no Git fallback here.
+ */
+export interface CreateDetachedWorkspaceRequest {
+  readonly sessionId: string
+  readonly name?: string
+  readonly from?: string
+  readonly origin?: JjTaskOrigin
+}
+
 /** The jj-workspace provider: one `worktrees` service with a Git delegate on an isolated realm. */
 export default class JjWorktreeService extends Service {
   static inject = [
@@ -193,6 +204,56 @@ export default class JjWorktreeService extends Service {
       return await operation
     } finally {
       this.pending.delete(operation)
+    }
+  }
+
+  /** Create one jj workspace for a session WITHOUT switching any session directory. */
+  async createDetached(
+    request: CreateDetachedWorkspaceRequest,
+    signal?: AbortSignal,
+    onPhase?: (phase: CreateWorktreePhase) => void,
+  ): Promise<CreatedWorkspace> {
+    const session = this.ctx.sessions.get(SessionId(request.sessionId))
+    if (session === undefined) throw new Error(`no live session ${request.sessionId}`)
+    const directory = this.ctx.workingDirectory.get(session)
+    const operationSignal =
+      signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
+    const root = await findVcsRoot(directory, this.probe(operationSignal), operationSignal)
+    if (root === undefined || !root.jj) {
+      throw new Error(
+        'detached jj workspace creation needs a jj repository; the stock Git runtime cannot create one without switching the session',
+      )
+    }
+    const policy = this.ctx.sandboxPolicy.resolve({ session })
+    const host = this.hostFor(policy)
+    const name = request.name ?? generatedWorktreeName(this.config.namePrefix, session.id)
+    const created = await createJjWorkspace(host, {
+      cwd: directory,
+      name,
+      ...(request.from === undefined ? {} : { from: request.from }),
+      poolDirectory: this.config.workspaceDirectory,
+      signal: operationSignal,
+      ...(onPhase === undefined ? {} : { onPhase }),
+    })
+    const record = jjTaskRecord(created, session.id, request.origin ?? 'ui')
+    try {
+      await this.appendRecord(created, record, policy, operationSignal)
+    } catch (error) {
+      throw new Error(
+        `jj workspace ${created.workspace} and bookmark ${created.bookmark} were created at ${created.path}, but their task record could not be written. ${messageOf(error)}`,
+        { cause: error },
+      )
+    }
+    return {
+      path: created.path,
+      branch: created.bookmark,
+      baseCommit: created.baseCommit,
+      repositoryRoot: created.repositoryRoot,
+      vcs: 'jj',
+      workspace: created.workspace,
+      bookmark: created.bookmark,
+      baseChange: created.baseChange,
+      changeId: created.changeId,
     }
   }
 

@@ -10,6 +10,15 @@ import type { HandoffChannel } from './channel.js'
 import type { PreferenceStore } from './preferences.js'
 import type { HandoffTarget } from './workspace.js'
 
+/** The workspace a creation-mode handoff already made, so a retry reuses it instead of making another. */
+export interface WorkspaceCreated {
+  readonly path: string
+  readonly name?: string
+  readonly bookmark?: string
+  readonly baseChange?: string
+  readonly vcs?: 'git' | 'jj'
+}
+
 /** The existing session this handoff is delivered to, plus the idempotency key it reuses on retry. */
 export interface DeliveryPick {
   readonly sessionId: string
@@ -33,6 +42,8 @@ export interface PendingHandoff {
   readonly goal: boolean
   readonly review?: { readonly maxRounds: number }
   readonly delivery?: DeliveryPick
+  readonly createWorkspace?: { readonly name?: string; readonly from?: string }
+  readonly workspaceCreated?: WorkspaceCreated
   readonly startedAt: number
   stop: () => void
 }

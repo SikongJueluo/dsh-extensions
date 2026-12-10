@@ -9,7 +9,7 @@ import { testHandles } from './index'
 
 const Picker = testHandles.Picker
 type PickerProps = React.ComponentProps<typeof Picker>
-type View = 'summary' | 'model' | 'effort' | 'delivery' | 'delivery-picker'
+type View = 'summary' | 'model' | 'effort' | 'delivery' | 'delivery-picker' | 'new-workspace'
 
 const CATALOG = {
   groups: [
@@ -75,6 +75,15 @@ const REQUEST: PickerProps['request'] = {
   origin: { id: 'origin', title: 'dsh-extensions', path: '~/Projects/dsh-extensions' },
   workspaces: [],
   pickWorkspace: false,
+  workspaceCreate: {
+    git: false,
+    baselines: [
+      { label: '最近已提交层（@-）', from: '@-' },
+      { label: '当前工作副本（@，含未提交）', from: '@' },
+      { label: 'main', from: 'main' },
+      { label: 'feat/handoff-v3', from: 'feat/handoff-v3' },
+    ],
+  },
   delivery: {
     sessions: [
       {
@@ -126,6 +135,19 @@ function PickerView({ view }: { view: View }) {
   useEffect(() => {
     if (view === 'summary') return undefined
     const timer = window.setTimeout(() => {
+      if (view === 'new-workspace') {
+        const change = [...document.querySelectorAll('button')].filter((button) =>
+          labelOf(button).includes('更改'),
+        )[2]
+        change?.click()
+        window.setTimeout(() => {
+          const create = [...document.querySelectorAll('button')].find((button) =>
+            labelOf(button).includes('新建工作区'),
+          )
+          create?.click()
+        }, 120)
+        return
+      }
       if (view === 'delivery' || view === 'delivery-picker') {
         const mode = document.querySelector('[aria-label="切换交接目标"]')
         if (mode instanceof HTMLElement) mode.click()
@@ -174,3 +196,4 @@ export const ModelPicker: Story = { render: () => <PickerView view="model" /> }
 export const EffortPicker: Story = { render: () => <PickerView view="effort" /> }
 export const Delivery: Story = { render: () => <PickerView view="delivery" /> }
 export const DeliveryPicker: Story = { render: () => <PickerView view="delivery-picker" /> }
+export const NewWorkspace: Story = { render: () => <PickerView view="new-workspace" /> }

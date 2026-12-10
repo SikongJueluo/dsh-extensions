@@ -85,8 +85,32 @@ export interface GoalsShim {
   ): unknown
 }
 
+/** Minimal `ctx.worktrees` surface (stock Git runtime or dsh-jj-workspace). `createDetached` is the jj-only entry that creates without switching a session. */
+export interface WorktreesShim {
+  create?(
+    agent: Agent,
+    request: { readonly name?: string; readonly from?: string },
+    signal?: AbortSignal,
+  ): Promise<{ readonly path: string; readonly vcs?: 'git' | 'jj' }>
+  createDetached?(
+    request: { readonly sessionId: string; readonly name?: string; readonly from?: string },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly path: string
+    readonly vcs?: 'git' | 'jj'
+    readonly workspace?: string
+    readonly bookmark?: string
+    readonly baseChange?: string
+  }>
+  status?(sessionId: string): Promise<{
+    readonly kind: 'jj' | 'git' | 'none'
+    readonly bookmarks?: readonly string[]
+  }>
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
+    worktrees?: WorktreesShim
     agentPresets?: AgentPresetsShim
     agentDefaultModel?: AgentDefaultModelShim
     presetKit?: PresetKitShim

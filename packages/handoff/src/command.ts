@@ -11,6 +11,11 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deliverHandoff, spawnHandoff } from './spawn.js'
 import { resolveDeliveryTarget, snapshotDeliverySessions, type DeliveryRoster } from './delivery.js'
+import {
+  baselineFor,
+  snapshotWorkspaceCreate,
+  type WorkspaceCreateOffer,
+} from './workspace-create.js'
 import { debugQuietly, errorTag } from './diagnostics.js'
 import { COMMAND_NAME, COMPLETE_MARKER, DEFAULT_BRIEF_DIR, PACKAGE_NAME } from './identity.js'
 import { briefInstruction, continueInstruction, startHandoffWatch, timestampSlug } from './brief.js'
@@ -50,6 +55,8 @@ const WORKSPACE_FLAG = '--workspace'
 const RETRY_FLAG = '--retry'
 const REVIEW_FLAG = '--review'
 const DELIVERY_FLAG = '--to'
+const NEW_NAME_FLAG = '--new-name'
+const BASE_FLAG = '--base'
 const REVIEW_ROUNDS_FLAG = '--review-rounds'
 const DEFAULT_REVIEW_ROUNDS = 5
 
@@ -229,6 +236,7 @@ type AskOutcome =
       review?: ReviewPick
       team?: boolean
       goal?: boolean
+      createWorkspace?: { readonly name?: string; readonly from?: string }
       confirmedModel: boolean
     }
   | { kind: 'cancel'; reason?: string }
@@ -582,6 +590,7 @@ interface ResolveChoiceInput {
   readonly reviewWire?: ReviewWire
   readonly agencyOn?: { readonly team?: boolean; readonly goal?: boolean }
   readonly delivery?: DeliveryRoster
+  readonly workspaceCreate?: WorkspaceCreateOffer
   readonly fixedRoute?: RouteSummary
   readonly fixedWorkspace?: WorkspaceWire
 }
@@ -601,6 +610,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     reviewWire,
     agencyOn,
     delivery,
+    workspaceCreate,
     fixedRoute,
     fixedWorkspace,
   } = input
@@ -688,6 +698,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(agency === undefined ? {} : { agency }),
         ...(agencyOn === undefined ? {} : { agencyOn }),
         ...(delivery === undefined ? {} : { delivery }),
+        ...(workspaceCreate === undefined ? {} : { workspaceCreate }),
       },
       rt.pickTimeoutMs,
     )
@@ -709,6 +720,9 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(outcome.review === undefined ? {} : { review: outcome.review }),
         team: outcome.team,
         goal: outcome.goal,
+        ...(outcome.createWorkspace === undefined
+          ? {}
+          : { createWorkspace: outcome.createWorkspace }),
         confirmedModel: true,
       }
     }
@@ -924,11 +938,14 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
     handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
       const agent = invocation.agent
       let task = invocation.rawInput.trim()
-      const usage = `Usage: /handoff [${DELIVERY_FLAG} <session id|title>] [${MODEL_FLAG} provider/model] [${WORKSPACE_FLAG} <title|path>] [${RETRY_FLAG}] [${REVIEW_FLAG}] [${REVIEW_ROUNDS_FLAG} <n>] <task description>`
+      const usage = `Usage: /handoff [${DELIVERY_FLAG} <session id|title>] [${MODEL_FLAG} provider/model] [${WORKSPACE_FLAG} <title|path|new>] [${NEW_NAME_FLAG} <name>] [${BASE_FLAG} <@-|@|bookmark>] [${RETRY_FLAG}] [${REVIEW_FLAG}] [${REVIEW_ROUNDS_FLAG} <n>] <task description>`
 
       let flagChoice: ModelChoice | undefined
       let flagWorkspaceSpec: string | undefined
       let deliverySpec: string | undefined
+      let workspaceSpec: string | undefined
+      let newNameSpec: string | undefined
+      let baseSpec: string | undefined
       let retryFlag = false
       let reviewFlag = false
       let reviewRoundsFlag: number | undefined
@@ -973,6 +990,24 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           task = space === -1 ? '' : rest.slice(space + 1).trim()
           continue
         }
+        if (task.startsWith(`${NEW_NAME_FLAG} `)) {
+          const rest = task.slice(NEW_NAME_FLAG.length + 1).trim()
+          const space = rest.indexOf(' ')
+          const spec = space === -1 ? rest : rest.slice(0, space)
+          if (spec.length === 0) return fail(usage)
+          newNameSpec = spec
+          task = space === -1 ? '' : rest.slice(space + 1).trim()
+          continue
+        }
+        if (task.startsWith(`${BASE_FLAG} `)) {
+          const rest = task.slice(BASE_FLAG.length + 1).trim()
+          const space = rest.indexOf(' ')
+          const spec = space === -1 ? rest : rest.slice(0, space)
+          if (spec.length === 0) return fail(usage)
+          baseSpec = spec
+          task = space === -1 ? '' : rest.slice(space + 1).trim()
+          continue
+        }
         const flag = task.startsWith(`${MODEL_FLAG} `)
           ? MODEL_FLAG
           : task.startsWith(`${WORKSPACE_FLAG} `)
@@ -997,6 +1032,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           flagChoice = { kind: 'model', provider: route.provider, model: route.model }
         } else if (spec.length === 0) {
           return fail(usage)
+        } else if (spec === 'new') {
+          workspaceSpec = 'new'
         } else {
           flagWorkspaceSpec = spec
         }
@@ -1027,6 +1064,9 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         if ('error' in resolved) return fail(resolved.error)
         flagTarget = resolved.target
       }
+      if ((newNameSpec !== undefined || baseSpec !== undefined) && workspaceSpec !== 'new') {
+        return fail(`${NEW_NAME_FLAG} / ${BASE_FLAG} 只用于 ${WORKSPACE_FLAG} new。`)
+      }
 
       if (
         deliverySpec !== undefined &&
@@ -1038,7 +1078,20 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       }
 
       const roster = await snapshotRoster(ctx, cwd)
-      const needWorkspace = flagTarget === undefined && roster.others.some((row) => !row.missing)
+      const workspaceCreate = await snapshotWorkspaceCreate(ctx, key)
+      if (workspaceSpec === 'new' && workspaceCreate === undefined)
+        return fail('当前组合没有可用的工作区创建能力（worktrees 服务缺失或该目录不是仓库）。')
+      if (baseSpec !== undefined && baselineFor(workspaceCreate, baseSpec) === undefined)
+        return fail(
+          `${BASE_FLAG} "${baseSpec}" 不在可选基线里：${
+            workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
+            '(无)'
+          }`,
+        )
+      const needWorkspace =
+        flagTarget === undefined &&
+        (roster.others.some((row) => !row.missing) ||
+          (workspaceCreate !== undefined && workspaceSpec !== 'new'))
       const deliveryRoster = await snapshotDeliverySessions(ctx, key)
       let deliveryTarget:
         | { sessionId: string; title?: string; cwd?: string; requestId?: string }
@@ -1220,6 +1273,13 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       let preset: PresetChoice
       let target: HandoffTarget
       let dialogReview: ReviewPick | undefined
+      let createPick: { name?: string; from?: string } | undefined =
+        workspaceSpec === 'new'
+          ? {
+              ...(newNameSpec === undefined ? {} : { name: newNameSpec }),
+              ...(baseSpec === undefined ? {} : { from: baseSpec }),
+            }
+          : undefined
       let teamOn = recovered?.meta.team === true
       let goalOn = recovered?.meta.goal === true
       let confirmedModel = false
@@ -1227,16 +1287,19 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       const reviewOpen = reviewWire !== undefined && reviewWire.fixed !== true
       if (
         flagChoice !== undefined &&
-        (flagTarget !== undefined || !needWorkspace) &&
+        (flagTarget !== undefined || createPick !== undefined || !needWorkspace) &&
         !reviewOpen &&
         defaults.presetIssue === undefined
       ) {
         choice = flagChoice
         target = flagTarget ?? targetForOrigin(roster)
         preset = defaultPreset
-      } else if (flagChoice !== undefined && flagTarget !== undefined) {
+      } else if (
+        flagChoice !== undefined &&
+        (flagTarget !== undefined || createPick !== undefined)
+      ) {
         choice = flagChoice
-        target = flagTarget
+        target = flagTarget ?? targetForOrigin(roster)
         preset = defaultPreset
         const presetAsk = defaults.presetIssue !== undefined
         if (
@@ -1282,6 +1345,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ...(reviewWire === undefined ? {} : { reviewWire }),
           ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
           ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
+          ...(workspaceCreate === undefined ? {} : { workspaceCreate }),
           fixedRoute,
           fixedWorkspace,
         })
@@ -1323,8 +1387,12 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         dialogReview = outcome.review
         if (outcome.team !== undefined) teamOn = outcome.team
         if (outcome.goal !== undefined) goalOn = outcome.goal
+        if (outcome.createWorkspace !== undefined) createPick = outcome.createWorkspace
         confirmedModel = outcome.confirmedModel
-        const resolved = flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace))
+        const resolved =
+          createPick !== undefined
+            ? targetForOrigin(roster)
+            : (flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace)))
         if ('error' in resolved) return fail(resolved.error)
         target = resolved
       } else if (previous !== undefined) {
@@ -1413,6 +1481,10 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           rememberModel,
           team: teamOn,
           goal: goalOn,
+          ...(createPick === undefined ? {} : { createWorkspace: createPick }),
+          ...(recovered?.meta.workspaceCreated === undefined
+            ? {}
+            : { workspaceCreated: recovered.meta.workspaceCreated }),
           ...(review === undefined ? {} : { review }),
           startedAt: Date.now(),
           stop: () => {},
@@ -1449,20 +1521,16 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         )
       }
 
+      const crossHint =
+        createPick !== undefined
+          ? { title: createPick.name ?? '新建工作区' }
+          : crossWorkspace
+            ? { title: target.title }
+            : undefined
       const instruction =
         existingBrief === undefined
-          ? briefInstruction(
-              briefPath,
-              taskText,
-              rt.maxBriefChars,
-              crossWorkspace ? { title: target.title } : undefined,
-            )
-          : continueInstruction(
-              briefPath,
-              taskText,
-              rt.maxBriefChars,
-              crossWorkspace ? { title: target.title } : undefined,
-            )
+          ? briefInstruction(briefPath, taskText, rt.maxBriefChars, crossHint)
+          : continueInstruction(briefPath, taskText, rt.maxBriefChars, crossHint)
       const notOriginNote = notOrigin
         ? `[handoff] 本次为重试，原会话是 ${originSession}；你并非原会话，无法从你的历史确认的内容不要臆造，写进 Open questions。\n`
         : ''
@@ -1491,6 +1559,10 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         rememberModel,
         team: teamOn,
         goal: goalOn,
+        ...(createPick === undefined ? {} : { createWorkspace: createPick }),
+        ...(recovered?.meta.workspaceCreated === undefined
+          ? {}
+          : { workspaceCreated: recovered.meta.workspaceCreated }),
         ...(review === undefined ? {} : { review }),
         startedAt: Date.now(),
         stop: () => {},

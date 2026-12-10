@@ -18,7 +18,8 @@ import { bootstrapPrompt, deliveryPrompt } from './prompt.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
 import type { ModelChoice } from './choice.js'
 import type { PresetKitShim } from './shims.js'
-import { markSpawned, metaPathFor, writeReviewBound } from './meta.js'
+import { markSpawned, metaPathFor, writeReviewBound, writeWorkspaceCreated } from './meta.js'
+import { canCreateDetached } from './workspace-create.js'
 import { targetBriefDir } from './workspace.js'
 import { defaultRoute, sessionRoute, toAgentOptions } from './selection.js'
 import { mountedPreset } from './presets.js'
@@ -145,15 +146,16 @@ async function attachToWorkspace(
   rt: HandoffRuntime,
   pending: PendingHandoff,
   sessionId: SessionId,
+  path: string,
 ): Promise<void> {
   const registry = rt.ctx.get('workspaceRegistry')
   if (registry === undefined) return
   try {
     let workspace: Awaited<ReturnType<typeof registry.resolveByPath>> = undefined
-    if (pending.target.workspaceId !== undefined) {
+    if (pending.target.workspaceId !== undefined && path === pending.target.path) {
       workspace = registry.get(WorkspaceId(pending.target.workspaceId))
     } else {
-      workspace = await registry.resolveByPath(pending.target.path)
+      workspace = await registry.resolveByPath(path)
     }
     if (workspace === undefined) return
     await workspace.attachSession(sessionId)
@@ -181,22 +183,23 @@ async function preflightTarget(rt: HandoffRuntime, pending: PendingHandoff): Pro
 /** Copy the full brief into the target workspace (host-side write, so no sandbox applies) so the successor always has a readable local copy - the origin side may be a per-branch workspace directory that gets cleaned up. Failures degrade to referencing the origin file, which stays readable. */
 async function copyBriefToTarget(
   rt: HandoffRuntime,
-  pending: PendingHandoff,
+  path: string,
+  title: string,
+  briefName: string,
   full: string,
 ): Promise<string | undefined> {
-  if (!pending.crossWorkspace) return undefined
-  const dir = targetBriefDir(rt.config.dir, pending.target)
-  const path = `${dir}/${basename(pending.briefPath)}`
+  const dir = targetBriefDir(rt.config.dir, { path, title })
+  const copy = `${dir}/${basename(briefName)}`
   try {
     await mkdir(dir, { recursive: true })
-    await writeFile(path, `${full}\n`, 'utf8')
-    return path
+    await writeFile(copy, `${full}\n`, 'utf8')
+    return copy
   } catch (error) {
     rt.ctx
       .logger(PACKAGE_NAME)
       .warn('cross-workspace brief copy failed; referencing the origin file', {
         error: String(error),
-        path,
+        path: copy,
       })
     return undefined
   }
@@ -369,6 +372,56 @@ export async function deliverHandoff(
   return delivery.sessionId
 }
 
+/** What a creation round produced, in the shape both the sidecar and the spawn flow need. */
+interface CreatedWorkspaceState {
+  readonly path: string
+  readonly name?: string
+  readonly bookmark?: string
+  readonly baseChange?: string
+  readonly vcs?: 'git' | 'jj'
+}
+
+/** Create the workspace before any session exists (jj only); throws with the partial artifacts named. */
+async function createDetachedWorkspace(
+  ctx: Context,
+  source: PendingHandoff,
+  request: { name?: string; from?: string },
+): Promise<CreatedWorkspaceState> {
+  const worktrees = ctx.get('worktrees')
+  if (worktrees?.createDetached === undefined) throw new Error('no detached workspace entry point')
+  const created = await worktrees.createDetached({
+    sessionId: String(source.agent.id),
+    ...(request.name === undefined ? {} : { name: request.name }),
+    ...(request.from === undefined ? {} : { from: request.from }),
+  })
+  return {
+    path: created.path,
+    ...(created.workspace === undefined ? {} : { name: created.workspace }),
+    ...(created.bookmark === undefined ? {} : { bookmark: created.bookmark }),
+    ...(created.baseChange === undefined ? {} : { baseChange: created.baseChange }),
+    ...(created.vcs === undefined ? {} : { vcs: created.vcs }),
+  }
+}
+
+/** Create the workspace from the fresh session (stock Git runtime); throws after the session exists. */
+async function createWorkspaceFromSession(
+  ctx: Context,
+  agent: Agent,
+  request: { name?: string; from?: string },
+): Promise<CreatedWorkspaceState> {
+  const worktrees = ctx.get('worktrees')
+  if (worktrees?.create === undefined) throw new Error('no workspace creation entry point')
+  const created = await worktrees.create(agent, {
+    ...(request.name === undefined ? {} : { name: request.name }),
+    ...(request.from === undefined ? {} : { from: request.from }),
+  })
+  return {
+    path: created.path,
+    ...(created.vcs === undefined ? {} : { vcs: created.vcs }),
+    ...(request.name === undefined ? {} : { name: request.name }),
+  }
+}
+
 /**
  * Create the fresh session and hand it the brief as its first turn.
  * @returns the new session id.
@@ -379,15 +432,19 @@ export async function spawnHandoff(
   rawBrief: string,
 ): Promise<SessionId> {
   const { ctx } = rt
-  await preflightTarget(rt, pending)
-  const stripped = rawBrief.split(COMPLETE_MARKER)[0] ?? rawBrief
-  const full = stripped.trimEnd()
-  const copiedPath = await copyBriefToTarget(rt, pending, full)
-  const briefRef = copiedPath ?? pending.briefPath
-  const brief =
-    full.length <= rt.maxBriefChars
-      ? full
-      : `${full.slice(0, rt.maxBriefChars)}\n\n[handoff] 简报超长，已截断至 ${rt.maxBriefChars} 字符；完整内容见 ${briefRef}`
+  const creation = pending.createWorkspace
+  const needsCreation = creation !== undefined && pending.workspaceCreated === undefined
+  if (!needsCreation) await preflightTarget(rt, pending)
+
+  let created: CreatedWorkspaceState | undefined = pending.workspaceCreated
+  if (needsCreation && creation !== undefined && canCreateDetached(ctx)) {
+    try {
+      created = await createDetachedWorkspace(ctx, pending, creation)
+    } catch (error) {
+      throw new Error(`新建工作区失败：${String(error)}`, { cause: error })
+    }
+    await writeWorkspaceCreated(metaPathFor(pending.briefPath), created, ctx.logger(PACKAGE_NAME))
+  }
 
   const sessionId = mintSessionId()
   const preset = await mountedPreset(ctx, pending.agent, pending.preset)
@@ -401,11 +458,38 @@ export async function spawnHandoff(
     sessionId,
     ...(agentOptions !== undefined ? { agentOptions } : {}),
     meta: {
-      cwd: pending.target.path,
+      cwd: created?.path ?? pending.target.path,
       ...(preset.id !== undefined ? { agentPreset: preset.id } : {}),
     },
     ...(preset.setup !== undefined ? { setup: preset.setup } : {}),
   })
+
+  if (needsCreation && created === undefined && creation !== undefined) {
+    try {
+      created = await createWorkspaceFromSession(ctx, handle.agent, creation)
+    } catch (error) {
+      await handle.dispose()
+      throw new Error(`新建工作区失败：${String(error)}（会话 ${sessionId} 已停止）`, {
+        cause: error,
+      })
+    }
+    await writeWorkspaceCreated(metaPathFor(pending.briefPath), created, ctx.logger(PACKAGE_NAME))
+  }
+
+  const targetPath = created?.path ?? pending.target.path
+  const targetTitle = created?.name ?? pending.target.title
+  const stripped = rawBrief.split(COMPLETE_MARKER)[0] ?? rawBrief
+  const full = stripped.trimEnd()
+  const copiedPath =
+    created === undefined && !pending.crossWorkspace
+      ? undefined
+      : await copyBriefToTarget(rt, targetPath, targetTitle, basename(pending.briefPath), full)
+  const briefRef = copiedPath ?? pending.briefPath
+  const brief =
+    full.length <= rt.maxBriefChars
+      ? full
+      : `${full.slice(0, rt.maxBriefChars)}\n\n[handoff] 简报超长，已截断至 ${rt.maxBriefChars} 字符；完整内容见 ${briefRef}`
+
   const boundIssue = boundRouteIssue(presetKit, preset.id, restricted, handle.agent)
   if (boundIssue !== undefined) {
     await handle.dispose()
@@ -413,14 +497,19 @@ export async function spawnHandoff(
   }
   await markSpawned(metaPathFor(pending.briefPath))
   await rememberModel(rt, pending)
-  await attachToWorkspace(rt, pending, sessionId)
+  await attachToWorkspace(rt, pending, sessionId, targetPath)
   const review = await bindReview(rt, pending, sessionId)
 
   await openAgency(rt, pending, handle.agent)
 
+  const promptPending =
+    created === undefined
+      ? pending
+      : { ...pending, crossWorkspace: true, target: { path: targetPath, title: targetTitle } }
+
   handle.agent.followup(
     createUserMessage({
-      content: [{ type: 'text', text: bootstrapPrompt(pending, brief, review) }],
+      content: [{ type: 'text', text: bootstrapPrompt(promptPending, brief, review) }],
       source: { kind: 'user' },
     }),
   )
@@ -441,7 +530,8 @@ export async function spawnHandoff(
     session: String(sessionId),
     briefPath: pending.briefPath,
     ...(copiedPath === undefined ? {} : { briefCopy: copiedPath }),
-    target: pending.target.path,
+    target: targetPath,
+    ...(created?.name === undefined ? {} : { workspace: created.name }),
     preset: preset.id ?? '(none)',
   })
   return sessionId

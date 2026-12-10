@@ -655,6 +655,82 @@ describe('confirmation card', () => {
     expect(textOf(container)).toContain('先选一个要投递的会话')
   })
 
+  const CREATION_OFFER = {
+    git: false,
+    baselines: [
+      { label: '最近已提交层（@-）', from: '@-' },
+      { label: '当前工作副本（@，含未提交）', from: '@' },
+      { label: 'main', from: 'main' },
+      { label: 'dev', from: 'dev' },
+    ],
+  }
+
+  it('offers a new workspace with the repository baselines', async () => {
+    const ops = operations()
+    await renderPicker(
+      ops,
+      request({ pickWorkspace: true, workspaceCreate: CREATION_OFFER, workspaces: [] }),
+    )
+    await act(async () => {
+      buttons()
+        .filter((button) => button.textContent.includes('更改'))[2]
+        .click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('新建工作区')
+    await act(async () => {
+      buttonWith('新建工作区').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('最近已提交层')
+    expect(textOf(container)).toContain('main')
+    const name = container.querySelector('input[aria-label="新工作区名字"]')
+    expect(name).not.toBeNull()
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    await act(async () => {
+      setValue.call(name, 'ws-7')
+      name.dispatchEvent(new Event('input', { bubbles: true }))
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('main').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('创建并使用该工作区').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('ws-7 · main')
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith(
+      'req-1',
+      expect.objectContaining({
+        createWorkspace: { name: 'ws-7', from: 'main' },
+        workspace: 'origin',
+      }),
+    )
+  })
+
+  it('keeps the creation entry hidden without a worktree service', async () => {
+    await renderPicker(
+      operations(),
+      request({
+        pickWorkspace: true,
+        workspaces: [{ id: 'ws-x', title: 'Other', path: '/repo/other', missing: false }],
+      }),
+    )
+    await act(async () => {
+      buttons()
+        .filter((button) => button.textContent.includes('更改'))[2]
+        .click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('新建工作区')
+  })
+
   it('submits the selected target preset with the target policy default model', async () => {
     const ops = operations({
       groups: [

@@ -2,7 +2,9 @@ import { execFile, execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Config, default as JjWorktreeService } from '../src/index.js'
 import {
   createJjWorkspace,
   findVcsRoot,
@@ -351,6 +353,157 @@ describe('validateWorkspaceName', () => {
       'a.lock',
     ]) {
       expect(validateWorkspaceName(name), name).toBeTypeOf('string')
+    }
+  })
+})
+
+interface DetachedRun {
+  readonly cwd: string
+  readonly argv: readonly string[]
+}
+
+/** The service, the subprocess calls it made, and the directory switches it must not make. */
+interface DetachedHarness {
+  readonly service: JjWorktreeService
+  readonly runs: DetachedRun[]
+  readonly switched: string[]
+  readonly phases: string[]
+}
+
+const DETACHED_ERROR =
+  'detached jj workspace creation needs a jj repository; the stock Git runtime cannot create one without switching the session'
+
+/** Boot the provider on stub host services where jj is a scripted subprocess instead of a binary. */
+function detachedHarness(repo: string, vcs: 'jj' | 'git' | 'none'): DetachedHarness {
+  const runs: DetachedRun[] = []
+  const switched: string[] = []
+  const phases: string[] = []
+  const stdoutFor = (argv: readonly string[]): string => {
+    if (argv[0] !== 'jj') return ''
+    const flags = new Set(['--no-pager', '--color=never', '--ignore-working-copy'])
+    const args = argv.slice(1).filter((arg) => !flags.has(arg))
+    const valueOf = (flag: string) => args[args.indexOf(flag) + 1]
+    if (args[0] === 'root') return `${repo}\n`
+    if (args[0] === 'workspace' && args[1] === 'list') {
+      return valueOf('-T')?.includes('name ++') === true ? `${repo}\tdefault\n` : `${repo}\n`
+    }
+    if (args[0] === 'bookmark' && args[1] === 'list') return 'base-bm\t\ttrue\tfalse\tbasechange\n'
+    if (args[0] === 'log') {
+      if (valueOf('-T')?.includes('commit_id') === true) return 'basecommit\n'
+      return valueOf('-r') === '@' ? 'newchange\n' : 'basechange\n'
+    }
+    return ''
+  }
+  const session = { id: 'session-1', header: { id: 'session-1', cwd: repo } }
+  const ctx = new Context()
+  ctx.provide('workingDirectory', {
+    get: () => repo,
+    set: async (_agent: unknown, path: string) => {
+      switched.push(path)
+      return path
+    },
+  } as never)
+  ctx.provide('fs', {
+    lstat: async (path: string) => {
+      if (vcs === 'jj' && path === join(repo, '.jj')) return { type: 'directory' }
+      if (vcs === 'git' && path === join(repo, '.git')) return { type: 'file' }
+      return undefined
+    },
+  } as never)
+  ctx.provide('subprocess', {
+    resolveExecutable: async (command: string) => command,
+    spawn: (spec: { readonly argv: readonly string[]; readonly cwd: string }) => {
+      runs.push({ cwd: spec.cwd, argv: spec.argv })
+      const text = stdoutFor(spec.argv)
+      return {
+        done: Promise.resolve({ exitCode: 0, signal: null }),
+        collected: {
+          stdout: { readFrom: () => ({ text, lossy: false }) },
+          stderr: { readFrom: () => ({ text: '', lossy: false }) },
+        },
+        terminate: () => undefined,
+        waitForExit: async () => undefined,
+      }
+    },
+  } as never)
+  ctx.provide('sandbox', { confine: async (argv: readonly string[]) => ({ argv }) } as never)
+  ctx.provide('sandboxPolicy', {
+    resolve: () => ({ mode: 'danger-full-access', workspaceRoot: repo }),
+  } as never)
+  ctx.provide('sessions', {
+    get: (id: string) => (id === session.id ? session : undefined),
+  } as never)
+  const service = new JjWorktreeService(ctx, Config({ statusChannel: false }))
+  return { service, runs, switched, phases }
+}
+
+describe('createDetached', () => {
+  it('creates a workspace from the requested base without switching the session', async () => {
+    const harness = detachedHarness(fixture.repo, 'jj')
+    const destination = join(fixture.repo, '.agents/workspaces/detached-task')
+    const created = await harness.service.createDetached(
+      { sessionId: 'session-1', name: 'detached-task', from: 'base-bm' },
+      undefined,
+      (phase) => {
+        harness.phases.push(phase)
+      },
+    )
+
+    expect(created).toStrictEqual({
+      path: destination,
+      branch: 'detached-task',
+      baseCommit: 'basecommit',
+      repositoryRoot: fixture.repo,
+      vcs: 'jj',
+      workspace: 'detached-task',
+      bookmark: 'detached-task',
+      baseChange: 'basechange',
+      changeId: 'newchange',
+    })
+    expect(harness.phases).toEqual(['prepare', 'checkout'])
+    expect(harness.switched).toEqual([])
+    expect(
+      harness.runs.some((entry) => entry.argv.includes('log') && entry.argv.includes('base-bm')),
+    ).toBe(true)
+    expect(
+      harness.runs.find(
+        (entry) =>
+          entry.argv[0] === 'jj' && entry.argv.includes('workspace') && entry.argv.includes('add'),
+      )?.argv,
+    ).toStrictEqual([
+      'jj',
+      '--no-pager',
+      '--color=never',
+      'workspace',
+      'add',
+      '--name',
+      'detached-task',
+      '-r',
+      'basechange',
+      '--',
+      destination,
+    ])
+    expect(
+      harness.runs.some(
+        (entry) =>
+          entry.argv[0] === 'node' &&
+          entry.argv.includes(taskRecordPath(fixture.repo, '.agents/workspaces')),
+      ),
+    ).toBe(true)
+  })
+
+  it('rejects an unknown session and a non-jj repository with explicit errors', async () => {
+    const jj = detachedHarness(fixture.repo, 'jj')
+    await expect(jj.service.createDetached({ sessionId: 'missing' })).rejects.toThrow(
+      'no live session missing',
+    )
+
+    for (const vcs of ['git', 'none'] as const) {
+      const harness = detachedHarness(fixture.repo, vcs)
+      await expect(harness.service.createDetached({ sessionId: 'session-1' })).rejects.toThrow(
+        DETACHED_ERROR,
+      )
+      expect(harness.runs).toEqual([])
     }
   })
 })

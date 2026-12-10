@@ -28,6 +28,7 @@ export interface HandoffMeta {
   readonly team?: boolean
   readonly goal?: boolean
   readonly delivery?: HandoffDeliveryMeta
+  readonly workspaceCreated?: WorkspaceCreatedMeta
   readonly review?: HandoffReviewMeta
 }
 
@@ -36,6 +37,15 @@ export interface HandoffDeliveryMeta {
   readonly sessionId: string
   readonly title?: string
   readonly requestId: string
+}
+
+/** The workspace a creation-mode handoff already made: retry reuses this path. */
+export interface WorkspaceCreatedMeta {
+  readonly path: string
+  readonly name?: string
+  readonly bookmark?: string
+  readonly baseChange?: string
+  readonly vcs?: 'git' | 'jj'
 }
 
 /** Review-loop facts persisted beside the handoff record. */
@@ -90,6 +100,29 @@ function coerceReview(value: unknown): HandoffReviewMeta | undefined {
   }
 }
 
+/** Narrow the created-workspace section of an untrusted record. */
+function coerceWorkspaceCreated(value: unknown): WorkspaceCreatedMeta | undefined {
+  if (!isRecord(value)) return undefined
+  const record = value
+  if (typeof record.path !== 'string' || record.path.length === 0) return undefined
+  for (const key of ['name', 'bookmark', 'baseChange'] as const) {
+    if (record[key] !== undefined && typeof record[key] !== 'string') return undefined
+  }
+  const vcs = record.vcs
+  if (vcs !== undefined && vcs !== 'git' && vcs !== 'jj') return undefined
+  return {
+    path: record.path,
+    ...(record.name === undefined || typeof record.name !== 'string' ? {} : { name: record.name }),
+    ...(record.bookmark === undefined || typeof record.bookmark !== 'string'
+      ? {}
+      : { bookmark: record.bookmark }),
+    ...(record.baseChange === undefined || typeof record.baseChange !== 'string'
+      ? {}
+      : { baseChange: record.baseChange }),
+    ...(vcs === undefined ? {} : { vcs }),
+  }
+}
+
 /** Narrow the delivery section of an untrusted record. */
 function coerceDelivery(value: unknown): HandoffDeliveryMeta | undefined {
   if (!isRecord(value)) return undefined
@@ -131,6 +164,8 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
   const goal = record.goal
   if (team !== undefined && typeof team !== 'boolean') return undefined
   if (goal !== undefined && typeof goal !== 'boolean') return undefined
+  const workspaceCreated = coerceWorkspaceCreated(record.workspaceCreated)
+  if (record.workspaceCreated !== undefined && workspaceCreated === undefined) return undefined
   const delivery = coerceDelivery(record.delivery)
   if (record.delivery !== undefined && delivery === undefined) return undefined
   const review = record.review === undefined ? undefined : coerceReview(record.review)
@@ -151,6 +186,7 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
     ...(team === undefined ? {} : { team }),
     ...(goal === undefined ? {} : { goal }),
     ...(delivery === undefined ? {} : { delivery }),
+    ...(workspaceCreated === undefined ? {} : { workspaceCreated }),
     ...(review === undefined ? {} : { review }),
   }
 }
@@ -208,6 +244,30 @@ export async function markSpawned(metaPath: string): Promise<boolean> {
     return true
   } catch {
     return false
+  }
+}
+
+/** Record the workspace a creation-mode handoff made, so a retry reuses it. Never throws. */
+export async function writeWorkspaceCreated(
+  metaPath: string,
+  created: WorkspaceCreatedMeta,
+  logger?: Pick<Logger, 'warn'>,
+): Promise<void> {
+  try {
+    const meta = coerceMeta(JSON.parse(await readFile(metaPath, 'utf8')))
+    if (meta === undefined) return
+    await writeFile(
+      metaPath,
+      `${JSON.stringify({ ...meta, workspaceCreated: created }, null, 2)}\n`,
+      'utf8',
+    )
+  } catch (error) {
+    warnQuietly(
+      logger,
+      'handoff workspace creation not recorded in %s (%s)',
+      metaPath,
+      errorTag(error),
+    )
   }
 }
 

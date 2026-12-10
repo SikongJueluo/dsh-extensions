@@ -82,6 +82,7 @@ export interface ChoiceRequestWire {
     readonly goal?: boolean
   }
   readonly delivery?: DeliveryRequestWire
+  readonly workspaceCreate?: WorkspaceCreateRequestWire
   readonly agencyOn?: {
     readonly team?: boolean
     readonly goal?: boolean
@@ -97,6 +98,18 @@ export interface DeliverySessionWire {
   readonly live: boolean
   readonly blank: boolean
   readonly cwd?: string
+}
+
+/** One baseline the card may offer when creating a workspace. */
+export interface WorkspaceBaselineWire {
+  readonly label: string
+  readonly from?: string
+}
+
+/** The new-workspace option on the wire; its presence is what makes the entry offerable. */
+export interface WorkspaceCreateRequestWire {
+  readonly baselines: readonly WorkspaceBaselineWire[]
+  readonly git: boolean
 }
 
 /** The delivery roster on the wire; its presence is what makes the mode switch offerable. */
@@ -124,6 +137,7 @@ export type ChoiceOutcome =
       team: boolean
       goal: boolean
       delivery?: { readonly sessionId: string }
+      createWorkspace?: { readonly name?: string; readonly from?: string }
     }
   | { kind: 'cancel' }
 
@@ -191,6 +205,7 @@ function parseChoice(
       team: boolean
       goal: boolean
       delivery?: { sessionId: string }
+      createWorkspace?: { name?: string; from?: string }
     }
   | undefined {
   if (!isRecord(value)) return undefined
@@ -211,6 +226,19 @@ function parseChoice(
   }
   const raw = record.workspace
   if (raw !== undefined && (typeof raw !== 'string' || raw.length === 0)) return undefined
+  let createWorkspace: { name?: string; from?: string } | undefined
+  if (record.createWorkspace !== undefined) {
+    if (!isRecord(record.createWorkspace)) return undefined
+    const picked = record.createWorkspace
+    const name = picked.name
+    const from = picked.from
+    if (name !== undefined && (typeof name !== 'string' || name.length === 0)) return undefined
+    if (from !== undefined && (typeof from !== 'string' || from.length === 0)) return undefined
+    createWorkspace = {
+      ...(name === undefined ? {} : { name }),
+      ...(from === undefined ? {} : { from }),
+    }
+  }
   const review =
     record.review === undefined || defaultReviewRounds === undefined
       ? undefined
@@ -222,6 +250,7 @@ function parseChoice(
     workspace: raw ?? 'origin',
     ...(preset === undefined ? {} : { preset }),
     ...(review === undefined ? {} : { review }),
+    ...(createWorkspace === undefined ? {} : { createWorkspace }),
     team: record.team === true,
     goal: record.goal === true,
   }
@@ -272,6 +301,9 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
             ...(entry.agency === undefined ? {} : { agency: entry.agency }),
             ...(entry.agencyOn === undefined ? {} : { agencyOn: entry.agencyOn }),
             ...(entry.delivery === undefined ? {} : { delivery: entry.delivery }),
+            ...(entry.workspaceCreate === undefined
+              ? {}
+              : { workspaceCreate: entry.workspaceCreate }),
           })
         }
         return { requests }
@@ -296,6 +328,9 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
           team: parsed.team,
           goal: parsed.goal,
           ...(parsed.delivery === undefined ? {} : { delivery: parsed.delivery }),
+          ...(parsed.createWorkspace === undefined
+            ? {}
+            : { createWorkspace: parsed.createWorkspace }),
         })
         return settled ? { ok: true } : { ok: false, message: 'request is no longer pending' }
       }
