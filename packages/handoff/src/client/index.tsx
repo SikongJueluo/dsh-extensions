@@ -20,6 +20,8 @@ const POLL_MS = 1500
 
 const INHERIT_LABEL = '继承当前会话'
 const PRESET_MODEL_LABEL = '由目标预设决定'
+const MODE_NEW_LABEL = '新建会话'
+const MODE_SESSION_LABEL = '投递已有会话'
 const DEFAULT_LABEL = '全局默认'
 const ORIGIN_LABEL = '原工作区'
 const CURRENT_BADGE = '当前'
@@ -63,6 +65,17 @@ interface RouteWire {
   provider: string
   model: string
   reasoningEffort?: string
+}
+
+/** One existing session the card may deliver the brief to. */
+interface SessionWire {
+  id: string
+  title?: string
+  updatedAt: number
+  running: boolean
+  live: boolean
+  blank: boolean
+  cwd?: string
 }
 
 interface WorkspaceWire {
@@ -119,6 +132,7 @@ interface ChoiceRequestWire {
   review?: { defaultRounds: number; enabled?: boolean; fixed?: boolean }
   agency?: { team?: boolean; goal?: boolean }
   agencyOn?: { team?: boolean; goal?: boolean }
+  delivery?: { sessions: SessionWire[] }
 }
 
 interface RpcResult {
@@ -276,7 +290,7 @@ function FieldRow({ label, value, badge, changeable, busy, onOpen }: FieldRowPro
   )
 }
 
-type Section = 'model' | 'effort' | 'preset' | 'workspace'
+type Section = 'model' | 'effort' | 'preset' | 'workspace' | 'session'
 
 function isCurrentModel(
   effectiveChoice: ModelChoice,
@@ -308,6 +322,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [choice, setChoice] = useState<ModelChoice | null>(null)
   const [presetPick, setPresetPick] = useState<PresetChoice | null>(null)
   const [wsPick, setWsPick] = useState<string | null>(null)
+  const [mode, setMode] = useState<'new' | 'session'>('new')
+  const [sessionPick, setSessionPick] = useState<string | null>(null)
   const [agency, setAgency] = useState({
     team: request.agencyOn?.team === true,
     goal: request.agencyOn?.goal === true,
@@ -544,6 +560,31 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** Send the final verdict to the host: model choice, preset, workspace, review. */
   function finalize() {
     if (busy) return
+    if (mode === 'session') {
+      if (sessionPick === null) {
+        setError('先选一个要投递的会话')
+        return
+      }
+      setBusy(true)
+      operations
+        .choose(request.id, { mode: 'session', sessionId: sessionPick })
+        .then((result) => {
+          if (result.ok) {
+            onSettled()
+            return undefined
+          }
+          setBusy(false)
+          setError(
+            result.message !== undefined && result.message !== '' ? result.message : '选择提交失败',
+          )
+          return undefined
+        })
+        .catch((err: unknown) => {
+          setBusy(false)
+          setError(errorMessage(err))
+        })
+      return
+    }
     if (issueText !== null) {
       setError(issueText)
       return
@@ -705,48 +746,137 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     )
   }
 
+  const modeRow =
+    request.delivery === undefined ? null : (
+      <div className="dshx:flex dshx:min-h-11 dshx:items-center dshx:gap-2.5 dshx:px-2 dshx:py-1.5">
+        <span className={FIELD_LABEL_CLASS}>目标</span>
+        <span className="dshx:flex dshx:flex-1 dshx:flex-wrap dshx:gap-1.5">
+          <Button
+            variant={mode === 'new' ? 'default' : 'secondary'}
+            disabled={busy}
+            onClick={() => setMode('new')}
+          >
+            {MODE_NEW_LABEL}
+          </Button>
+          <Button
+            variant={mode === 'session' ? 'default' : 'secondary'}
+            disabled={busy}
+            onClick={() => setMode('session')}
+          >
+            {MODE_SESSION_LABEL}
+          </Button>
+        </span>
+      </div>
+    )
+
+  /** The picked delivery target, named for the summary row. */
+  function sessionValue(): string {
+    const sessions = request.delivery?.sessions ?? []
+    const picked = sessions.find((session) => session.id === sessionPick)
+    if (picked === undefined) return '未选择'
+    return `${picked.title ?? '(无标题会话)'}（${picked.id}）`
+  }
+
+  function sessionBody() {
+    const sessions = request.delivery?.sessions ?? []
+    const needle = query.trim().toLowerCase()
+    const filtered = sessions.filter((session) => {
+      if (needle.length === 0) return true
+      return `${session.title ?? ''} ${session.id} ${session.cwd ?? ''}`
+        .toLowerCase()
+        .includes(needle)
+    })
+    return (
+      <div className="dshx:flex dshx:flex-col">
+        {searchBox('搜索会话标题 / 路径…')}
+        {sessions.length === 0 ? (
+          <div className={EMPTY_CLASS}>
+            没有可投递的会话：其它会话要么是 subagent，要么还没建立。
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className={EMPTY_CLASS}>没有匹配的会话</div>
+        ) : (
+          filtered.map((session) => {
+            const tail = (session.cwd ?? '').split('/').filter(Boolean).slice(-2).join('/')
+            const marks = [
+              session.running ? '运行中' : undefined,
+              session.blank ? '空白' : undefined,
+              session.live ? undefined : '冷会话',
+            ].filter(Boolean)
+            return (
+              <Entry
+                key={`s:${session.id}`}
+                label={session.title ?? '(无标题会话)'}
+                description={[tail, session.id, ...marks].filter(Boolean).join(' · ')}
+                badge={sessionPick === session.id ? CURRENT_BADGE : undefined}
+                busy={busy}
+                onPick={() => {
+                  setSessionPick(session.id)
+                  setSection(null)
+                }}
+              />
+            )
+          })
+        )}
+      </div>
+    )
+  }
+
   function summaryBody() {
     return (
       <div className="dshx:divide-y dshx:divide-border">
-        <FieldRow
-          label="模型"
-          value={modelValue}
-          badge={modelFixed ? FLAG_BADGE : undefined}
-          changeable={!modelFixed}
-          busy={busy}
-          onOpen={() => openSection('model')}
-        />
-        {hasEfforts ? (
+        {modeRow}
+        {mode === 'session' ? (
           <FieldRow
-            label="思考强度"
-            value={effortValue}
-            changeable={!modelFixed}
-            busy={busy}
-            onOpen={() => openSection('effort')}
-          />
-        ) : null}
-        {presetValue !== null ? (
-          <FieldRow
-            label="Preset"
-            value={presetValue}
+            label="会话"
+            value={sessionValue()}
             changeable
             busy={busy}
-            onOpen={() => openSection('preset')}
+            onOpen={() => openSection('session')}
           />
-        ) : null}
-        {showWorkspace ? (
-          <FieldRow
-            label="工作区"
-            value={wsValue}
-            badge={fixedWorkspace ? FLAG_BADGE : undefined}
-            changeable={wsChangeable}
-            busy={busy}
-            onOpen={() => openSection('workspace')}
-          />
-        ) : null}
-        {reviewRow}
-        {agencyRow('team', 'Agent team', '新会话启用 Team 模式')}
-        {agencyRow('goal', 'Goal', '按任务创建并激活 goal')}
+        ) : (
+          <>
+            <FieldRow
+              label="模型"
+              value={modelValue}
+              badge={modelFixed ? FLAG_BADGE : undefined}
+              changeable={!modelFixed}
+              busy={busy}
+              onOpen={() => openSection('model')}
+            />
+            {hasEfforts ? (
+              <FieldRow
+                label="思考强度"
+                value={effortValue}
+                changeable={!modelFixed}
+                busy={busy}
+                onOpen={() => openSection('effort')}
+              />
+            ) : null}
+            {presetValue !== null ? (
+              <FieldRow
+                label="Preset"
+                value={presetValue}
+                changeable
+                busy={busy}
+                onOpen={() => openSection('preset')}
+              />
+            ) : null}
+            {showWorkspace ? (
+              <FieldRow
+                label="工作区"
+                value={wsValue}
+                badge={fixedWorkspace ? FLAG_BADGE : undefined}
+                changeable={wsChangeable}
+                busy={busy}
+                onOpen={() => openSection('workspace')}
+              />
+            ) : null}
+            {reviewRow}
+            {agencyRow('team', 'Agent team', '新会话启用 Team 模式')}
+            {agencyRow('goal', 'Goal', '按任务创建并激活 goal')}
+          </>
+        )}
       </div>
     )
   }
@@ -1056,7 +1186,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   }
 
   let body
-  if (section === 'model') body = modelBody()
+  if (section === 'session') body = sessionBody()
+  else if (section === 'model') body = modelBody()
   else if (section === 'effort') body = effortBody()
   else if (section === 'preset') body = presetBody()
   else if (section === 'workspace') body = workspaceBody()
@@ -1071,9 +1202,12 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           ? '新会话使用哪个预设？'
           : section === 'workspace'
             ? '新会话开在哪个工作区？'
-            : '交接任务'
+            : section === 'session'
+              ? '投递到哪个会话？'
+              : '交接任务'
 
-  const statusLine = [issueText, error].filter(Boolean).join('；') || null
+  const statusLine =
+    mode === 'session' ? (error ?? null) : [issueText, error].filter(Boolean).join('；') || null
 
   /** The dialog can dismiss itself (outside press, Escape): a nested view only steps back, and only the root view cancels the handoff. */
   function handleDialogClose(): void {

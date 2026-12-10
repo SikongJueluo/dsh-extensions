@@ -10,9 +10,11 @@ import type {} from '@deepseek-ai/dsh-session-title'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { WorkspaceId } from '@deepseek-ai/dsh-workspace'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { debugQuietly, errorTag, warnQuietly } from './diagnostics.js'
 import { COMPLETE_MARKER, PACKAGE_NAME } from './identity.js'
-import { bootstrapPrompt } from './prompt.js'
+import { bootstrapPrompt, deliveryPrompt } from './prompt.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
 import type { ModelChoice } from './choice.js'
 import type { PresetKitShim } from './shims.js'
@@ -322,6 +324,49 @@ async function openAgency(
       }
     }
   }
+}
+
+/**
+ * Hand the brief to an existing session: queue it as one user message, then tell the origin.
+ * @returns the target session id.
+ */
+export async function deliverHandoff(
+  rt: HandoffRuntime,
+  pending: PendingHandoff,
+  rawBrief: string,
+): Promise<string> {
+  const delivery = pending.delivery
+  if (delivery === undefined) throw new Error('delivery target was not recorded')
+  const controller = rt.ctx.get('sessionController')
+  if (controller === undefined) throw new Error('宿主没有 session-controller，无法投递到已有会话')
+  const stripped = rawBrief.split(COMPLETE_MARKER)[0] ?? rawBrief
+  const full = stripped.trimEnd()
+  const brief =
+    full.length <= rt.maxBriefChars
+      ? full
+      : `${full.slice(0, rt.maxBriefChars)}\n\n[handoff] 简报超长，已截断至 ${rt.maxBriefChars} 字符；完整内容见 ${pending.briefPath}`
+  await controller.prompt(
+    {
+      sessionId: SessionId(delivery.sessionId),
+      requestId: brandString<SessionRequestId>(delivery.requestId),
+      mode: 'queue',
+      content: [{ type: 'text', text: deliveryPrompt(pending, brief) }],
+    },
+    new AbortController().signal,
+  )
+  await markSpawned(metaPathFor(pending.briefPath))
+  notifyOrigin(
+    rt,
+    pending,
+    `[handoff] 已交接给 ${delivery.title ?? '(无标题会话)'}（${delivery.sessionId}），简报：${pending.briefPath}。`,
+  )
+  rt.ctx.logger(PACKAGE_NAME).info('handoff delivered to an existing session', {
+    origin: String(pending.agent.id),
+    session: delivery.sessionId,
+    briefPath: pending.briefPath,
+    requestId: delivery.requestId,
+  })
+  return delivery.sessionId
 }
 
 /**

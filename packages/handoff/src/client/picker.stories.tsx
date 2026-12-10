@@ -9,7 +9,7 @@ import { testHandles } from './index'
 
 const Picker = testHandles.Picker
 type PickerProps = React.ComponentProps<typeof Picker>
-type View = 'summary' | 'model' | 'effort'
+type View = 'summary' | 'model' | 'effort' | 'delivery'
 
 const CATALOG = {
   groups: [
@@ -75,6 +75,37 @@ const REQUEST: PickerProps['request'] = {
   origin: { id: 'origin', title: 'dsh-extensions', path: '~/Projects/dsh-extensions' },
   workspaces: [],
   pickWorkspace: false,
+  delivery: {
+    sessions: [
+      {
+        id: 'a1b2c3d4',
+        title: 'handoff 交接卡片重做',
+        updatedAt: 3,
+        running: false,
+        live: true,
+        blank: false,
+        cwd: '~/Projects/dsh-extensions',
+      },
+      {
+        id: 'e5f6a7b8',
+        title: 'acp-provider 登录排查',
+        updatedAt: 2,
+        running: true,
+        live: false,
+        blank: false,
+        cwd: '~/Projects/acp-provider',
+      },
+      {
+        id: 'c9d0e1f2',
+        title: '会话标题生成',
+        updatedAt: 1,
+        running: false,
+        live: true,
+        blank: true,
+        cwd: '~/Projects/dsh-extensions',
+      },
+    ],
+  },
 }
 
 function labelOf(button: Element): string {
@@ -86,6 +117,13 @@ function PickerView({ view }: { view: View }) {
   useEffect(() => {
     if (view === 'summary') return undefined
     const timer = window.setTimeout(() => {
+      if (view === 'delivery') {
+        const mode = [...document.querySelectorAll('button')].find((button) =>
+          labelOf(button).includes('投递已有会话'),
+        )
+        mode?.click()
+        return
+      }
       const pick = [...document.querySelectorAll('button')].find((button) =>
         labelOf(button).includes('更改'),
       )
@@ -119,3 +157,4 @@ type Story = StoryObj
 export const Summary: Story = { render: () => <PickerView view="summary" /> }
 export const ModelPicker: Story = { render: () => <PickerView view="model" /> }
 export const EffortPicker: Story = { render: () => <PickerView view="effort" /> }
+export const Delivery: Story = { render: () => <PickerView view="delivery" /> }

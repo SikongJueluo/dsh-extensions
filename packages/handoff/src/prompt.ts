@@ -14,6 +14,23 @@ function reviewBootstrapSection(runId: string, maxRounds: number): string {
   ].join('\n')
 }
 
+/** The message handed to an EXISTING session: same brief, but the history stays in force. */
+export function deliveryPrompt(pending: PendingHandoff, brief: string): string {
+  const crossNote = pending.crossWorkspace
+    ? ` This session runs in another workspace (${pending.cwd}): the paths the brief names from there are references only, and the current workspace wins where the two disagree.`
+    : ''
+  return [
+    `[handoff] This session received a handoff brief from ${pending.originLabel ?? String(pending.agent.id)} (brief file ${pending.briefPath}).${crossNote} Your existing history stays in force: the brief is self-contained, and the current workspace and the latest state win where the two disagree.`,
+    "Treat the brief's Written at line as the boundary: every claim was true then but state may have moved on, so verify before acting on it. Load the skills named under Suggested skills. Do not duplicate artifacts the brief already references, and never print secrets it redacted.",
+    '',
+    '---',
+    brief,
+    '---',
+    '',
+    'Start on the Task now: follow Next steps, and ask the user only about gaps the brief does not cover and you cannot verify.',
+  ].join('\n')
+}
+
 /** The first prompt of the fresh session: the brief plus bootstrap guidance. */
 export function bootstrapPrompt(
   pending: PendingHandoff,

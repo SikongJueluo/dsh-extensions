@@ -7,7 +7,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { debugQuietly, errorTag, warnQuietly } from './diagnostics.js'
 import { COMPLETE_MARKER, PACKAGE_NAME } from './identity.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
-import { spawnHandoff } from './spawn.js'
+import { deliverHandoff, spawnHandoff } from './spawn.js'
 
 /** Two-digit zero-padded form of one timestamp field. */
 function pad(n: number): string {
@@ -143,9 +143,10 @@ export function startHandoffWatch(rt: HandoffRuntime, pending: PendingHandoff): 
         if (!text.includes(COMPLETE_MARKER)) return
         finish()
         try {
-          await spawnHandoff(rt, pending, text)
+          if (pending.delivery === undefined) await spawnHandoff(rt, pending, text)
+          else await deliverHandoff(rt, pending, text)
         } catch (error) {
-          reportFailure(rt, pending, `new session failed: ${String(error)}`)
+          reportFailure(rt, pending, `handoff dispatch failed: ${String(error)}`)
         }
       } catch (error) {
         debugQuietly(

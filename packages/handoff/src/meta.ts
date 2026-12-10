@@ -27,7 +27,15 @@ export interface HandoffMeta {
   readonly spawnedAt?: number
   readonly team?: boolean
   readonly goal?: boolean
+  readonly delivery?: HandoffDeliveryMeta
   readonly review?: HandoffReviewMeta
+}
+
+/** Delivery-mode facts: which session received the brief, and the idempotency key it was sent with. */
+export interface HandoffDeliveryMeta {
+  readonly sessionId: string
+  readonly title?: string
+  readonly requestId: string
 }
 
 /** Review-loop facts persisted beside the handoff record. */
@@ -82,6 +90,20 @@ function coerceReview(value: unknown): HandoffReviewMeta | undefined {
   }
 }
 
+/** Narrow the delivery section of an untrusted record. */
+function coerceDelivery(value: unknown): HandoffDeliveryMeta | undefined {
+  if (!isRecord(value)) return undefined
+  const record = value
+  if (typeof record.sessionId !== 'string' || record.sessionId.length === 0) return undefined
+  if (typeof record.requestId !== 'string' || record.requestId.length === 0) return undefined
+  if (record.title !== undefined && typeof record.title !== 'string') return undefined
+  return {
+    sessionId: record.sessionId,
+    requestId: record.requestId,
+    ...(record.title === undefined ? {} : { title: record.title }),
+  }
+}
+
 /** Narrow one untrusted JSON document into a record; corrupt files read as absent. */
 function coerceMeta(value: unknown): HandoffMeta | undefined {
   if (!isRecord(value)) return undefined
@@ -109,6 +131,8 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
   const goal = record.goal
   if (team !== undefined && typeof team !== 'boolean') return undefined
   if (goal !== undefined && typeof goal !== 'boolean') return undefined
+  const delivery = coerceDelivery(record.delivery)
+  if (record.delivery !== undefined && delivery === undefined) return undefined
   const review = record.review === undefined ? undefined : coerceReview(record.review)
   if (record.review !== undefined && review === undefined) return undefined
   return {
@@ -126,6 +150,7 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
     ...(spawnedAt === undefined ? {} : { spawnedAt }),
     ...(team === undefined ? {} : { team }),
     ...(goal === undefined ? {} : { goal }),
+    ...(delivery === undefined ? {} : { delivery }),
     ...(review === undefined ? {} : { review }),
   }
 }

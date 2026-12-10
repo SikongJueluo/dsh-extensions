@@ -3,12 +3,14 @@
  * @module dsh-handoff/command
  */
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition, CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-user-questions'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { spawnHandoff } from './spawn.js'
+import { deliverHandoff, spawnHandoff } from './spawn.js'
+import { resolveDeliveryTarget, snapshotDeliverySessions, type DeliveryRoster } from './delivery.js'
 import { debugQuietly, errorTag } from './diagnostics.js'
 import { COMMAND_NAME, COMPLETE_MARKER, DEFAULT_BRIEF_DIR, PACKAGE_NAME } from './identity.js'
 import { briefInstruction, continueInstruction, startHandoffWatch, timestampSlug } from './brief.js'
@@ -47,6 +49,7 @@ const MODEL_FLAG = '--model'
 const WORKSPACE_FLAG = '--workspace'
 const RETRY_FLAG = '--retry'
 const REVIEW_FLAG = '--review'
+const DELIVERY_FLAG = '--to'
 const REVIEW_ROUNDS_FLAG = '--review-rounds'
 const DEFAULT_REVIEW_ROUNDS = 5
 
@@ -219,7 +222,8 @@ function agencyOffer(ctx: Context): { team?: boolean; goal?: boolean } | undefin
 type AskOutcome =
   | {
       kind: 'choice'
-      choice: ModelChoice
+      choice?: ModelChoice
+      delivery?: { readonly sessionId: string }
       workspace: WorkspacePick
       preset?: PresetChoice
       review?: ReviewPick
@@ -577,6 +581,7 @@ interface ResolveChoiceInput {
   readonly previous?: PreviousDefaults
   readonly reviewWire?: ReviewWire
   readonly agencyOn?: { readonly team?: boolean; readonly goal?: boolean }
+  readonly delivery?: DeliveryRoster
   readonly fixedRoute?: RouteSummary
   readonly fixedWorkspace?: WorkspaceWire
 }
@@ -595,6 +600,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     previous,
     reviewWire,
     agencyOn,
+    delivery,
     fixedRoute,
     fixedWorkspace,
   } = input
@@ -681,14 +687,23 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(reviewWire === undefined ? {} : { review: reviewWire }),
         ...(agency === undefined ? {} : { agency }),
         ...(agencyOn === undefined ? {} : { agencyOn }),
+        ...(delivery === undefined ? {} : { delivery }),
       },
       rt.pickTimeoutMs,
     )
     if (outcome !== undefined) {
       if (outcome.kind === 'cancel') return { kind: 'cancel' }
+      if (outcome.delivery !== undefined) {
+        return {
+          kind: 'choice',
+          delivery: outcome.delivery,
+          workspace: 'origin',
+          confirmedModel: false,
+        }
+      }
       return {
         kind: 'choice',
-        choice: outcome.choice,
+        ...(outcome.choice === undefined ? {} : { choice: outcome.choice }),
         workspace: outcome.workspace,
         ...(outcome.preset === undefined ? {} : { preset: outcome.preset }),
         ...(outcome.review === undefined ? {} : { review: outcome.review }),
@@ -786,6 +801,111 @@ function describePreset(presets: PresetRoster, preset: PresetChoice): string {
     : `继承当前（${presetName(presets, presets.inherited)}）`
 }
 
+/** One delivery-mode handoff: same brief, but the successor is an existing session rather than a new one. */
+interface DeliveryStart {
+  readonly rt: HandoffRuntime
+  readonly agent: Agent
+  readonly cwd: string
+  readonly originTitle: string
+  readonly taskText: string
+  readonly briefPath: string
+  readonly metaPath: string
+  readonly originSession: string
+  readonly createdAt: number
+  readonly notOrigin: boolean
+  readonly existingBrief: string | undefined
+  readonly target: { readonly sessionId: string; readonly title?: string; readonly cwd?: string }
+}
+
+/** Queue the brief into the chosen session and stop there: the receipt is the whole contract. */
+async function startDelivery(input: DeliveryStart): Promise<CommandResult> {
+  const { rt, agent, cwd, originTitle, taskText, briefPath, metaPath, originSession, createdAt } =
+    input
+  const { ctx } = rt
+  const target = input.target
+  const crossWorkspace = target.cwd !== undefined && target.cwd !== cwd
+  const delivery = {
+    sessionId: target.sessionId,
+    requestId: `handoff:${basename(briefPath)}`,
+    ...(target.title === undefined ? {} : { title: target.title }),
+  }
+  const pending: PendingHandoff = {
+    agent,
+    cwd,
+    target: { path: cwd, title: originTitle },
+    crossWorkspace,
+    briefPath,
+    task: taskText,
+    ...(input.notOrigin ? { originLabel: originSession } : {}),
+    choice: { kind: 'inherit' },
+    preset: { kind: 'inherit' },
+    rememberModel: false,
+    team: false,
+    goal: false,
+    delivery,
+    startedAt: Date.now(),
+    stop: () => {},
+  }
+  try {
+    await writeMeta(metaPath, {
+      version: 1,
+      task: taskText,
+      originSession,
+      target: { path: cwd, title: originTitle },
+      choice: pending.choice,
+      preset: pending.preset,
+      createdAt,
+      delivery,
+    })
+  } catch (error) {
+    ctx
+      .logger(PACKAGE_NAME)
+      .warn('delivery meta write failed; this handoff will not be retryable', {
+        error: String(error),
+        metaPath,
+      })
+  }
+  const targetLabel = `${target.title ?? '(无标题会话)'}（${target.sessionId}）`
+  if (input.existingBrief !== undefined && input.existingBrief.includes(COMPLETE_MARKER)) {
+    try {
+      await deliverHandoff(rt, pending, input.existingBrief)
+    } catch (error) {
+      return fail(`投递失败：${String(error)}。记录未标记，可再次执行 /handoff 重试。`)
+    }
+    return ok(
+      ['Handoff delivered.', `- Target session: ${targetLabel}`, `- Brief: \`${briefPath}\``].join(
+        '\n',
+      ),
+    )
+  }
+  const cross = crossWorkspace ? { title: target.title ?? target.sessionId } : undefined
+  const instruction =
+    input.existingBrief === undefined
+      ? briefInstruction(briefPath, taskText, rt.maxBriefChars, cross)
+      : continueInstruction(briefPath, taskText, rt.maxBriefChars, cross)
+  agent.followup(
+    createUserMessage({
+      content: [{ type: 'text', text: instruction }],
+      source: { kind: 'user' },
+    }),
+  )
+  rt.pending.set(keyOf(agent), pending)
+  startHandoffWatch(rt, pending)
+  ctx.logger(PACKAGE_NAME).info('handoff delivery requested', {
+    session: keyOf(agent),
+    briefPath,
+    target: target.sessionId,
+  })
+  return ok(
+    [
+      'Handoff delivery started.',
+      `- Target session: ${targetLabel}`,
+      `- Brief target: \`${briefPath}\``,
+      'The brief is queued as the next user message there; if that session is running, it follows its current turn.',
+    ].join('\n'),
+  )
+}
+
 /** Build the `/handoff` command definition. */
 export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition {
   const { ctx, config } = rt
@@ -799,10 +919,11 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
     handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
       const agent = invocation.agent
       let task = invocation.rawInput.trim()
-      const usage = `Usage: /handoff [${MODEL_FLAG} provider/model] [${WORKSPACE_FLAG} <title|path>] [${RETRY_FLAG}] [${REVIEW_FLAG}] [${REVIEW_ROUNDS_FLAG} <n>] <task description>`
+      const usage = `Usage: /handoff [${DELIVERY_FLAG} <session id|title>] [${MODEL_FLAG} provider/model] [${WORKSPACE_FLAG} <title|path>] [${RETRY_FLAG}] [${REVIEW_FLAG}] [${REVIEW_ROUNDS_FLAG} <n>] <task description>`
 
       let flagChoice: ModelChoice | undefined
       let flagWorkspaceSpec: string | undefined
+      let deliverySpec: string | undefined
       let retryFlag = false
       let reviewFlag = false
       let reviewRoundsFlag: number | undefined
@@ -835,6 +956,15 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           if (!Number.isInteger(rounds) || rounds < 1 || rounds > 50) return fail(usage)
           reviewFlag = true
           reviewRoundsFlag = rounds
+          task = space === -1 ? '' : rest.slice(space + 1).trim()
+          continue
+        }
+        if (task.startsWith(`${DELIVERY_FLAG} `)) {
+          const rest = task.slice(DELIVERY_FLAG.length + 1).trim()
+          const space = rest.indexOf(' ')
+          const spec = space === -1 ? rest : rest.slice(0, space)
+          if (spec.length === 0) return fail(usage)
+          deliverySpec = spec
           task = space === -1 ? '' : rest.slice(space + 1).trim()
           continue
         }
@@ -893,8 +1023,26 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         flagTarget = resolved.target
       }
 
+      if (
+        deliverySpec !== undefined &&
+        (flagChoice !== undefined || flagWorkspaceSpec !== undefined || reviewFlag)
+      ) {
+        return fail(
+          `投递模式不接受 ${MODEL_FLAG} / ${WORKSPACE_FLAG} / ${REVIEW_FLAG}：目标是已有会话，执行形态由它自己决定。`,
+        )
+      }
+
       const roster = await snapshotRoster(ctx, cwd)
       const needWorkspace = flagTarget === undefined && roster.others.some((row) => !row.missing)
+      const deliveryRoster = await snapshotDeliverySessions(ctx, key)
+      let deliveryTarget: { sessionId: string; title?: string; cwd?: string } | undefined
+      if (deliverySpec !== undefined) {
+        if (deliveryRoster === undefined)
+          return fail('宿主没有可用的会话列表，无法投递到已有会话。')
+        const resolved = resolveDeliveryTarget(deliveryRoster, deliverySpec)
+        if ('error' in resolved) return fail(resolved.error)
+        deliveryTarget = resolved
+      }
 
       const workspace = cwd.replace(/\/+$/u, '')
       const dir =
@@ -922,6 +1070,15 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             recovered.briefPath,
             errorTag(error),
           )
+        }
+      }
+
+      if (deliveryTarget === undefined && recovered?.meta.delivery !== undefined) {
+        deliveryTarget = {
+          sessionId: recovered.meta.delivery.sessionId,
+          ...(recovered.meta.delivery.title === undefined
+            ? {}
+            : { title: recovered.meta.delivery.title }),
         }
       }
 
@@ -979,6 +1136,23 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         ...(presetIssue === undefined ? {} : { presetIssue }),
       }
       const notOrigin = String(agent.id) !== originSession
+
+      if (deliveryTarget !== undefined) {
+        return startDelivery({
+          rt,
+          agent,
+          cwd,
+          originTitle: roster.origin.title,
+          taskText,
+          briefPath,
+          metaPath,
+          originSession,
+          createdAt,
+          notOrigin,
+          existingBrief,
+          target: deliveryTarget,
+        })
+      }
 
       if (defaultPreset.kind === 'preset' && presets === undefined) {
         return fail(
@@ -1066,6 +1240,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             ...(previous === undefined ? {} : { previous }),
             ...(reviewWire === undefined ? {} : { reviewWire }),
             ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
+            ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
             fixedRoute,
             fixedWorkspace,
           })
@@ -1091,12 +1266,38 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ...(previous === undefined ? {} : { previous }),
           ...(reviewWire === undefined ? {} : { reviewWire }),
           ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
+          ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
           fixedRoute,
           fixedWorkspace,
         })
         if (outcome.kind === 'cancel') {
           return outcome.reason === undefined ? ok('Handoff cancelled.') : fail(outcome.reason)
         }
+        if (outcome.delivery !== undefined) {
+          const picked = deliveryRoster?.sessions.find(
+            (session) => session.id === outcome.delivery?.sessionId,
+          )
+          return startDelivery({
+            rt,
+            agent,
+            cwd,
+            originTitle: roster.origin.title,
+            taskText,
+            briefPath,
+            metaPath,
+            originSession,
+            createdAt,
+            notOrigin: String(agent.id) !== originSession,
+            existingBrief,
+            target: {
+              sessionId: outcome.delivery.sessionId,
+              ...(picked?.title === undefined ? {} : { title: picked.title }),
+              ...(picked?.cwd === undefined ? {} : { cwd: picked.cwd }),
+            },
+          })
+        }
+        if (outcome.choice === undefined)
+          return fail('配置卡没有返回模型选择，请重新执行 /handoff。')
         choice = flagChoice ?? outcome.choice
         preset = outcome.preset ?? defaultPreset
         dialogReview = outcome.review

@@ -89,6 +89,8 @@ function makeHost({
   catalog = CATALOG,
   putFails = false,
   defaultSelection,
+  sessions = [],
+  promptFails = false,
 } = {}) {
   const state = {
     commandDefs: new Map(),
@@ -97,6 +99,7 @@ function makeHost({
     followups: new Map(),
     routes: [],
     agency: [],
+    prompts: [],
     disposed: [],
     bindModel: undefined,
     domains,
@@ -161,6 +164,14 @@ function makeHost({
   const sessionController = {
     async modelCatalog() {
       return catalog
+    },
+    async list() {
+      return { items: sessions }
+    },
+    async prompt(request) {
+      state.prompts.push(request)
+      if (promptFails) throw new Error('session is owned by another writer (test)')
+      return { accepted: true }
     },
   }
   const agentDefaultModel = {
@@ -227,6 +238,8 @@ async function boot({
   catalog,
   putFails = false,
   defaultSelection,
+  sessions,
+  promptFails = false,
   withChannel = true,
   withSessionController = true,
   userQuestions,
@@ -234,7 +247,15 @@ async function boot({
   agency,
   pickTimeoutMs = 120000,
 } = {}) {
-  const host = makeHost({ domains, presets, catalog, putFails, defaultSelection })
+  const host = makeHost({
+    domains,
+    presets,
+    catalog,
+    putFails,
+    defaultSelection,
+    sessions,
+    promptFails,
+  })
   const root = new Context()
   for (const [name, value] of Object.entries(host.storages)) {
     if (!withChannel && (name === 'connection' || name === 'webServer')) continue
@@ -388,6 +409,25 @@ async function completeBrief(host, originId) {
 }
 
 /** Write a retry sidecar with an already-complete brief (a lost watch). */
+/** Write the completion-marked brief and await the delivery prompt instead of a fresh session. */
+async function completeDeliveryBrief(host, originId) {
+  const briefMsg = await until(
+    () => host.state.followups.get(originId)?.[0],
+    3000,
+    'briefing followup',
+  )
+  const briefPath = briefMsg.content[0].text.match(/\S+handoff\.md/u)?.[0]
+  if (briefPath === undefined) throw new Error('brief instruction names no file')
+  const before = host.state.prompts.length
+  await writeFile(briefPath, `# Goal\ndelivery\n${COMPLETE}\n`, 'utf8')
+  const prompt = await until(
+    () => (host.state.prompts.length > before ? host.state.prompts.at(-1) : undefined),
+    5000,
+    'delivery prompt',
+  )
+  return { briefPath, prompt }
+}
+
 async function writeSidecar(
   cwd,
   {
@@ -397,6 +437,7 @@ async function writeSidecar(
     preset = { kind: 'inherit' },
     team = false,
     goal = false,
+    delivery,
   } = {},
 ) {
   const dir = `${cwd}/.dsh/handoff`
@@ -417,6 +458,7 @@ async function writeSidecar(
         createdAt: Date.now(),
         ...(team ? { team: true } : {}),
         ...(goal ? { goal: true } : {}),
+        ...(delivery === undefined ? {} : { delivery }),
       },
       null,
       2,
@@ -1510,6 +1552,171 @@ test('a retried handoff keeps the execution shapes the card asked for', async ()
     assert.equal(String(teamCall.agent.id), String(created.sessionId))
     assert.equal(String(goalCall.agent.id), String(created.sessionId))
     assert.equal(goalCall.followups, 0)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+const SESSIONS = [
+  {
+    sessionId: 'target-live',
+    updatedAt: 3,
+    running: false,
+    agentAvailable: true,
+    blank: false,
+    cwd: '/repo/target',
+    projections: { values: { title: { title: 'Target live session', updatedAt: 3 } } },
+  },
+  {
+    sessionId: 'target-cold',
+    updatedAt: 2,
+    running: true,
+    agentAvailable: false,
+    blank: false,
+    cwd: '/repo/cold',
+    projections: { values: { title: { title: 'Cold but running session' } } },
+  },
+  {
+    sessionId: 'target-child',
+    updatedAt: 1,
+    running: false,
+    agentAvailable: true,
+    blank: false,
+    origin: 'subagent',
+    cwd: '/repo/child',
+    projections: { values: { title: { title: 'A subagent child' } } },
+  },
+]
+
+test('--to hands the brief to an existing session instead of spawning one', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS, agency: 'ok' })
+  try {
+    const origin = await originFixture(host, 'deliver-live')
+    const pending = handoff(host, origin.agent, '--to target-live deliver this')
+    const answer = await pending
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    assert.match(answer.text, /Target live session/u)
+
+    const { briefPath, prompt } = await completeDeliveryBrief(host, 'origin-deliver-live')
+    const calls = host.state.prompts
+    assert.equal(calls.length, 1)
+    assert.equal(String(prompt.sessionId), 'target-live')
+    assert.equal(prompt.mode, 'queue')
+    assert.equal(prompt.requestId, `handoff:${briefPath.split('/').at(-1)}`)
+    const text = prompt.content[0].text
+    assert.ok(text.includes('[handoff] This session received a handoff brief'), text)
+    assert.ok(text.includes('origin-deliver-live'), text)
+    assert.ok(text.includes('# Goal'), text)
+    assert.equal(host.state.createdAgents.length, 0, 'no fresh session was created')
+    assert.equal(host.state.agency.length, 0, 'delivery mode touches no execution shape')
+    const meta = await metaFor(briefPath)
+    assert.equal(meta.delivery.sessionId, 'target-live')
+    assert.equal(meta.delivery.requestId, prompt.requestId)
+    assert.ok(meta.spawnedAt !== undefined)
+    const receipt = await until(
+      () => host.state.followups.get('origin-deliver-live')?.at(-1),
+      3000,
+      'delivery receipt',
+    )
+    assert.ok(receipt.content[0].text.includes('已交接给'), receipt.content[0].text)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a retried delivery reuses the sidecar request id', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
+  try {
+    const origin = await originFixture(host, 'deliver-retry')
+    await writeSidecar(origin.cwd, {
+      task: 'deliver retry',
+      originSession: 'origin-deliver-retry',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      delivery: { sessionId: 'target-live', requestId: 'handoff:20260102-000000-handoff.md' },
+    })
+    const answer = await handoff(host, origin.agent, '')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const calls = await until(
+      () => (host.state.prompts.length > 0 ? host.state.prompts : undefined),
+      3000,
+      'retried delivery',
+    )
+    assert.equal(calls[0].requestId, 'handoff:20260102-000000-handoff.md')
+    assert.equal(String(calls[0].sessionId), 'target-live')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('--to refuses subagent sessions and unknown targets', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
+  try {
+    const origin = await originFixture(host, 'deliver-refuse')
+    const child = await handoff(host, origin.agent, '--to target-child no')
+    assert.equal(child.kind, 'error', JSON.stringify(child))
+    assert.match(child.text, /找不到可投递的会话/u)
+    const missing = await handoff(host, origin.agent, '--to nope no')
+    assert.equal(missing.kind, 'error', JSON.stringify(missing))
+    assert.equal(host.state.prompts.length, 0)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a delivery failure stays visible and keeps the record retryable', async () => {
+  const presets = makePresets()
+  const { host } = await boot({
+    domains: new Map(),
+    presets,
+    sessions: SESSIONS,
+    promptFails: true,
+  })
+  try {
+    const origin = await originFixture(host, 'deliver-fail')
+    await writeSidecar(origin.cwd, {
+      task: 'deliver fail',
+      originSession: 'origin-deliver-fail',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      delivery: { sessionId: 'target-live', requestId: 'handoff:20260102-000000-handoff.md' },
+    })
+    const answer = await handoff(host, origin.agent, '')
+    assert.equal(answer.kind, 'error', JSON.stringify(answer))
+    assert.match(answer.text, /投递失败/u)
+    const meta = await metaFor(`${origin.cwd}/.dsh/handoff/20260102-000000-handoff.md`)
+    assert.equal(meta.spawnedAt, undefined)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('the card offers the sessions and the delivery choice skips the model rows', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
+  try {
+    const origin = await originFixture(host, 'deliver-card')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'deliver via card')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'delivery pick',
+    )
+    assert.deepEqual(
+      pick.delivery.sessions.map((row) => row.id),
+      ['target-live', 'target-cold'],
+      'subagent sessions stay out of the roster',
+    )
+    await answerPick(host, { mode: 'session', sessionId: 'target-cold' })
+    const answer = await pending
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    await completeDeliveryBrief(host, 'origin-deliver-card')
+    assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
+    assert.equal(host.state.createdAgents.length, 0)
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }

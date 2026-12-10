@@ -532,6 +532,104 @@ describe('confirmation card', () => {
     expect(textOf(container)).not.toContain('Goal')
   })
 
+  const SESSIONS = [
+    {
+      id: 's-live',
+      title: 'Live one',
+      updatedAt: 2,
+      running: false,
+      live: true,
+      blank: false,
+      cwd: '/repo/live',
+    },
+    {
+      id: 's-cold',
+      title: 'Cold one',
+      updatedAt: 1,
+      running: true,
+      live: false,
+      blank: false,
+      cwd: '/repo/cold',
+    },
+  ]
+
+  it('switches to delivery mode and submits the picked session only', async () => {
+    const ops = operations()
+    await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
+    expect(textOf(container)).toContain('新建会话')
+    await act(async () => {
+      buttonWith('投递已有会话').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('PRESET')
+    expect(textOf(container)).not.toContain('自动审核')
+    expect(textOf(container)).not.toContain('Agent team')
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('投递到哪个会话？')
+    expect(textOf(container)).toContain('运行中')
+    expect(textOf(container)).toContain('冷会话')
+    await act(async () => {
+      buttonWith('Live one').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('Live one（s-live）')
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith('req-1', { mode: 'session', sessionId: 's-live' })
+  })
+
+  it('searches the delivery roster by title and path', async () => {
+    const ops = operations()
+    await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
+    await act(async () => {
+      buttonWith('投递已有会话').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    const search = container.querySelector('input[placeholder="搜索会话标题 / 路径…"]')
+    expect(search).not.toBeNull()
+    const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    await act(async () => {
+      setValue.call(search, 'cold')
+      search.dispatchEvent(new Event('input', { bubbles: true }))
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('Cold one')
+    expect(textOf(container)).not.toContain('Live one')
+  })
+
+  it('explains an empty delivery roster and refuses to submit without a pick', async () => {
+    const ops = operations()
+    await renderPicker(ops, request({ delivery: { sessions: [] } }))
+    await act(async () => {
+      buttonWith('投递已有会话').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('没有可投递的会话')
+    await act(async () => {
+      buttonWith('返回').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).not.toHaveBeenCalled()
+    expect(textOf(container)).toContain('先选一个要投递的会话')
+  })
+
   it('submits the selected target preset with the target policy default model', async () => {
     const ops = operations({
       groups: [

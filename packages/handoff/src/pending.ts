@@ -10,6 +10,13 @@ import type { HandoffChannel } from './channel.js'
 import type { PreferenceStore } from './preferences.js'
 import type { HandoffTarget } from './workspace.js'
 
+/** The existing session this handoff is delivered to, plus the idempotency key it reuses on retry. */
+export interface DeliveryPick {
+  readonly sessionId: string
+  readonly title?: string
+  readonly requestId: string
+}
+
 /** One in-flight handoff, keyed by the origin agent's session id. */
 export interface PendingHandoff {
   readonly agent: Agent
@@ -25,6 +32,7 @@ export interface PendingHandoff {
   readonly team: boolean
   readonly goal: boolean
   readonly review?: { readonly maxRounds: number }
+  readonly delivery?: DeliveryPick
   readonly startedAt: number
   stop: () => void
 }

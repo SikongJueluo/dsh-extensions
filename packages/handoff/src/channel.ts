@@ -81,10 +81,27 @@ export interface ChoiceRequestWire {
     readonly team?: boolean
     readonly goal?: boolean
   }
+  readonly delivery?: DeliveryRequestWire
   readonly agencyOn?: {
     readonly team?: boolean
     readonly goal?: boolean
   }
+}
+
+/** One existing session the card may offer as a delivery target. */
+export interface DeliverySessionWire {
+  readonly id: string
+  readonly title?: string
+  readonly updatedAt: number
+  readonly running: boolean
+  readonly live: boolean
+  readonly blank: boolean
+  readonly cwd?: string
+}
+
+/** The delivery roster on the wire; its presence is what makes the mode switch offerable. */
+export interface DeliveryRequestWire {
+  readonly sessions: readonly DeliverySessionWire[]
 }
 
 /** The workspace verdict riding a choice: `'origin'` (the literal the callers compare against) or a registry id. */
@@ -100,12 +117,13 @@ export interface ReviewPick {
 export type ChoiceOutcome =
   | {
       kind: 'choice'
-      choice: ModelChoice
+      choice?: ModelChoice
       workspace: WorkspacePick
       preset?: PresetChoice
       review?: ReviewPick
       team: boolean
       goal: boolean
+      delivery?: { readonly sessionId: string }
     }
   | { kind: 'cancel' }
 
@@ -163,18 +181,27 @@ function parseChoice(
   value: unknown,
   defaultReviewRounds: number | undefined,
   presetBlock: PresetRequestWire | undefined,
+  deliveryBlock: DeliveryRequestWire | undefined,
 ):
   | {
-      choice: ModelChoice
+      choice?: ModelChoice
       workspace: WorkspacePick
       preset?: PresetChoice
       review?: ReviewPick
       team: boolean
       goal: boolean
+      delivery?: { sessionId: string }
     }
   | undefined {
   if (!isRecord(value)) return undefined
   const record = value
+  if (record.mode === 'session') {
+    const sessionId = record.sessionId
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    if (deliveryBlock === undefined || !deliveryBlock.sessions.some((row) => row.id === sessionId))
+      return undefined
+    return { workspace: 'origin', team: false, goal: false, delivery: { sessionId } }
+  }
   const choice = parseModelChoice(record)
   if (choice === undefined) return undefined
   let preset: PresetChoice | undefined
@@ -244,6 +271,7 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
             ...(entry.review === undefined ? {} : { review: entry.review }),
             ...(entry.agency === undefined ? {} : { agency: entry.agency }),
             ...(entry.agencyOn === undefined ? {} : { agencyOn: entry.agencyOn }),
+            ...(entry.delivery === undefined ? {} : { delivery: entry.delivery }),
           })
         }
         return { requests }
@@ -252,16 +280,22 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
         const id = payload.requestId
         if (typeof id !== 'string') return { ok: false, message: 'missing requestId' }
         const entry = pending.get(id)
-        const parsed = parseChoice(payload.choice, entry?.review?.defaultRounds, entry?.preset)
+        const parsed = parseChoice(
+          payload.choice,
+          entry?.review?.defaultRounds,
+          entry?.preset,
+          entry?.delivery,
+        )
         if (parsed === undefined) return { ok: false, message: 'invalid choice' }
         const settled = settlePending(id, {
           kind: 'choice',
-          choice: parsed.choice,
+          ...(parsed.choice === undefined ? {} : { choice: parsed.choice }),
           workspace: parsed.workspace,
           ...(parsed.preset === undefined ? {} : { preset: parsed.preset }),
           ...(parsed.review === undefined ? {} : { review: parsed.review }),
           team: parsed.team,
           goal: parsed.goal,
+          ...(parsed.delivery === undefined ? {} : { delivery: parsed.delivery }),
         })
         return settled ? { ok: true } : { ok: false, message: 'request is no longer pending' }
       }
