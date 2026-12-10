@@ -1392,16 +1392,16 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         dialogReview = outcome.review
         if (outcome.team !== undefined) teamOn = outcome.team
         if (outcome.goal !== undefined) goalOn = outcome.goal
-        if (outcome.createWorkspace !== undefined) {
-          if (baselineFor(workspaceCreate, outcome.createWorkspace.from) === undefined) {
-            return fail(
-              `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在可选基线里：${
-                workspaceCreate?.baselines
-                  .map((baseline) => baseline.from ?? '(HEAD)')
-                  .join('、') ?? '(无)'
-              }`,
-            )
-          }
+        if (
+          outcome.createWorkspace !== undefined &&
+          baselineFor(workspaceCreate, outcome.createWorkspace.from) === undefined
+        ) {
+          return fail(
+            `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在可选基线里：${
+              workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
+              '(无)'
+            }`,
+          )
         }
         if (outcome.createWorkspaceAsked === true) createPick = outcome.createWorkspace
         confirmedModel = outcome.confirmedModel
