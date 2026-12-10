@@ -12,6 +12,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 export type ModelChoice =
   | { kind: 'inherit' }
   | { kind: 'default' }
+  | { kind: 'preset' }
   | { kind: 'model'; provider: string; model: string; reasoningEffort?: string }
 
 /** Narrow an untrusted value (browser payload, sidecar meta JSON) into a choice. */
@@ -19,6 +20,7 @@ export function coerceModelChoice(value: unknown): ModelChoice | undefined {
   if (!isRecord(value)) return undefined
   if (value.kind === 'inherit') return { kind: 'inherit' }
   if (value.kind === 'default') return { kind: 'default' }
+  if (value.kind === 'preset') return { kind: 'preset' }
   if (value.kind === 'model') {
     const provider = value.provider
     const model = value.model

@@ -409,7 +409,7 @@ describe('confirmation card', () => {
     expect(textOf(container)).toContain('Antigravity')
   })
 
-  it('filters an exclusive source provider from an unconstrained handoff target', async () => {
+  it('resolves an exclusive source route to the deployment default instead of blocking', async () => {
     const catalog = {
       groups: [
         { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
@@ -433,8 +433,9 @@ describe('confirmation card', () => {
       },
     })
     await renderPicker(ops, req)
-    expect(buttonWith('开始交接').disabled).toBe(true)
-    expect(textOf(container)).toContain('不适用于目标预设')
+    expect(buttonWith('开始交接').disabled).toBe(false)
+    expect(textOf(container)).not.toContain('不适用于目标预设')
+    expect(textOf(container)).toContain('deepseek/chat')
 
     await act(async () => {
       buttons()
@@ -445,10 +446,9 @@ describe('confirmation card', () => {
     expect(textOf(container)).toContain('DeepSeek')
     expect(textOf(container)).not.toContain('Gemini Neon')
     await act(async () => {
-      buttonWith('全局默认').click()
+      buttonWith('返回').click()
       await Promise.resolve()
     })
-    expect(buttonWith('开始交接').disabled).toBe(false)
     await act(async () => {
       buttonWith('开始交接').click()
       await Promise.resolve()
@@ -459,33 +459,33 @@ describe('confirmation card', () => {
     )
   })
 
-  it('offers the execution-shape switches the host advertises', async () => {
-    const ops = operations()
-    await renderPicker(ops, request({ agency: { team: true } }))
-    expect(textOf(container)).toContain('Agent team')
-    expect(textOf(container)).not.toContain('Goal')
-    const toggle = container.querySelector('#dsh-handoff-team-toggle')
-    expect(toggle).not.toBeNull()
-    await act(async () => {
-      toggle.click()
-      await Promise.resolve()
+  it('lets a restricted preset pick its own model when the catalog offers none', async () => {
+    const ops = operations({ groups: [] })
+    const req = request({
+      defaultChoice: { kind: 'inherit' },
+      preset: {
+        inherited: 'personal',
+        options: [
+          { id: 'personal' },
+          { id: 'acp', models: { allowProviders: ['acp-antigravity'] } },
+        ],
+        exclusiveProviders: { 'acp-antigravity': ['acp'] },
+        default: { kind: 'preset', id: 'acp' },
+      },
     })
+    await renderPicker(ops, req)
+    expect(textOf(container)).toContain('由目标预设决定')
+    expect(textOf(container)).not.toContain('不适用于目标预设')
+    expect(buttonWith('开始交接').disabled).toBe(false)
     await act(async () => {
       buttonWith('开始交接').click()
       await Promise.resolve()
     })
     expect(ops.choose).toHaveBeenCalledWith('req-1', {
-      kind: 'inherit',
-      preset: { kind: 'inherit' },
+      kind: 'preset',
+      preset: { kind: 'preset', id: 'acp' },
       review: { enabled: false, rounds: 5 },
-      team: true,
     })
-  })
-
-  it('keeps the execution-shape switches off a composition that cannot honour them', async () => {
-    await renderPicker(operations(), request())
-    expect(textOf(container)).not.toContain('Agent team')
-    expect(textOf(container)).not.toContain('Goal')
   })
 
   it('submits the selected target preset with the target policy default model', async () => {

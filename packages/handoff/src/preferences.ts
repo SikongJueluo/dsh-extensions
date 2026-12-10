@@ -8,6 +8,9 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
 import { z } from 'zod'
 import type { ModelChoice } from './choice.js'
+
+/** The choice kinds a stored preference can carry: a preset-decided route only means something for one target. */
+export type StoredChoice = Exclude<ModelChoice, { kind: 'preset' }>
 import { PACKAGE_NAME } from './identity.js'
 
 const PREFERENCE_DOMAIN = 'handoff'
@@ -56,7 +59,7 @@ export interface PreferenceStore {
    * Persist the choice for the next handoff.
    * @returns `false` when the composition has no storage domain (nothing was written and nothing failed); rejects when a write was attempted and failed.
    */
-  write(choice: ModelChoice): Promise<boolean>
+  write(choice: StoredChoice): Promise<boolean>
   /** Release the domain handle if this store opened it. */
   close(): Promise<void>
 }
@@ -101,7 +104,7 @@ export function createPreferenceStore(ctx: Context): PreferenceStore {
       if (store === undefined) return undefined
       return store.domain.table(PREFERENCE_TABLE).get(key)?.choice
     },
-    async write(choice: ModelChoice): Promise<boolean> {
+    async write(choice: StoredChoice): Promise<boolean> {
       if (ctx.get('storageDomain') === undefined) return false
       const store = await ensure()
       if (store === undefined) throw new Error('handoff preference domain could not be opened')

@@ -127,12 +127,18 @@ function modelRoutes(catalog: CatalogSnapshot | undefined): ModelRoute[] {
   }))
 }
 
+/** The route a choice names, or `undefined` when the target preset is meant to pick it. */
 function modelRouteForChoice(ctx: Context, agent: Agent, choice: ModelChoice) {
-  return choice.kind === 'model'
-    ? choice
-    : choice.kind === 'default'
-      ? defaultRoute(ctx)
-      : sessionRoute(agent)
+  if (choice.kind === 'model') return choice
+  if (choice.kind === 'default') return defaultRoute(ctx)
+  if (choice.kind === 'inherit') return sessionRoute(agent)
+  return undefined
+}
+
+/** Whether a preset owns its model routes: it declares allowed providers, so it also binds the model itself. */
+function presetRestricted(ctx: Context, presetId: string | undefined): boolean {
+  if (presetId === undefined) return false
+  return ctx.get('presetKit')?.policyFor(presetId)?.models?.allowProviders !== undefined
 }
 
 function modelPolicyIssue(
@@ -145,13 +151,13 @@ function modelPolicyIssue(
   if (presetKit === undefined) return undefined
   const presetId =
     preset.kind === 'preset' ? preset.id : ctx.get('agentPresets')?.composedPreset(agent.ctx)
-  const route = modelRouteForChoice(ctx, agent, choice)
-  if (route === undefined) {
-    const models = presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models
-    return models?.allowProviders === undefined
+  if (choice.kind === 'preset') {
+    return presetRestricted(ctx, presetId)
       ? undefined
-      : `无法为预设 ${presetId} 解析受限模型路由`
+      : `预设 ${presetId ?? '（默认）'} 没有声明自己的模型，无法让它决定路由`
   }
+  const route = modelRouteForChoice(ctx, agent, choice)
+  if (route === undefined) return undefined
   const verdict = presetKit.checkModel(presetId, route)
   return verdict.allowed ? undefined : (verdict.reason ?? '所选模型不适用于目标预设')
 }
@@ -166,13 +172,21 @@ function choiceForPreset(
   if (presetKit === undefined) return choice
   const presetId =
     preset.kind === 'preset' ? preset.id : ctx.get('agentPresets')?.composedPreset(agent.ctx)
-  const route = modelRouteForChoice(ctx, agent, choice)
-  if (route !== undefined && presetKit.checkModel(presetId, route).allowed) return choice
-  const fallback =
-    presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models?.default
-  if (fallback !== undefined && presetKit.checkModel(presetId, fallback).allowed) {
-    return { kind: 'model', ...fallback }
+  const restricted = presetRestricted(ctx, presetId)
+  const allowed = (candidate: ModelChoice): boolean => {
+    if (candidate.kind === 'preset') return restricted
+    const route = modelRouteForChoice(ctx, agent, candidate)
+    return route !== undefined && presetKit.checkModel(presetId, route).allowed
   }
+  if (allowed(choice)) return choice
+  if (choice.kind === 'model') return choice
+  if (allowed({ kind: 'default' })) return { kind: 'default' }
+  const declared =
+    presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models?.default
+  if (declared !== undefined && presetKit.checkModel(presetId, declared).allowed) {
+    return { kind: 'model', ...declared }
+  }
+  if (restricted) return { kind: 'preset' }
   return choice
 }
 

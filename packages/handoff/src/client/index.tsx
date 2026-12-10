@@ -19,6 +19,7 @@ const RPC_BASE = '/dsh-handoff'
 const POLL_MS = 1500
 
 const INHERIT_LABEL = '继承当前会话'
+const PRESET_MODEL_LABEL = '由目标预设决定'
 const DEFAULT_LABEL = '全局默认'
 const ORIGIN_LABEL = '原工作区'
 const CURRENT_BADGE = '当前'
@@ -97,6 +98,7 @@ interface PresetRequestWire {
 type ModelChoice =
   | { kind: 'inherit' }
   | { kind: 'default' }
+  | { kind: 'preset' }
   | { kind: 'model'; provider: string; model: string; reasoningEffort?: string }
 
 interface ChoiceRequestWire {
@@ -319,9 +321,11 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const previousWorkspace = request.previous?.workspaceId
   const presetBlock = request.preset ?? null
 
-  const effectiveChoice = choice ?? request.defaultChoice ?? { kind: 'inherit' }
   const effectivePreset = presetPick ??
-    (presetBlock ? presetBlock.default : null) ?? { kind: 'inherit' }
+    (presetBlock ? presetBlock.default : null) ?? {
+      kind: 'inherit',
+    }
+  const effectiveChoice = choice ?? presetDefaultChoice(effectivePreset)
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -449,26 +453,47 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return presetId !== undefined && exclusiveOwners.includes(presetId)
   }
 
-  function providerForChoice(modelChoice: ModelChoice): string | undefined {
-    if (modelChoice.kind === 'model') return modelChoice.provider
-    return modelChoice.kind === 'inherit' ? request.inherited?.provider : request.fallback?.provider
+  /** The preset that would bind the model, named for the preset-decided row. */
+  function targetPresetName(): string {
+    return effectivePreset.kind === 'preset' ? presetName(effectivePreset.id) : '目标预设'
+  }
+
+  /** Whether a target preset owns its model routes: it declares allowed providers, so it also binds the model itself. */
+  function presetRestricted(preset: PresetChoice = effectivePreset): boolean {
+    return presetModelPolicy(preset)?.allowProviders !== undefined
+  }
+
+  /** Whether one model choice is usable under a preset. A preset-decided choice needs a preset that owns its models. */
+  function choiceAllowed(candidate: ModelChoice, preset: PresetChoice = effectivePreset): boolean {
+    if (candidate.kind === 'preset') return presetRestricted(preset)
+    if (candidate.kind === 'model') return modelProviderAllowed(candidate.provider, preset)
+    const provider =
+      candidate.kind === 'inherit' ? request.inherited?.provider : request.fallback?.provider
+    return modelProviderAllowed(provider, preset)
+  }
+
+  /** The route a target preset can start from, in order: the held choice, the deployment default, the preset's declared model, then the preset itself. */
+  function presetDefaultChoice(preset: PresetChoice): ModelChoice {
+    const wanted: ModelChoice = request.defaultChoice ?? { kind: 'inherit' }
+    if (choiceAllowed(wanted, preset)) return wanted
+    const deployment: ModelChoice = { kind: 'default' }
+    if (choiceAllowed(deployment, preset)) return deployment
+    const declared = presetModelPolicy(preset)?.default
+    if (declared !== undefined && modelProviderAllowed(declared.provider, preset)) {
+      return { kind: 'model', ...declared }
+    }
+    if (presetRestricted(preset)) return { kind: 'preset' }
+    const catalogRoute = (catalog?.groups ?? [])
+      .filter((group) => modelProviderAllowed(group.id, preset))
+      .flatMap((group) => group.models.map((model) => ({ provider: group.id, model: model.id })))[0]
+    return catalogRoute === undefined ? wanted : { kind: 'model', ...catalogRoute }
   }
 
   function selectPreset(preset: PresetChoice) {
     setPresetPick(preset)
     if (modelFixed) return
-    const currentProvider = providerForChoice(effectiveChoice)
-    if (modelProviderAllowed(currentProvider, preset)) return
-    const modelPolicy = presetModelPolicy(preset)
-    const defaultRoute = modelPolicy?.default
-    if (defaultRoute !== undefined && modelProviderAllowed(defaultRoute.provider, preset)) {
-      setChoice({ kind: 'model', ...defaultRoute })
-      return
-    }
-    const catalogRoute = (catalog?.groups ?? [])
-      .filter((group) => modelProviderAllowed(group.id, preset))
-      .flatMap((group) => group.models.map((model) => ({ provider: group.id, model: model.id })))[0]
-    if (catalogRoute !== undefined) setChoice({ kind: 'model', ...catalogRoute })
+    const held = effectiveChoice
+    setChoice(choiceAllowed(held, preset) ? held : presetDefaultChoice(preset))
   }
 
   function presetName(id: string): string {
@@ -480,6 +505,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** The route the effort section edits, when its model advertises efforts. */
   function effortRoute(): RouteWire | null {
     if (modelFixed) return fixedModel
+    if (effectiveChoice.kind === 'preset') return null
     if (effectiveChoice.kind === 'model') return effectiveChoice
     if (effectiveChoice.kind === 'inherit') return request.inherited ?? null
     return request.fallback ?? null
@@ -503,11 +529,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   const modelIssue =
     !modelFixed && choice === null && request.defaultChoiceIssue ? request.defaultChoiceIssue : null
-  const effectiveProvider = providerForChoice(effectiveChoice)
   const targetModelIssue =
-    !modelFixed && !modelProviderAllowed(effectiveProvider)
-      ? '所选模型不适用于目标预设，请重新选择'
-      : null
+    !modelFixed && !choiceAllowed(effectiveChoice) ? '所选模型不适用于目标预设，请重新选择' : null
   const selectedPresetRow =
     effectivePreset.kind === 'preset' ? presetOption(effectivePreset.id) : null
   const presetIssue =
@@ -571,7 +594,9 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       ? routeText(effectiveChoice, `${effectiveChoice.provider}/${effectiveChoice.model}`)
       : effectiveChoice.kind === 'default'
         ? routeText(request.fallback, '部署默认模型')
-        : routeText(request.inherited, '沿用本会话的模型与强度')
+        : effectiveChoice.kind === 'preset'
+          ? '由目标预设决定'
+          : routeText(request.inherited, '沿用本会话的模型与强度')
 
   const effortRouteCard = effortRoute()
   const effortEntryCard = effortRouteCard
@@ -777,6 +802,18 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'default' })
+              setSection(null)
+            }}
+          />
+        ) : null}
+        {presetRestricted() ? (
+          <Entry
+            label={PRESET_MODEL_LABEL}
+            description={`由 ${targetPresetName()} 绑定它自己的默认模型`}
+            badge={effectiveChoice.kind === 'preset' ? CURRENT_BADGE : undefined}
+            busy={busy}
+            onPick={() => {
+              setChoice({ kind: 'preset' })
               setSection(null)
             }}
           />

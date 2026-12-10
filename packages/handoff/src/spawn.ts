@@ -14,6 +14,8 @@ import { debugQuietly, errorTag, warnQuietly } from './diagnostics.js'
 import { COMPLETE_MARKER, PACKAGE_NAME } from './identity.js'
 import { bootstrapPrompt } from './prompt.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
+import type { ModelChoice } from './choice.js'
+import type { PresetKitShim } from './shims.js'
 import { markSpawned, metaPathFor, writeReviewBound } from './meta.js'
 import { targetBriefDir } from './workspace.js'
 import { defaultRoute, sessionRoute, toAgentOptions } from './selection.js'
@@ -52,13 +54,71 @@ function resolveAgentOptions(
   if (choice.kind === 'default') {
     return toAgentOptions(defaultRoute(ctx))
   }
-  return inheritAgentOptions(ctx, agent)
+  if (choice.kind === 'inherit') return inheritAgentOptions(ctx, agent)
+  return undefined
+}
+
+/** The route a choice names, or `undefined` when the target preset is meant to pick it. */
+function routeFor(
+  ctx: Context,
+  agent: Agent,
+  choice: ModelChoice,
+): { provider: string; model: string } | undefined {
+  if (choice.kind === 'model') return choice
+  if (choice.kind === 'default') return defaultRoute(ctx)
+  if (choice.kind === 'inherit') return sessionRoute(agent)
+  return undefined
+}
+
+/** The choice this preset can start from: a stale explicit route fails here, anything else degrades to the deployment default and then to the preset owning its model. */
+function settleChoice(
+  ctx: Context,
+  pending: PendingHandoff,
+  presetId: string | undefined,
+  presetKit: PresetKitShim | undefined,
+): ModelChoice {
+  const choice = pending.choice
+  if (presetId === undefined || presetKit === undefined) return choice
+  const restricted = presetKit.policyFor(presetId)?.models?.allowProviders !== undefined
+  const allowed = (candidate: ModelChoice): boolean => {
+    if (candidate.kind === 'preset') return restricted
+    const route = routeFor(ctx, pending.agent, candidate)
+    return route !== undefined && presetKit.checkModel(presetId, route).allowed
+  }
+  if (allowed(choice)) return choice
+  if (choice.kind === 'model') {
+    const verdict = presetKit.checkModel(presetId, choice)
+    throw new Error(verdict.reason ?? `模型路由不允许用于预设 ${presetId}`)
+  }
+  if (allowed({ kind: 'default' })) return { kind: 'default' }
+  if (restricted) return { kind: 'preset' }
+  throw new Error(`无法为预设 ${presetId} 解析允许的模型路由`)
+}
+
+/** Confirm the preset actually bound a policy-allowed model: only creation reveals it, because a restricted preset chooses its model itself. */
+function boundRouteIssue(
+  presetKit: PresetKitShim | undefined,
+  presetId: string | undefined,
+  restricted: boolean,
+  agent: Agent,
+): string | undefined {
+  if (presetKit === undefined || presetId === undefined || !restricted) return undefined
+  const current = agent.model.current()
+  if (current === undefined) return `预设 ${presetId} 没有为会话绑定模型`
+  const verdict = presetKit.checkModel(presetId, {
+    provider: current.provider,
+    model: current.model,
+  })
+  if (verdict.allowed) return undefined
+  return `预设 ${presetId} 绑定的模型 ${current.provider}/${current.model} 不被策略允许：${verdict.reason ?? ''}`
 }
 
 async function rememberModel(rt: HandoffRuntime, pending: PendingHandoff): Promise<void> {
   if (!pending.rememberModel || rt.preferences === undefined) return
+  const remembered = pending.choice.kind === 'preset' ? undefined : pending.choice
+  if (remembered === undefined) return
   try {
-    const stored = await rt.preferences.write(pending.choice)
+    const stored = await rt.preferences.write(remembered)
     if (!stored) {
       rt.ctx.logger(PACKAGE_NAME).info('no storage domain; handoff model preference not remembered')
     }
@@ -285,27 +345,13 @@ export async function spawnHandoff(
       : `${full.slice(0, rt.maxBriefChars)}\n\n[handoff] 简报超长，已截断至 ${rt.maxBriefChars} 字符；完整内容见 ${briefRef}`
 
   const sessionId = mintSessionId()
-  const agentOptions = resolveAgentOptions(ctx, pending.agent, pending.choice)
   const preset = await mountedPreset(ctx, pending.agent, pending.preset)
   const presetKit = ctx.get('presetKit')
-  if (preset.id !== undefined && presetKit !== undefined) {
-    const policy = presetKit.policyFor(preset.id)
-    const selectedRoute =
-      pending.choice.kind === 'model'
-        ? { provider: pending.choice.provider, model: pending.choice.model }
-        : pending.choice.kind === 'default'
-          ? defaultRoute(ctx)
-          : sessionRoute(pending.agent)
-    const route = selectedRoute ?? policy?.models?.default ?? defaultRoute(ctx)
-    if (route === undefined) {
-      if (policy?.models?.allowProviders !== undefined || policy?.models?.exclusive === true) {
-        throw new Error(`无法为预设 ${preset.id} 解析受限模型路由`)
-      }
-    } else {
-      const verdict = presetKit.checkModel(preset.id, route)
-      if (!verdict.allowed) throw new Error(verdict.reason ?? `模型路由不允许用于预设 ${preset.id}`)
-    }
-  }
+  const choice = settleChoice(ctx, pending, preset.id, presetKit)
+  const agentOptions = resolveAgentOptions(ctx, pending.agent, choice)
+  const policy = preset.id === undefined ? undefined : presetKit?.policyFor(preset.id)
+  const restricted =
+    policy?.models?.allowProviders !== undefined || policy?.models?.exclusive === true
 
   const handle: AgentHandle = await ctx.agents.create({
     sessionId,
@@ -316,6 +362,11 @@ export async function spawnHandoff(
     },
     ...(preset.setup !== undefined ? { setup: preset.setup } : {}),
   })
+  const boundIssue = boundRouteIssue(presetKit, preset.id, restricted, handle.agent)
+  if (boundIssue !== undefined) {
+    await handle.dispose()
+    throw new Error(boundIssue)
+  }
   await markSpawned(metaPathFor(pending.briefPath))
   await rememberModel(rt, pending)
   await attachToWorkspace(rt, pending, sessionId)
