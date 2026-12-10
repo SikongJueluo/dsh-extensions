@@ -63,3 +63,39 @@
 4. 测试：新增 `test/delivery.test.mjs`，扩 `test/client.test.mjs`；补 storybook story。
 5. 独立复核：按契约审 `jj diff -r <base>..<tip>`，最多 3 轮；有阻断先修再送审。
 6. 转入 `loop-iterate`。
+
+## Review
+
+### Reviewed revision
+
+- 第 1 轮：`spzlxwlv..lqnnnvlz`，REWORK，4 阻断：标题投影按对象读导致真实标题全丢（fixture 同步错形状掩盖了它）；投递模式提交被新建配置的 `issueText` 禁用；双 flag 卡片提供投递却忽略答案（挂 triggers 时会误建新会话）；恢复的投递目标不回查 roster（已删/subagent 仍调 `prompt`），且丢 `cwd`、重算 `requestId`。
+- 第 2 轮：`spzlxwlv..vrmnmnsq`，**PASS**，留 3 条非阻断（主卡删除竞态的报错文案、双 flag 分支缺显式 guard、3 个回归断言缺失）。
+- 第 3 轮（用户 UI 反馈后的改版）：`xzqutpzt..ytvotmyx`，REWORK，2 阻断：触屏命中区 36px 低于 44px；`aria-label` 覆盖可见文字（2.5.3）。修复层 `xrmwtmwz` **未再送第 4 轮**（本轮评审预算用尽）。
+- 过程修正：`twkxlroy` 曾把一个测试 flake 修复夹带进 UI 层，事后 `jj split` 拆为 `ytvotmyx`。
+
+### Against expectations
+
+- Met：
+  - 卡片双模式互斥：`switches to delivery mode and submits the picked session only`（存在→隐藏→恢复 + `aria-pressed` 翻转 + payload `{mode:'session', sessionId}`）。
+  - 会话选择器：标题/路径搜索、空 roster 说明与「无选择拒绝提交」、`--to Cold` 端到端标题解析。
+  - 投递链路：`prompt` 恰一次、`mode:'queue'`、内容含 `[handoff]` 与源会话与简报；`createdAgents` 与 agency 调用均为 0。
+  - 幂等：sidecar 存 `handoff:stored-key`（≠ 派生值）并断言重投沿用。
+  - 失败可见：已删 / subagent 目标 → 报错、`prompt` 0 次、sidecar 未标记。
+  - 新建回归：既有 host/vitest 用例全绿；无 `sessionController` 时无切换控件。
+  - 门禁：`pnpm check:quality` 14 步全绿；host 34 项、vitest 35 项通过（含新增 a11y 检查）。
+- Not met：自动化项无。Manual（观感）用户已确认满意；重启后的实机验收由用户延后自行完成。
+- Carried（并入下一轮）：
+  - `--to` 不支持带空格的标题（引号被当普通字符），只能 id 或单词片段；
+  - 主卡「快照与点击之间目标被删」的报错文案不分场景；
+  - 双 flag 分支缺显式 delivery guard（目前靠 channel 校验兜住）；
+  - 缺 3 个回归断言（`issueText` 存在时切投递仍可提交、跨工作区提示、主卡 `--model`+delivery 拒绝）；
+  - `xrmwtmwz` 未独立复核；
+  - 触屏 44px 仍是文档规则而非自动检查（命名规则已自动化）。
+
+### Environment and harness
+
+- `scripts/story-shot.mjs` 默认输出改到 `.tmp/shots/`：原来默认 `$DSH_SCRATCH` 在 bash 里是沙箱内拼法，文件工具看不到；放到构建产物目录又会被 `check:quality` 的 `build:storybook` 清掉。两处都改为不会被门禁碰的位置，并打印绝对路径；AGENTS.md 的 `pnpm shot` 一行同步。
+- 新增 `packages/handoff/test/a11y.test.mjs`：axe 查「控件有可访问名称」，另加本仓的 label-in-name 检查（可见文本逐段必须出现在可访问名称里）；用「把 `aria-label` 改回『切换交接目标』」做负向对照，确认会报 `hides "新建"/"投递"`。触屏尺寸不在其中（jsdom 无布局）。
+- `docs/decisions/review-budget.md`：3 轮预算按验收基准计；PASS 之后的用户驱动改版只走门禁 + 自审并记录，或并入下一轮契约。
+- AGENTS.md 两行：客户端纪律补「可访问名称必须包含可见文字 + 状态用 aria-pressed/aria-checked」；关键概念补「`projections.values.<key>` 是扁平值，不是事件对象」。
+
