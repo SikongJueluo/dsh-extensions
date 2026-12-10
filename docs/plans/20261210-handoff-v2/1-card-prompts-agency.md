@@ -1,0 +1,69 @@
+# Loop contract: handoff 卡片交互、英文简报与执行形态开关（含受限预设）
+
+## Final goal
+
+`/handoff` 成为任意两个会话之间一键续力的通用通道：目标可以是新会话或已有会话，执行形态（模型 / 强度 / 预设 / 工作区 / Team 模式 / goal / 审核循环）一次选清，简报按 matt 规范用英文写成自包含文档，卡片每一步都能反悔。
+
+## Starting point
+
+- 卡片是单页配置：模型、强度、预设、工作区四行 + 自动审核开关，默认值预填，「更改」内联展开子选择器。选完模型直接回摘要，改强度必须再点一次「更改」。
+- 子选择器的关闭钮是 `Dialog` 的 `BaseDialog.Close`，走 `handleDialogClose → cancel()`：点中即取消整个交接；唯一可见的返回是页脚右下角「返回配置」。
+- `brief.ts` 的六节骨架与 `prompt.ts` 的 bootstrap 提示词是中文。
+- 宿主已有可编程开关：`ctx.agentTeams.setEnabled(agent, enabled)`、`ctx.goals.create(agent, { objective })`；两者失败不阻断会话创建。
+- `ctx.agents.create` 走 `agents.register → announce(agent, 'startup')`，即 handoff 新建会话的 `agent/created` 源是 `startup`，`create` 会 await 串行 listener 后才放行首条 prompt。preset-kit 的默认模型钩子与 ACP 的 `bindDefaultModel` 都监听这个事件。
+- 受限预设（ACP：`allowProviders: [acp-<backend>], exclusive: true`）没有声明 `models.default`；`spawn.ts` 在创建前用 `checkModel` 校验路由并抛错，所以在「受限预设 + 未显式选允许模型」时交接根本走不到预设自己绑模型那一步。反方向（ACP 会话 → 不受限预设）同样被 exclusive 规则挡住。
+- 宿主目录 `LlmModelInfo` 不携带「哪个模型是默认」的标记，`ctx.llm` 侧无法还原 ACP backend 声明的默认模型。
+
+## Minimum closed loop
+
+- Endpoint：`/handoff` 从普通会话或受限预设会话发起，都具备以下行为：
+  - 选到带思考强度的模型后直接进入强度选择，选完回摘要；
+  - 子选择器标题栏左侧「返回」回到摘要且不取消交接，只有摘要页的 X（及摘要页 Esc）取消；
+  - 简报与首条 prompt 是英文，带 matt 规范要素；
+  - 卡片带 agent team / goal 两个开关，勾了就在新会话首条 prompt 之前真的开启，失败降级为通知；
+  - 目标预设受限时多一种「由目标预设决定」的模型选择，交接把模型绑定交给预设，创建后复核，不允许则回滚并报明确错误。
+- Boundary（本轮不做）：
+  - 交接给已存在的会话（复用上下文窗口）；
+  - 新建 jj workspace（只保留现有「选已注册工作区」）；
+  - 让 acp-provider 用持久化目录缓存声明 `models.default`；
+  - 从 ACP 会话发起交接的实机验证（需要 `agy` / `qodercli` 登录态）；
+  - 记住模型的写入规则调整（链式解析后 exclusive 路由留在记忆里不再造成阻断）。
+
+## Principle and decisions
+
+- **模型选择新增语义 `{ kind: 'preset' }`（由目标预设决定）**，与现有 `inherit` / `default` / `model` 并列，出现在浏览器 payload 与 sidecar meta 里。受限预设（`models.allowProviders` 或 `models.exclusive` 生效）的默认选择就是它。
+- **spawn 对 `preset` 选择不塞 provider/model**：`agents.create` 不带路由，由 `agent/created` 时预设自己绑（preset-kit 的 `models.default`，或 ACP 适配器的 backend 默认模型）。创建完成后读 `agent.model.current()`：策略允许即成功；不允许或为空则 `handle.dispose()` 回滚，抛出点名预设的错误。创建前不再为受限预设抛错。
+- **默认选择的解析链（客户端与宿主同一顺序）**：继承当前会话（策略允许时）→ 部署默认路由（策略允许时）→ 由目标预设决定（仅受限预设）→ 目录里第一个允许的模型。整条链都不成立才报错。
+- **「由目标预设决定」时卡片不显示具体模型名**：显示「由 <预设名> 决定」。首次运行没有 ACP 目录缓存时，卡片不能提前显示具体模型，这是本轮接受的代价。
+- **开关默认关，能力检测驱动**：`agentTeams` / `goals` service 缺失时卡片不显示对应开关；host 端遇到缺失只写一行通知，交接继续。
+- **英文提示词保留现有六节骨架**（Task / Current state / Key decisions / Files / Next steps / Open questions），新增 matt 要素：写下时间与入口、状态可能已变、Suggested skills、已有 artifact 不重复生成、凭据脱敏、按 Task 定制。
+- **`Dialog` 组件加一个返回位**：子页在标题栏左侧渲染「← 返回」，子页不渲染关闭钮；摘要页保留关闭钮（X = 取消）。Esc 在子页等同返回，在摘要页等同取消。
+- 复用既有链路：模型目录、sidecar 重试闸门、审核绑定、工作区选择都不改语义。
+
+## Acceptance
+
+- Automated:
+  - Command: `pnpm typecheck` + `pnpm -C packages/handoff test` + `pnpm lint` + `pnpm check:comments`；动过客户端产物再跑 `pnpm check`。
+  - Cases:
+    - 卡片（`test/client.test.mjs`）：点带 efforts 的模型项 → 强度选项同页出现；选 effort → 回摘要且 `choose` payload 为 `{kind:'model', provider, model, reasoningEffort}`。
+    - 卡片：模型/强度子页点「返回」→ 回摘要，`cancel` 与 `choose` 均 0 次；摘要页 X → `cancel` 1 次；子页 Esc = 返回且不取消。
+    - 简报（新增 `test/brief.test.mjs`）：`briefInstruction()` 与 `bootstrapPrompt()` 输出无中文字符（`/[\u4e00-\u9fff]/` 不匹配），且含 `written at`（ISO 时间）、`Suggested skills`、`may have changed`、`do not duplicate`、凭据脱敏、按 Task 定制的措辞。
+    - Team 开关（`test/preferences-presets.test.mjs`）：payload `team: true` → 对新 agent 调 `agentTeams.setEnabled(agent, true)` 一次且在首条 `followup` 之前；未勾 → 0 次；service 缺失 → 交接成功且源会话收到一条降级通知。
+    - Goal 开关：payload `goal: true` → `goals.create(agent, { objective: task })` 一次且在首条 `followup` 之前；实现抛错 → 交接成功且通知可见。
+    - 受限预设 spawn：choice `{kind:'preset'}` → `agents.create` 的 agentOptions 不含 provider/model；`model.current()` 返回允许路由 → 成功；返回不允许路由或空 → `handle.dispose()` 一次并抛出含预设名的错误。
+    - 受限预设卡片：目录里没有允许 provider 的模型 → 默认选择 `{kind:'preset'}`，不出现「所选模型不适用于目标预设」，提交 payload 为 `{kind:'preset'}`。
+    - 反方向：origin 路由为 exclusive、目标预设不受限 → 默认选择解析到部署默认，提交成功。
+    - 回归：现有 host 与 client 测试全部保持绿色；被本轮语义主动改写的用例限于「exclusive source routes are rejected…」与「handoff defaults its target preset and blocks a disallowed route…」，改写后断言链式解析结果。
+- Default behaviour:
+  - 安装后默认：team / goal 两开关默认关，不改变现有交接结果；受限预设的模型行默认「由目标预设决定」；普通会话之间的交接与今天完全一致。
+  - 依赖缺失时降级：无 `presetKit` 时不做策略校验（沿用今天行为）；无 `agentTeams` / `goals` 时隐藏开关、host 端只通知；无模型目录时受限预设仍可交接（走预设绑模型），普通预设沿用记忆/继承。
+- Manual（仅审美判断）：卡片首次打开时模型行与强度链的观感、以及「返回」按钮位置是否自然——交付时附 1–2 张截图。
+
+## Key path
+
+1. 卡片交互：`packages/ui` 的 `Dialog` 加返回位与关闭钮抑制；`client/index.tsx` 把模型选择改成「模型 → 强度」连续两段、子页返回、摘要页取消；同步 `test/client.test.mjs`。
+2. 英文提示词：`brief.ts` / `prompt.ts` 换成英文并补 matt 要素；新增 `test/brief.test.mjs`。
+3. 执行形态开关：wire 加 `team` / `goal`；`shims.d.ts` 加 `agentTeams` / `goals` 最小面；`spawn.ts` 在首条 prompt 前开启并降级通知；卡片加两行开关；扩 `test/preferences-presets.test.mjs`。
+4. 受限预设：`choice.ts` 加 `preset` 选择；客户端与 `command.ts` 的默认解析改成链式；`spawn.ts` 去掉创建前抛错，改为创建后复核 + 回滚；补上述用例。
+5. 独立复核：实现与自动化验收通过后，开一个未参与实现的 subagent，按本契约审代码与测试；有阻断问题就修，最多 3 轮，记录被审的 change id 并在结论落地前冻结该层。
+6. 转入 `loop-iterate` 复盘。
