@@ -90,6 +90,7 @@ function makeHost({ domains, presets, catalog = CATALOG, putFails = false } = {}
     modelSelections: new Map(),
     followups: new Map(),
     routes: [],
+    agency: [],
     domains,
   }
   const storageDomain = {
@@ -214,6 +215,7 @@ async function boot({
   withSessionController = true,
   userQuestions,
   llm,
+  agency,
   pickTimeoutMs = 120000,
 } = {}) {
   const host = makeHost({ domains, presets, catalog, putFails })
@@ -225,6 +227,30 @@ async function boot({
   }
   if (presets !== undefined) root.provide('agentPresets', presets)
   if (userQuestions !== undefined) root.provide('userQuestions', userQuestions)
+  if (agency !== undefined) {
+    root.provide('agentTeams', {
+      async setEnabled(agent, enabled) {
+        host.state.agency.push({
+          kind: 'team',
+          agent,
+          enabled,
+          followups: host.state.followups.get(String(agent.id))?.length ?? 0,
+        })
+        if (agency === 'reject-team') throw new Error('team unavailable (test)')
+      },
+    })
+    root.provide('goals', {
+      create(agent, request) {
+        host.state.agency.push({
+          kind: 'goal',
+          agent,
+          request,
+          followups: host.state.followups.get(String(agent.id))?.length ?? 0,
+        })
+        return { ref: { id: 'goal-1', revision: 1 } }
+      },
+    })
+  }
   if (llm !== undefined) root.provide('llm', llm)
   const config = {
     ...handoffPlugin.Config({}),
@@ -1226,6 +1252,112 @@ test('a sidecar written before presets existed still retries and inherits the or
     )
     assert.deepEqual(meta.preset, { kind: 'inherit' })
     assert.equal(typeof meta.spawnedAt, 'number')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('the card opens agent team and a goal before the first prompt', async () => {
+  const domains = new Map()
+  const presets = makePresets()
+  const { host } = await boot({ domains, presets, agency: 'ok' })
+  try {
+    const origin = await originFixture(host, 'agency-on')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'team task')
+    const pick = await answerPick(host, {
+      kind: 'model',
+      provider: 'prov',
+      model: 'reasoner',
+      reasoningEffort: 'low',
+      preset: { kind: 'inherit' },
+      team: true,
+      goal: true,
+    })
+    assert.deepEqual(pick.agency, { team: true, goal: true })
+    const started = await pending
+    assert.equal(started.kind, 'success', JSON.stringify(started))
+    assert.ok(started.text.includes('Agent team'), started.text)
+    assert.ok(started.text.includes('Goal'), started.text)
+
+    const { created } = await completeBrief(host, 'origin-agency-on')
+    const sessionId = String(created.sessionId)
+    const calls = await until(
+      () => (host.state.agency.length >= 2 ? host.state.agency : undefined),
+      3000,
+      'agency calls',
+    )
+    const teamCall = calls.find((call) => call.kind === 'team')
+    const goalCall = calls.find((call) => call.kind === 'goal')
+    assert.equal(teamCall.enabled, true)
+    assert.equal(String(teamCall.agent.id), sessionId)
+    assert.equal(teamCall.followups, 0, 'team switches on before the first prompt')
+    assert.deepEqual(goalCall.request, { objective: 'team task' })
+    assert.equal(String(goalCall.agent.id), sessionId)
+    assert.equal(goalCall.followups, 0, 'the goal exists before the first prompt')
+    assert.equal(host.state.followups.get(sessionId).length, 1, 'exactly the bootstrap prompt')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('agency flags on a composition without the services keep the handoff and say so', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets })
+  try {
+    const origin = await originFixture(host, 'agency-missing')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'plain task')
+    const pick = await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      team: true,
+      goal: true,
+    })
+    assert.equal(pick.agency, undefined, 'no services, no rows advertised')
+    const started = await pending
+    assert.equal(started.kind, 'success', JSON.stringify(started))
+    const { created } = await completeBrief(host, 'origin-agency-missing')
+    const text = await until(
+      () => {
+        const notices = host.state.followups.get('origin-agency-missing') ?? []
+        const joined = notices.map((message) => message.content[0].text).join('\n')
+        return joined.includes('Agent team') ? joined : undefined
+      },
+      3000,
+      'agency degradation notices',
+    )
+    assert.ok(text.includes('Agent team'), text)
+    assert.ok(text.includes('Goal'), text)
+    assert.equal(host.state.agency.length, 0)
+    assert.equal(host.state.followups.get(String(created.sessionId)).length, 1)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a rejected team switch costs a notice, not the handoff', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, agency: 'reject-team' })
+  try {
+    const origin = await originFixture(host, 'agency-reject')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'reject task')
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, team: true })
+    const started = await pending
+    assert.equal(started.kind, 'success', JSON.stringify(started))
+    await completeBrief(host, 'origin-agency-reject')
+    const text = await until(
+      () => {
+        const notices = host.state.followups.get('origin-agency-reject') ?? []
+        const joined = notices.map((message) => message.content[0].text).join('\n')
+        return joined.includes('交接继续') ? joined : undefined
+      },
+      3000,
+      'rejected team notice',
+    )
+    assert.ok(text.includes('Agent team'), text)
+    assert.ok(text.includes('交接继续'), text)
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }

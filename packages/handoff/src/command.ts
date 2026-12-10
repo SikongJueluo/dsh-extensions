@@ -176,6 +176,14 @@ function choiceForPreset(
   return choice
 }
 
+/** Which execution-shape toggles this composition can honour: an absent service hides its row instead of failing after the brief. */
+function agencyOffer(ctx: Context): { team?: boolean; goal?: boolean } | undefined {
+  const team = ctx.get('agentTeams') !== undefined
+  const goal = ctx.get('goals') !== undefined
+  if (!team && !goal) return undefined
+  return { ...(team ? { team: true } : {}), ...(goal ? { goal: true } : {}) }
+}
+
 /** Dialog outcome: a resolved choice plus its workspace/preset verdicts, or a cancellation. `confirmedModel` is true only when a human explicitly answered the model question; a timeout or a missing answerer settles the default but must never be remembered as a preference. */
 type AskOutcome =
   | {
@@ -184,6 +192,8 @@ type AskOutcome =
       workspace: WorkspacePick
       preset?: PresetChoice
       review?: ReviewPick
+      team?: boolean
+      goal?: boolean
       confirmedModel: boolean
     }
   | { kind: 'cancel'; reason?: string }
@@ -560,6 +570,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
   const inherited = sessionRoute(agent)
   const fallback = defaultRoute(ctx)
   const channel = rt.channel
+  const agency = agencyOffer(ctx)
 
   /** Finish a card-path pick: ask for a preset only when the resolved default cannot mount, then return the one verdict the caller persists. */
   const finish = async (
@@ -635,6 +646,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
           ? {}
           : { previous: { workspaceId: previous.workspaceId } }),
         ...(reviewWire === undefined ? {} : { review: reviewWire }),
+        ...(agency === undefined ? {} : { agency }),
       },
       rt.pickTimeoutMs,
     )
@@ -646,6 +658,8 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         workspace: outcome.workspace,
         ...(outcome.preset === undefined ? {} : { preset: outcome.preset }),
         ...(outcome.review === undefined ? {} : { review: outcome.review }),
+        ...(outcome.team ? { team: true } : {}),
+        ...(outcome.goal ? { goal: true } : {}),
         confirmedModel: true,
       }
     }
@@ -975,6 +989,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       let preset: PresetChoice
       let target: HandoffTarget
       let dialogReview: ReviewPick | undefined
+      let teamOn = false
+      let goalOn = false
       let confirmedModel = false
       const taskLabel = retry ? `重试：${taskText}` : taskText
       const reviewOpen = reviewWire !== undefined && reviewWire.fixed !== true
@@ -1015,6 +1031,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             return outcome.reason === undefined ? ok('Handoff cancelled.') : fail(outcome.reason)
           }
           if (outcome.review?.enabled === true) dialogReview = outcome.review
+          teamOn = outcome.team === true
+          goalOn = outcome.goal === true
           preset = outcome.preset ?? defaultPreset
         }
       } else if (config.confirm !== false) {
@@ -1039,6 +1057,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         choice = flagChoice ?? outcome.choice
         preset = outcome.preset ?? defaultPreset
         dialogReview = outcome.review
+        teamOn = outcome.team === true
+        goalOn = outcome.goal === true
         confirmedModel = outcome.confirmedModel
         const resolved = flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace))
         if ('error' in resolved) return fail(resolved.error)
@@ -1125,6 +1145,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           choice,
           preset,
           rememberModel,
+          team: teamOn,
+          goal: goalOn,
           ...(review === undefined ? {} : { review }),
           startedAt: Date.now(),
           stop: () => {},
@@ -1155,6 +1177,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
               : [
                   `- Auto review: 已请求（最多 ${review.maxRounds} 轮）——绑定随新会话创建进行，成功后本会话标题栏出现「触发」状态；失败会在此通知并降级普通交接`,
                 ]),
+            ...(teamOn ? ['- Agent team: 新会话首条 prompt 之前开启'] : []),
+            ...(goalOn ? ['- Goal: 新会话首条 prompt 之前创建并激活'] : []),
           ].join('\n'),
         )
       }
@@ -1199,6 +1223,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         choice,
         preset,
         rememberModel,
+        team: teamOn,
+        goal: goalOn,
         ...(review === undefined ? {} : { review }),
         startedAt: Date.now(),
         stop: () => {},
@@ -1232,6 +1258,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             : [
                 `- Auto review: 已请求（最多 ${review.maxRounds} 轮）——绑定随新会话创建进行，成功后本会话标题栏出现「触发」状态；失败会在此通知并降级普通交接`,
               ]),
+          ...(teamOn ? ['- Agent team: 新会话首条 prompt 之前开启'] : []),
+          ...(goalOn ? ['- Goal: 新会话首条 prompt 之前创建并激活'] : []),
           crossWorkspace
             ? `The new session appears in workspace "${target.title}" once the brief is complete (timeout ${Math.round(rt.timeoutMs / 1000)}s).`
             : `The new session appears in this workspace's sidebar (title "Handoff: …") once the brief is complete (timeout ${Math.round(rt.timeoutMs / 1000)}s).`,

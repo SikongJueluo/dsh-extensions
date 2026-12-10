@@ -115,6 +115,7 @@ interface ChoiceRequestWire {
   fixedWorkspace?: WorkspaceWire
   previous?: { workspaceId?: string }
   review?: { defaultRounds: number; enabled?: boolean; fixed?: boolean }
+  agency?: { team?: boolean; goal?: boolean }
 }
 
 interface RpcResult {
@@ -304,6 +305,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [choice, setChoice] = useState<ModelChoice | null>(null)
   const [presetPick, setPresetPick] = useState<PresetChoice | null>(null)
   const [wsPick, setWsPick] = useState<string | null>(null)
+  const [agency, setAgency] = useState({ team: false, goal: false })
   const reviewOffer = request.review ?? null
   const reviewFixed = reviewOffer?.fixed === true
   const [review, setReview] = useState({
@@ -526,6 +528,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     if (needsWorkspace()) payload.workspace = effectiveWorkspace()
     if (presetBlock) payload.preset = effectivePreset
     if (reviewOffer) payload.review = { enabled: review.enabled, rounds: review.rounds }
+    if (request.agency?.team === true && agency.team) payload.team = true
+    if (request.agency?.goal === true && agency.goal) payload.goal = true
     operations
       .choose(request.id, payload)
       .then((result) => {
@@ -649,6 +653,29 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       </label>
     )
 
+  /** One execution-shape switch the composition can honour; absent services keep their row off the card. */
+  function agencyRow(key: 'team' | 'goal', label: string, onText: string) {
+    if (request.agency?.[key] !== true) return null
+    return (
+      <label
+        key={key}
+        htmlFor={`dsh-handoff-${key}-toggle`}
+        className={cn(
+          'dshx:flex dshx:min-h-11 dshx:cursor-pointer dshx:items-center dshx:gap-2.5 dshx:px-2 dshx:py-1.5',
+        )}
+      >
+        <span className={FIELD_LABEL_CLASS}>{label}</span>
+        <span className={FIELD_VALUE_CLASS}>{agency[key] ? onText : '关闭'}</span>
+        <Switch
+          id={`dsh-handoff-${key}-toggle`}
+          checked={agency[key]}
+          onCheckedChange={(checked) => setAgency({ ...agency, [key]: checked })}
+          className="dshx:shrink-0"
+        />
+      </label>
+    )
+  }
+
   function summaryBody() {
     return (
       <div className="dshx:divide-y dshx:divide-border">
@@ -689,6 +716,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           />
         ) : null}
         {reviewRow}
+        {agencyRow('team', 'Agent team', '新会话启用 Team 模式')}
+        {agencyRow('goal', 'Goal', '按任务创建并激活 goal')}
       </div>
     )
   }

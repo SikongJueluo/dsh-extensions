@@ -216,6 +216,54 @@ function notifyOrigin(rt: HandoffRuntime, pending: PendingHandoff, text: string)
   }
 }
 
+/** Turn on the execution shapes the confirmed card asked for; a missing service or a rejection costs a notice, never the handoff. */
+async function openAgency(
+  rt: HandoffRuntime,
+  pending: PendingHandoff,
+  agent: Agent,
+): Promise<void> {
+  if (pending.team) {
+    const teams = rt.ctx.get('agentTeams')
+    if (teams === undefined) {
+      notifyOrigin(
+        rt,
+        pending,
+        '[handoff] Agent team 未开启：宿主没有 agent-teams 服务，交接已继续。',
+      )
+    } else {
+      try {
+        await teams.setEnabled(agent, true)
+      } catch (error) {
+        warnQuietly(
+          rt.ctx.logger(PACKAGE_NAME),
+          'handoff team enable failed for %s (%s)',
+          pending.briefPath,
+          errorTag(error),
+        )
+        notifyOrigin(rt, pending, `[handoff] Agent team 开启失败（${errorTag(error)}），交接继续。`)
+      }
+    }
+  }
+  if (pending.goal) {
+    const goals = rt.ctx.get('goals')
+    if (goals === undefined) {
+      notifyOrigin(rt, pending, '[handoff] Goal 未创建：宿主没有 goals 服务，交接已继续。')
+    } else {
+      try {
+        goals.create(agent, { objective: pending.task })
+      } catch (error) {
+        warnQuietly(
+          rt.ctx.logger(PACKAGE_NAME),
+          'handoff goal create failed for %s (%s)',
+          pending.briefPath,
+          errorTag(error),
+        )
+        notifyOrigin(rt, pending, `[handoff] Goal 创建失败（${errorTag(error)}），交接继续。`)
+      }
+    }
+  }
+}
+
 /**
  * Create the fresh session and hand it the brief as its first turn.
  * @returns the new session id.
@@ -272,6 +320,8 @@ export async function spawnHandoff(
   await rememberModel(rt, pending)
   await attachToWorkspace(rt, pending, sessionId)
   const review = await bindReview(rt, pending, sessionId)
+
+  await openAgency(rt, pending, handle.agent)
 
   handle.agent.followup(
     createUserMessage({

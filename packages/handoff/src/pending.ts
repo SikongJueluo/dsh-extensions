@@ -22,6 +22,8 @@ export interface PendingHandoff {
   readonly choice: ModelChoice
   readonly preset: PresetChoice
   readonly rememberModel: boolean
+  readonly team: boolean
+  readonly goal: boolean
   readonly review?: { readonly maxRounds: number }
   readonly startedAt: number
   stop: () => void

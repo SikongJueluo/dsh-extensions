@@ -77,6 +77,10 @@ export interface ChoiceRequestWire {
     readonly enabled?: boolean
     readonly fixed?: boolean
   }
+  readonly agency?: {
+    readonly team?: boolean
+    readonly goal?: boolean
+  }
 }
 
 /** The workspace verdict riding a choice: `'origin'` (the literal the callers compare against) or a registry id. */
@@ -96,6 +100,8 @@ export type ChoiceOutcome =
       workspace: WorkspacePick
       preset?: PresetChoice
       review?: ReviewPick
+      team: boolean
+      goal: boolean
     }
   | { kind: 'cancel' }
 
@@ -154,7 +160,14 @@ function parseChoice(
   defaultReviewRounds: number | undefined,
   presetBlock: PresetRequestWire | undefined,
 ):
-  | { choice: ModelChoice; workspace: WorkspacePick; preset?: PresetChoice; review?: ReviewPick }
+  | {
+      choice: ModelChoice
+      workspace: WorkspacePick
+      preset?: PresetChoice
+      review?: ReviewPick
+      team: boolean
+      goal: boolean
+    }
   | undefined {
   if (!isRecord(value)) return undefined
   const record = value
@@ -178,6 +191,8 @@ function parseChoice(
     workspace: raw ?? 'origin',
     ...(preset === undefined ? {} : { preset }),
     ...(review === undefined ? {} : { review }),
+    team: record.team === true,
+    goal: record.goal === true,
   }
 }
 
@@ -223,6 +238,7 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
             ...(entry.fixedWorkspace === undefined ? {} : { fixedWorkspace: entry.fixedWorkspace }),
             ...(entry.previous === undefined ? {} : { previous: entry.previous }),
             ...(entry.review === undefined ? {} : { review: entry.review }),
+            ...(entry.agency === undefined ? {} : { agency: entry.agency }),
           })
         }
         return { requests }
@@ -239,6 +255,8 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
           workspace: parsed.workspace,
           ...(parsed.preset === undefined ? {} : { preset: parsed.preset }),
           ...(parsed.review === undefined ? {} : { review: parsed.review }),
+          team: parsed.team,
+          goal: parsed.goal,
         })
         return settled ? { ok: true } : { ok: false, message: 'request is no longer pending' }
       }

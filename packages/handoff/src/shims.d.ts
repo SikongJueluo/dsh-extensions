@@ -3,6 +3,7 @@
  * @module dsh-handoff/shims
  */
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 
 /** One declared preset as the registry reports it (activation failures included). */
 export interface AgentPresetSummary {
@@ -69,11 +70,28 @@ export interface TriggerBindingsShim {
   }): Promise<{ bindingId: string; runId: string }>
 }
 
+/** Minimal `ctx.agentTeams` surface (dsh-agent-team): the fresh session is its own root, so the card may switch Team mode on for it. */
+export interface AgentTeamsShim {
+  /** Save the root session's Team selection; rejects for a descendant. */
+  setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
+}
+
+/** Minimal `ctx.goals` surface (dsh-goal): one armed goal on the fresh session, owned by the same session log. */
+export interface GoalsShim {
+  /** Create and arm a goal for one live agent. */
+  create(
+    agent: Agent,
+    request: { readonly objective: string; readonly maxGoalRounds?: number },
+  ): unknown
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     agentPresets?: AgentPresetsShim
     agentDefaultModel?: AgentDefaultModelShim
     presetKit?: PresetKitShim
     triggerBindings?: TriggerBindingsShim
+    agentTeams?: AgentTeamsShim
+    goals?: GoalsShim
   }
 }

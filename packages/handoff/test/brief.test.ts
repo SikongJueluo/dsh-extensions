@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { briefInstruction, continueInstruction } from '../src/brief.js'
 import { bootstrapPrompt } from '../src/prompt.js'
 
-const CJK = /[\u4e00-\u9fff]/
+const CJK = /[\u4E00-\u9FFF]/u
 
 const BRIEF_PATH = '/tmp/handoff-20261210-160000.md'
 const TASK = 'fix the flaky build'

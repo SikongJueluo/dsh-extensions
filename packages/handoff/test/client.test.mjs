@@ -459,6 +459,35 @@ describe('confirmation card', () => {
     )
   })
 
+  it('offers the execution-shape switches the host advertises', async () => {
+    const ops = operations()
+    await renderPicker(ops, request({ agency: { team: true } }))
+    expect(textOf(container)).toContain('Agent team')
+    expect(textOf(container)).not.toContain('Goal')
+    const toggle = container.querySelector('#dsh-handoff-team-toggle')
+    expect(toggle).not.toBeNull()
+    await act(async () => {
+      toggle.click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith('req-1', {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      review: { enabled: false, rounds: 5 },
+      team: true,
+    })
+  })
+
+  it('keeps the execution-shape switches off a composition that cannot honour them', async () => {
+    await renderPicker(operations(), request())
+    expect(textOf(container)).not.toContain('Agent team')
+    expect(textOf(container)).not.toContain('Goal')
+  })
+
   it('submits the selected target preset with the target policy default model', async () => {
     const ops = operations({
       groups: [
