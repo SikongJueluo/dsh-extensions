@@ -1394,8 +1394,9 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           if (baselineFor(workspaceCreate, outcome.createWorkspace.from) === undefined) {
             return fail(
               `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在可选基线里：${
-                workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
-                '(无)'
+                workspaceCreate?.baselines
+                  .map((baseline) => baseline.from ?? '(HEAD)')
+                  .join('、') ?? '(无)'
               }`,
             )
           }
