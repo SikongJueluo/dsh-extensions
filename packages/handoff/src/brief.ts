@@ -23,25 +23,33 @@ export function timestampSlug(date: Date): string {
 }
 
 const BRIEF_SECTIONS = [
-  'Markdown 六节：',
-  '- Goal：本会话总目标',
-  '- Current state：进展与工作区现状（已改文件、未完成项）',
-  '- Key decisions：关键决策与理由',
-  '- Files：关键文件/路径及状态',
-  '- Next steps：后续步骤（有序）',
-  '- Open questions：待用户确认的事项',
+  'Write Markdown with these sections, in this order:',
+  '- Written at: one ISO 8601 line with the moment you wrote this brief.',
+  '- Goal: what this session set out to achieve.',
+  '- Current state: progress so far and the workspace as it stands (files changed, work unfinished).',
+  '- Key decisions: choices made and why.',
+  '- Files: key paths and the state of each.',
+  '- Next steps: ordered actions for the successor.',
+  '- Suggested skills: the skills the successor should load before acting, by exact name.',
+  '- Open questions: anything that still needs the user.',
+  '',
+  'Rules:',
+  '- Tell the successor that every claim was true when written but state (branches, PRs, issues, running jobs) may have moved on, and to check before acting on it.',
+  '- Do not duplicate content already captured in other artifacts (specs, plans, ADRs, issues, commits, diffs): reference them by path or URL instead.',
+  '- Redact sensitive information: never paste API keys, passwords, tokens, or personal data.',
+  '- Tailor the brief to the Task at the end of this prompt: the successor sees this file and nothing else.',
 ]
 
 /** The closing requirements shared by both instruction variants. */
 function instructionTail(task: string, maxBriefChars: number): string[] {
   return [
     '',
-    '末尾追加原样任务：',
+    'Append the task verbatim as the last section:',
     '',
     '## Task',
     task,
     '',
-    `要求：不超过约 ${maxBriefChars} 字符；文件最后一行单独写 ${COMPLETE_MARKER}；写完后只回一行确认，不做其他事。`,
+    `Keep it under roughly ${maxBriefChars} characters. Write ${COMPLETE_MARKER} alone on the final line, then reply with one confirmation line and do nothing else.`,
   ]
 }
 
@@ -51,7 +59,7 @@ function crossNoteFor(cross: { title: string } | undefined): string[] {
     ? []
     : [
         '',
-        `注意：本次交接目标是另一个工作区（${cross.title}）。后继会话对上文路径只读、且其来源分支工作区日后可能被清理，关键文件内容请直接摘录进简报而非只给路径。`,
+        `Note: this handoff targets another workspace (${cross.title}). The successor sees the paths above as read-only, and this branch's workspace may be cleaned up later: quote the essential file contents into the brief instead of only naming paths.`,
       ]
 }
 
@@ -63,7 +71,7 @@ export function briefInstruction(
   cross?: { title: string },
 ): string {
   return [
-    `[handoff] /handoff 触发会话交接。本回合唯一任务：写一份交接简报到 ${briefPath}，供下一个没有本会话历史的新会话接手——简报必须自包含。`,
+    `[handoff] /handoff triggered a session handoff. This turn has one job: write a handoff brief to ${briefPath} for a fresh session that has none of this conversation's history. The brief must stand on its own.`,
     '',
     ...BRIEF_SECTIONS,
     ...crossNoteFor(cross),
@@ -79,7 +87,7 @@ export function continueInstruction(
   cross?: { title: string },
 ): string {
   return [
-    `[handoff] /handoff 重试：交接简报已部分写于 ${briefPath}（上次超时未完成）。本回合唯一任务：读取该文件，在已有内容基础上补完——已写且仍准确的各节保留原样，只补齐缺失或过时的部分。`,
+    `[handoff] /handoff retry: the handoff brief is partly written at ${briefPath} (the previous attempt timed out). This turn has one job: read that file and finish it in place. Keep every section that is already written and still accurate, and fill in only what is missing or stale.`,
     '',
     ...BRIEF_SECTIONS,
     ...crossNoteFor(cross),

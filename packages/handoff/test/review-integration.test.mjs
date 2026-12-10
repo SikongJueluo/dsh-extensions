@@ -435,7 +435,7 @@ test('dialog path: the review verdict from the browser binds with its budget', a
       3000,
       'first prompt',
     )
-    assert.ok(firstPrompt.content[0].text.includes('预算 8 轮'))
+    assert.ok(firstPrompt.content[0].text.includes('8 rounds'), firstPrompt.content[0].text)
   } finally {
     await rm(new URL('./.smoke-review-ws/dialog', import.meta.url), {
       recursive: true,
