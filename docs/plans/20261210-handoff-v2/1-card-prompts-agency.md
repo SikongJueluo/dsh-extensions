@@ -88,7 +88,7 @@
   - 执行形态：team/goal 开关按能力检测出现，spawn 在首条 prompt 前开启（`followups: 0` 断言），缺失/失败只通知；重试经 sidecar + `agencyOn` 预填保留选择。
   - 受限预设：`{kind:'preset'}` 语义贯通 client/wire/sidecar；spawn 不预设路由、创建后复核、失败 dispose 且错误点名会话；链式解析覆盖反向与目录兜底。
   - 回归：host 27 项、vitest 30 项、smoke 全绿；`pnpm check:quality` 14 步全绿。
-- Not met：自动化项无。Manual 项（卡片观感、返回位是否自然）待用户重启宿主后实机确认；样本见两张 storybook 截图（`handoff-picker--summary` / `--model-picker`，light 主题）。
+- Not met：自动化项无。Manual 项（卡片观感、返回位是否自然）已由用户重启宿主后实机验收通过（2026-12-10）；样本见两张 storybook 截图（`handoff-picker--summary` / `--model-picker`，light 主题）。
 - Carried（并入下一轮）：
   - 无模型目录缓存时，受限预设的模型行只能显示「由目标预设决定」，预览不到具体模型——要 ACP 侧声明 `models.default` 才能解决。
   - `handle.dispose()` 不删除已持久化会话，绑定失败会留一条冷会话（错误信息已点名）。
