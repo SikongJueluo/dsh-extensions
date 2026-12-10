@@ -9,7 +9,7 @@ import { testHandles } from './index'
 
 const Picker = testHandles.Picker
 type PickerProps = React.ComponentProps<typeof Picker>
-type View = 'summary' | 'model' | 'effort' | 'delivery'
+type View = 'summary' | 'model' | 'effort' | 'delivery' | 'delivery-picker'
 
 const CATALOG = {
   groups: [
@@ -91,9 +91,18 @@ const REQUEST: PickerProps['request'] = {
         title: 'acp-provider 登录排查',
         updatedAt: 2,
         running: true,
-        live: false,
+        live: true,
         blank: false,
         cwd: '~/Projects/acp-provider',
+      },
+      {
+        id: 'f1e2d3c4',
+        title: '上周的沙箱排查',
+        updatedAt: 1,
+        running: false,
+        live: false,
+        blank: false,
+        cwd: '~/Projects/dsh-extensions',
       },
       {
         id: 'c9d0e1f2',
@@ -117,11 +126,19 @@ function PickerView({ view }: { view: View }) {
   useEffect(() => {
     if (view === 'summary') return undefined
     const timer = window.setTimeout(() => {
-      if (view === 'delivery') {
+      if (view === 'delivery' || view === 'delivery-picker') {
         const mode = [...document.querySelectorAll('button')].find((button) =>
           labelOf(button).includes('投递已有会话'),
         )
         mode?.click()
+        if (view === 'delivery-picker') {
+          window.setTimeout(() => {
+            const open = [...document.querySelectorAll('button')].find((button) =>
+              labelOf(button).includes('更改'),
+            )
+            open?.click()
+          }, 120)
+        }
         return
       }
       const pick = [...document.querySelectorAll('button')].find((button) =>
@@ -158,3 +175,4 @@ export const Summary: Story = { render: () => <PickerView view="summary" /> }
 export const ModelPicker: Story = { render: () => <PickerView view="model" /> }
 export const EffortPicker: Story = { render: () => <PickerView view="effort" /> }
 export const Delivery: Story = { render: () => <PickerView view="delivery" /> }
+export const DeliveryPicker: Story = { render: () => <PickerView view="delivery-picker" /> }
