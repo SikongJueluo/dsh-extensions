@@ -192,9 +192,13 @@ function makeHost({
     worktreeCalls === undefined
       ? undefined
       : {
-          async status() {
-            return worktreeCalls.status
-          },
+          ...(worktreeCalls.noStatus === true
+            ? {}
+            : {
+                async status() {
+                  return worktreeCalls.status
+                },
+              }),
           ...(worktreeCalls.detached === false
             ? {}
             : {
@@ -473,6 +477,7 @@ async function writeSidecar(
     goal = false,
     delivery,
     workspaceCreated,
+    createWorkspace,
   } = {},
 ) {
   const dir = `${cwd}/.dsh/handoff`
@@ -495,6 +500,7 @@ async function writeSidecar(
         ...(goal ? { goal: true } : {}),
         ...(delivery === undefined ? {} : { delivery }),
         ...(workspaceCreated === undefined ? {} : { workspaceCreated }),
+        ...(createWorkspace === undefined ? {} : { createWorkspace }),
       },
       null,
       2,
@@ -1976,6 +1982,8 @@ test('a retried creation reuses the workspace a previous attempt recorded', asyn
     const created = await until(() => host.state.createdAgents.at(-1), 3000, 'reused spawn')
     assert.equal(created.meta.cwd, '/repo/.agents/worktrees/old')
     assert.equal(worktreeCalls.records.length, 0, 'nothing was created twice')
+    const meta = await metaFor(`${origin.cwd}/.dsh/handoff/20260102-000000-handoff.meta.json`)
+    assert.equal(meta.workspaceCreated.path, '/repo/.agents/worktrees/old')
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }
@@ -2013,6 +2021,104 @@ test('an unknown baseline fails fast and names the choices', async () => {
     assert.match(answer.text, /不在可选基线里/u)
     assert.match(answer.text, /main/u)
     assert.equal(host.state.createdAgents.length, 0)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a creation without an explicit baseline starts from the committed layer', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-default-base')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'default baseline')
+    await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      createWorkspace: {},
+    })
+    assert.equal((await pending).kind, 'success')
+    await completeBrief(host, 'origin-create-default-base')
+    const detached = worktreeCalls.records.find((row) => row.kind === 'detached')
+    assert.equal(detached.request.from, '@-', 'the default baseline is the last committed layer')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a worktree service without a status call only promises HEAD', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { noStatus: true, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-no-status')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'no status')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'head-only pick',
+    )
+    assert.deepEqual(
+      pick.workspaceCreate.baselines.map((row) => row.from),
+      [undefined],
+      'an unknown provider can only promise HEAD',
+    )
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
+    assert.equal((await pending).kind, 'success')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a creation that failed once retries as a creation', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-resume')
+    await writeSidecar(origin.cwd, {
+      task: 'creation retry',
+      originSession: 'origin-create-resume',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      createWorkspace: { name: 'ws-retry', from: 'main' },
+    })
+    const answer = await handoff(host, origin.agent, '')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const detached = worktreeCalls.records.find((row) => row.kind === 'detached')
+    assert.equal(detached.request.name, 'ws-retry')
+    assert.equal(detached.request.from, 'main')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('a card baseline outside the offer fails fast with the choices', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-card-bad-base')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'bad card baseline')
+    await channel(host, 'pending', {})
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'bad baseline pick',
+    )
+    await channel(host, 'choose', {
+      requestId: pick.id,
+      choice: { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: { from: 'nope' } },
+    })
+    const answer = await pending
+    assert.equal(answer.kind, 'error', JSON.stringify(answer))
+    assert.match(answer.text, /不在可选基线里/u)
+    assert.match(answer.text, /main/u)
+    assert.equal(worktreeCalls.records.length, 0)
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }

@@ -29,6 +29,7 @@ export interface HandoffMeta {
   readonly goal?: boolean
   readonly delivery?: HandoffDeliveryMeta
   readonly workspaceCreated?: WorkspaceCreatedMeta
+  readonly createWorkspace?: { readonly name?: string; readonly from?: string }
   readonly review?: HandoffReviewMeta
 }
 
@@ -100,6 +101,19 @@ function coerceReview(value: unknown): HandoffReviewMeta | undefined {
   }
 }
 
+/** Narrow the workspace-creation intent of an untrusted record. */
+function coerceCreateIntent(value: unknown): { name?: string; from?: string } | undefined {
+  if (!isRecord(value)) return undefined
+  const name = value.name
+  const from = value.from
+  if (name !== undefined && (typeof name !== 'string' || name.length === 0)) return undefined
+  if (from !== undefined && (typeof from !== 'string' || from.length === 0)) return undefined
+  return {
+    ...(name === undefined ? {} : { name }),
+    ...(from === undefined ? {} : { from }),
+  }
+}
+
 /** Narrow the created-workspace section of an untrusted record. */
 function coerceWorkspaceCreated(value: unknown): WorkspaceCreatedMeta | undefined {
   if (!isRecord(value)) return undefined
@@ -164,6 +178,8 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
   const goal = record.goal
   if (team !== undefined && typeof team !== 'boolean') return undefined
   if (goal !== undefined && typeof goal !== 'boolean') return undefined
+  const createWorkspace = coerceCreateIntent(record.createWorkspace)
+  if (record.createWorkspace !== undefined && createWorkspace === undefined) return undefined
   const workspaceCreated = coerceWorkspaceCreated(record.workspaceCreated)
   if (record.workspaceCreated !== undefined && workspaceCreated === undefined) return undefined
   const delivery = coerceDelivery(record.delivery)
@@ -186,6 +202,7 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
     ...(team === undefined ? {} : { team }),
     ...(goal === undefined ? {} : { goal }),
     ...(delivery === undefined ? {} : { delivery }),
+    ...(createWorkspace === undefined ? {} : { createWorkspace }),
     ...(workspaceCreated === undefined ? {} : { workspaceCreated }),
     ...(review === undefined ? {} : { review }),
   }

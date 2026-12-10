@@ -1280,6 +1280,9 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
               ...(baseSpec === undefined ? {} : { from: baseSpec }),
             }
           : undefined
+      if (createPick === undefined && recovered?.meta.createWorkspace !== undefined) {
+        createPick = recovered.meta.createWorkspace
+      }
       let teamOn = recovered?.meta.team === true
       let goalOn = recovered?.meta.goal === true
       let confirmedModel = false
@@ -1387,7 +1390,17 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         dialogReview = outcome.review
         if (outcome.team !== undefined) teamOn = outcome.team
         if (outcome.goal !== undefined) goalOn = outcome.goal
-        if (outcome.createWorkspace !== undefined) createPick = outcome.createWorkspace
+        if (outcome.createWorkspace !== undefined) {
+          if (baselineFor(workspaceCreate, outcome.createWorkspace.from) === undefined) {
+            return fail(
+              `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在可选基线里：${
+                workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
+                '(无)'
+              }`,
+            )
+          }
+          createPick = outcome.createWorkspace
+        }
         confirmedModel = outcome.confirmedModel
         const resolved =
           createPick !== undefined
@@ -1456,6 +1469,10 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           choice,
           preset,
           createdAt,
+          ...(recovered?.meta.workspaceCreated === undefined
+            ? {}
+            : { workspaceCreated: recovered.meta.workspaceCreated }),
+          ...(createPick === undefined ? {} : { createWorkspace: createPick }),
           ...(teamOn ? { team: true } : {}),
           ...(goalOn ? { goal: true } : {}),
           ...(review === undefined ? {} : { review }),

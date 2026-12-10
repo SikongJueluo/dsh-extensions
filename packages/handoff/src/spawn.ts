@@ -392,7 +392,7 @@ async function createDetachedWorkspace(
   const created = await worktrees.createDetached({
     sessionId: String(source.agent.id),
     ...(request.name === undefined ? {} : { name: request.name }),
-    ...(request.from === undefined ? {} : { from: request.from }),
+    from: request.from ?? '@-',
   })
   return {
     path: created.path,

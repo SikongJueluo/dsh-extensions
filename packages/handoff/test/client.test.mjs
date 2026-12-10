@@ -714,6 +714,48 @@ describe('confirmation card', () => {
     )
   })
 
+  it('drops a pending creation when another workspace is picked', async () => {
+    const ops = operations()
+    await renderPicker(
+      ops,
+      request({
+        pickWorkspace: true,
+        workspaceCreate: CREATION_OFFER,
+        workspaces: [{ id: 'ws-x', title: 'Other', path: '/repo/other', missing: false }],
+      }),
+    )
+    const openWorkspaceRow = async () => {
+      await act(async () => {
+        buttons()
+          .filter((button) => button.textContent.includes('更改'))[2]
+          .click()
+        await Promise.resolve()
+      })
+    }
+    await openWorkspaceRow()
+    await act(async () => {
+      buttonWith('新建工作区').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('创建并使用该工作区').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('自动命名')
+    await openWorkspaceRow()
+    await act(async () => {
+      buttonWith('Other').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('自动命名')
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose.mock.calls[0][1].createWorkspace).toBeUndefined()
+    expect(ops.choose.mock.calls[0][1].workspace).toBe('ws-x')
+  })
+
   it('keeps the creation entry hidden without a worktree service', async () => {
     await renderPicker(
       operations(),

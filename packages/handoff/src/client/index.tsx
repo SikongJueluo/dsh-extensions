@@ -1248,6 +1248,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             setWsPick('origin')
+            setCreatePick(null)
             setSection(null)
           }}
         />
@@ -1271,6 +1272,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                 onPick={() => {
                   if (w.missing !== true) {
                     setWsPick(w.id)
+                    setCreatePick(null)
                     setSection(null)
                   }
                 }}
