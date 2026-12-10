@@ -530,6 +530,7 @@ describe('confirmation card', () => {
     await renderPicker(operations(), request())
     expect(textOf(container)).not.toContain('Agent team')
     expect(textOf(container)).not.toContain('Goal')
+    expect(container.querySelector('[aria-label="目标：新建或投递"]')).toBeNull()
   })
 
   const SESSIONS = [
@@ -559,28 +560,31 @@ describe('confirmation card', () => {
       ops,
       request({ delivery: { sessions: SESSIONS }, agency: { team: true, goal: true } }),
     )
-    expect(container.querySelector('[aria-label="切换交接目标"]')).not.toBeNull()
-    expect(textOf(container)).toContain('新建')
+    const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
+    expect(toggle).not.toBeNull()
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
     expect(textOf(container)).toContain('Preset')
     expect(textOf(container)).toContain('自动审核')
     expect(textOf(container)).toContain('Agent team')
     expect(textOf(container)).toContain('Goal')
     await act(async () => {
-      container.querySelector('[aria-label="切换交接目标"]').click()
+      toggle.click()
       await Promise.resolve()
     })
     expect(textOf(container)).not.toContain('Preset')
     expect(textOf(container)).not.toContain('自动审核')
     expect(textOf(container)).not.toContain('Agent team')
     expect(textOf(container)).not.toContain('Goal')
+    expect(textOf(container)).not.toContain('模型')
+    expect(toggle.getAttribute('aria-pressed')).toBe('true')
     await act(async () => {
-      container.querySelector('[aria-label="切换交接目标"]').click()
+      toggle.click()
       await Promise.resolve()
     })
     expect(textOf(container)).toContain('Preset')
     expect(textOf(container)).toContain('Agent team')
     await act(async () => {
-      container.querySelector('[aria-label="切换交接目标"]').click()
+      toggle.click()
       await Promise.resolve()
     })
     await act(async () => {
@@ -605,8 +609,9 @@ describe('confirmation card', () => {
   it('searches the delivery roster by title and path', async () => {
     const ops = operations()
     await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
+    const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
     await act(async () => {
-      container.querySelector('[aria-label="切换交接目标"]').click()
+      toggle.click()
       await Promise.resolve()
     })
     await act(async () => {
@@ -628,8 +633,9 @@ describe('confirmation card', () => {
   it('explains an empty delivery roster and refuses to submit without a pick', async () => {
     const ops = operations()
     await renderPicker(ops, request({ delivery: { sessions: [] } }))
+    const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
     await act(async () => {
-      container.querySelector('[aria-label="切换交接目标"]').click()
+      toggle.click()
       await Promise.resolve()
     })
     await act(async () => {

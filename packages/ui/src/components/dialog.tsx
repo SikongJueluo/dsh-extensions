@@ -21,7 +21,7 @@ export interface DialogProps {
 /**
  * Modal dialog on Base UI. Focus trapping, Escape, and focus return are Base UI's contract; the
  * portal stays inside the slot subtree for the host theme, and joins the top layer while open.
- * `onBack` swaps the dismiss button for a header back control, so a nested view steps out.
+ * `onBack` swaps the dismiss button for a header back control; `headerActions` renders beside it.
  */
 export function Dialog({
   open,

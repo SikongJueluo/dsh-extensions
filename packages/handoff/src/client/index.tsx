@@ -748,7 +748,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     request.delivery === undefined ? undefined : (
       <button
         type="button"
-        aria-label="切换交接目标"
+        aria-label="目标：新建或投递"
+        aria-pressed={mode === 'session'}
         title={
           mode === 'new' ? '目标：新建会话（点击改为投递）' : '目标：投递已有会话（点击改为新建）'
         }
@@ -759,7 +760,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
         className={cn(
           'dshx:mr-1 dshx:inline-flex dshx:h-7 dshx:shrink-0 dshx:cursor-pointer dshx:items-center',
           'dshx:gap-0.5 dshx:rounded-full dshx:border dshx:border-border-strong dshx:bg-surface-2',
-          'dshx:p-0.5 dshx:text-2xs dshx:pointer-coarse:h-9 dshx:disabled:opacity-50',
+          'dshx:p-0.5 dshx:text-2xs dshx:pointer-coarse:min-h-11 dshx:disabled:opacity-50',
         )}
       >
         <span
