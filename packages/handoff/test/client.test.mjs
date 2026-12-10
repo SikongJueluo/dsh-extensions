@@ -555,15 +555,33 @@ describe('confirmation card', () => {
 
   it('switches to delivery mode and submits the picked session only', async () => {
     const ops = operations()
-    await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
+    await renderPicker(
+      ops,
+      request({ delivery: { sessions: SESSIONS }, agency: { team: true, goal: true } }),
+    )
     expect(textOf(container)).toContain('新建会话')
+    expect(textOf(container)).toContain('Preset')
+    expect(textOf(container)).toContain('自动审核')
+    expect(textOf(container)).toContain('Agent team')
+    expect(textOf(container)).toContain('Goal')
     await act(async () => {
       buttonWith('投递已有会话').click()
       await Promise.resolve()
     })
-    expect(textOf(container)).not.toContain('PRESET')
+    expect(textOf(container)).not.toContain('Preset')
     expect(textOf(container)).not.toContain('自动审核')
     expect(textOf(container)).not.toContain('Agent team')
+    expect(textOf(container)).not.toContain('Goal')
+    await act(async () => {
+      buttonWith('新建会话').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('Preset')
+    expect(textOf(container)).toContain('Agent team')
+    await act(async () => {
+      buttonWith('投递已有会话').click()
+      await Promise.resolve()
+    })
     await act(async () => {
       buttonWith('更改').click()
       await Promise.resolve()

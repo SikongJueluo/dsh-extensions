@@ -1237,7 +1237,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             >
               取消
             </Button>
-            <Button disabled={busy || issueText !== null} onClick={finalize}>
+            <Button disabled={busy || (mode === 'new' && issueText !== null)} onClick={finalize}>
               开始交接
             </Button>
           </>

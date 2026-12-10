@@ -814,7 +814,12 @@ interface DeliveryStart {
   readonly createdAt: number
   readonly notOrigin: boolean
   readonly existingBrief: string | undefined
-  readonly target: { readonly sessionId: string; readonly title?: string; readonly cwd?: string }
+  readonly target: {
+    readonly sessionId: string
+    readonly title?: string
+    readonly cwd?: string
+    readonly requestId?: string
+  }
 }
 
 /** Queue the brief into the chosen session and stop there: the receipt is the whole contract. */
@@ -826,7 +831,7 @@ async function startDelivery(input: DeliveryStart): Promise<CommandResult> {
   const crossWorkspace = target.cwd !== undefined && target.cwd !== cwd
   const delivery = {
     sessionId: target.sessionId,
-    requestId: `handoff:${basename(briefPath)}`,
+    requestId: target.requestId ?? `handoff:${basename(briefPath)}`,
     ...(target.title === undefined ? {} : { title: target.title }),
   }
   const pending: PendingHandoff = {
@@ -1035,7 +1040,9 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       const roster = await snapshotRoster(ctx, cwd)
       const needWorkspace = flagTarget === undefined && roster.others.some((row) => !row.missing)
       const deliveryRoster = await snapshotDeliverySessions(ctx, key)
-      let deliveryTarget: { sessionId: string; title?: string; cwd?: string } | undefined
+      let deliveryTarget:
+        | { sessionId: string; title?: string; cwd?: string; requestId?: string }
+        | undefined
       if (deliverySpec !== undefined) {
         if (deliveryRoster === undefined)
           return fail('宿主没有可用的会话列表，无法投递到已有会话。')
@@ -1074,11 +1081,20 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       }
 
       if (deliveryTarget === undefined && recovered?.meta.delivery !== undefined) {
+        const stored = recovered.meta.delivery
+        if (deliveryRoster === undefined)
+          return fail('宿主没有可用的会话列表，无法投递到已有会话。')
+        const row = deliveryRoster.sessions.find((session) => session.id === stored.sessionId)
+        if (row === undefined) {
+          return fail(
+            `上次投递的会话 ${stored.title ?? stored.sessionId}（${stored.sessionId}）已不在可投递列表里：它可能已被删除，或是 subagent 会话。请用 /handoff --to <会话> 重新指定目标。`,
+          )
+        }
         deliveryTarget = {
-          sessionId: recovered.meta.delivery.sessionId,
-          ...(recovered.meta.delivery.title === undefined
-            ? {}
-            : { title: recovered.meta.delivery.title }),
+          sessionId: row.id,
+          ...(row.title === undefined ? {} : { title: row.title }),
+          ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
+          requestId: stored.requestId,
         }
       }
 
@@ -1240,7 +1256,6 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             ...(previous === undefined ? {} : { previous }),
             ...(reviewWire === undefined ? {} : { reviewWire }),
             ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
-            ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
             fixedRoute,
             fixedWorkspace,
           })
@@ -1274,6 +1289,11 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           return outcome.reason === undefined ? ok('Handoff cancelled.') : fail(outcome.reason)
         }
         if (outcome.delivery !== undefined) {
+          if (flagChoice !== undefined || flagTarget !== undefined) {
+            return fail(
+              `投递模式不接受 ${MODEL_FLAG} / ${WORKSPACE_FLAG}：目标是已有会话，执行形态由它自己决定。`,
+            )
+          }
           const picked = deliveryRoster?.sessions.find(
             (session) => session.id === outcome.delivery?.sessionId,
           )

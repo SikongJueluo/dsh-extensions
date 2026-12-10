@@ -23,14 +23,14 @@ export interface DeliveryRoster {
   readonly sessions: readonly DeliverySession[]
 }
 
-/** The title folded into one session summary, when the projection carries one. */
+/** The title folded into one session summary: the `title` projection is the plain string the list rows use. */
 function summaryTitle(projections: unknown): string | undefined {
   if (typeof projections !== 'object' || projections === null) return undefined
-  const values = (projections as { values?: unknown }).values
+  if (!('values' in projections)) return undefined
+  const values = projections.values
   if (typeof values !== 'object' || values === null) return undefined
-  const title = (values as { title?: unknown }).title
-  if (typeof title !== 'object' || title === null) return undefined
-  const text = (title as { title?: unknown }).title
+  if (!('title' in values)) return undefined
+  const text = values.title
   return typeof text === 'string' && text.length > 0 ? text : undefined
 }
 

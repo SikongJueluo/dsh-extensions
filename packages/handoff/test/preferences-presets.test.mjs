@@ -1565,7 +1565,7 @@ const SESSIONS = [
     agentAvailable: true,
     blank: false,
     cwd: '/repo/target',
-    projections: { values: { title: { title: 'Target live session', updatedAt: 3 } } },
+    projections: { values: { title: 'Target live session' } },
   },
   {
     sessionId: 'target-cold',
@@ -1574,7 +1574,7 @@ const SESSIONS = [
     agentAvailable: false,
     blank: false,
     cwd: '/repo/cold',
-    projections: { values: { title: { title: 'Cold but running session' } } },
+    projections: { values: { title: 'Cold but running session' } },
   },
   {
     sessionId: 'target-child',
@@ -1584,7 +1584,7 @@ const SESSIONS = [
     blank: false,
     origin: 'subagent',
     cwd: '/repo/child',
-    projections: { values: { title: { title: 'A subagent child' } } },
+    projections: { values: { title: 'A subagent child' } },
   },
 ]
 
@@ -1625,6 +1625,32 @@ test('--to hands the brief to an existing session instead of spawning one', asyn
   }
 })
 
+test('a stale or subagent delivery target never reaches the prompt', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
+  try {
+    for (const [label, sessionId] of [
+      ['deleted', 'target-gone'],
+      ['subagent', 'target-child'],
+    ]) {
+      const origin = await originFixture(host, `deliver-stale-${label}`)
+      await writeSidecar(origin.cwd, {
+        task: `stale ${label}`,
+        originSession: `origin-deliver-stale-${label}`,
+        choice: { kind: 'inherit' },
+        preset: { kind: 'inherit' },
+        delivery: { sessionId, requestId: 'handoff:20260102-000000-handoff.md' },
+      })
+      const answer = await handoff(host, origin.agent, '')
+      assert.equal(answer.kind, 'error', JSON.stringify(answer))
+      assert.match(answer.text, /已不在可投递列表/u)
+    }
+    assert.equal(host.state.prompts.length, 0, 'no prompt reached a stale target')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
 test('a retried delivery reuses the sidecar request id', async () => {
   const presets = makePresets()
   const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
@@ -1635,7 +1661,7 @@ test('a retried delivery reuses the sidecar request id', async () => {
       originSession: 'origin-deliver-retry',
       choice: { kind: 'inherit' },
       preset: { kind: 'inherit' },
-      delivery: { sessionId: 'target-live', requestId: 'handoff:20260102-000000-handoff.md' },
+      delivery: { sessionId: 'target-live', requestId: 'handoff:stored-key' },
     })
     const answer = await handoff(host, origin.agent, '')
     assert.equal(answer.kind, 'success', JSON.stringify(answer))
@@ -1644,7 +1670,7 @@ test('a retried delivery reuses the sidecar request id', async () => {
       3000,
       'retried delivery',
     )
-    assert.equal(calls[0].requestId, 'handoff:20260102-000000-handoff.md')
+    assert.equal(calls[0].requestId, 'handoff:stored-key', 'the sidecar key is reused')
     assert.equal(String(calls[0].sessionId), 'target-live')
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
@@ -1711,12 +1737,32 @@ test('the card offers the sessions and the delivery choice skips the model rows'
       ['target-live', 'target-cold'],
       'subagent sessions stay out of the roster',
     )
+    assert.deepEqual(
+      pick.delivery.sessions.map((row) => row.title),
+      ['Target live session', 'Cold but running session'],
+      'the title projection reaches the card as a plain string',
+    )
     await answerPick(host, { mode: 'session', sessionId: 'target-cold' })
     const answer = await pending
     assert.equal(answer.kind, 'success', JSON.stringify(answer))
     await completeDeliveryBrief(host, 'origin-deliver-card')
     assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
     assert.equal(host.state.createdAgents.length, 0)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
+})
+
+test('--to resolves a delivery target by a title fragment', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, sessions: SESSIONS })
+  try {
+    const origin = await originFixture(host, 'deliver-by-title')
+    const answer = await handoff(host, origin.agent, '--to Cold deliver by title')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    assert.match(answer.text, /Cold but running session/u)
+    await completeDeliveryBrief(host, 'origin-deliver-by-title')
+    assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }
