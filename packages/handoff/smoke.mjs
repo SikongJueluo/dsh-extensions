@@ -384,7 +384,7 @@ if (followups.length !== 1)
 const briefText = followups[0].content[0].text
 const briefPath = briefText.match(/\S+handoff\.md/u)?.[0]
 if (briefPath === undefined) throw new Error('brief instruction names no target file')
-if (!briefText.includes('另一个工作区'))
+if (!briefText.includes('another workspace'))
   throw new Error('cross-workspace brief instruction lacks the inline hint')
 await mkdir(dirname(briefPath), { recursive: true })
 await writeFile(briefPath, `# Goal\nsmoke\n<!-- handoff:complete -->\n`, 'utf8')
@@ -416,7 +416,7 @@ const copyPath = `${targetCwd}/.dsh/handoff/${briefPath.split('/').pop()}`
 if (!(await fileExists(copyPath)))
   throw new Error(`no brief copy in the target workspace: ${copyPath}`)
 if (
-  !spawnedFollowups[0].content[0].text.includes('另一个工作区') ||
+  !spawnedFollowups[0].content[0].text.includes('another workspace') ||
   !spawnedFollowups[0].content[0].text.includes('smoke')
 ) {
   throw new Error('the cross-workspace bootstrap prompt lacks the note or the brief')
@@ -449,7 +449,7 @@ if (!inherit.answer.text.includes('强度 medium')) {
 if (inherit.meta.cwd !== cwd) {
   throw new Error(`origin pick must spawn on the origin cwd: ${JSON.stringify(inherit.meta)}`)
 }
-if (inherit.briefText.includes('另一个工作区')) {
+if (inherit.briefText.includes('another workspace')) {
   throw new Error('same-workspace brief instruction must not carry the cross hint')
 }
 if (await fileExists(`${targetCwd}/.dsh/handoff`)) {
@@ -608,7 +608,10 @@ if (retryAnswer.kind !== 'success' || !retryAnswer.text.includes('resumed')) {
   throw new Error(`bare /handoff retry failed: ${JSON.stringify(retryAnswer)}`)
 }
 const resumeInstruction = followups[0].content[0].text
-if (!resumeInstruction.includes('补完') || !resumeInstruction.includes(slowBriefPath)) {
+if (
+  !resumeInstruction.includes('finish it in place') ||
+  !resumeInstruction.includes(slowBriefPath)
+) {
   throw new Error('retry must continue the same brief file in place')
 }
 await writeFile(
