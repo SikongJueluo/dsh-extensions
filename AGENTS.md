@@ -11,8 +11,9 @@ pnpm install        # 各包 prepare 自动完成首次构建
 pnpm build          # 宿主 tsdown → lib/index.js；客户端 Vite → lib/client.js
 pnpm typecheck      # 各包 tsc --noEmit（含 src/client 的 DOM/JSX 检查）
 pnpm check          # 旧聚合：typecheck + build + client 产物检查
-pnpm check:quality  # 全部门禁（迭代期可用 --only=format,comments,lint,types,tests 快速收敛，交付前跑全量）
+pnpm check:quality  # 全部门禁（迭代期用 --only=format,comments,lint,types,smoke,tests 快速收敛；改提示词或用户可见文案必须带上 smoke，交付前跑全量）
 pnpm check:smoke    # 可无人值守的 smoke（数量与被排除项由脚本打印）
+pnpm shot <story>   # 截 storybook 静态页到 $DSH_SCRATCH（客户端观感验收，如 `pnpm shot handoff-picker--summary --theme light`）
 pnpm clean
 ```
 
@@ -108,6 +109,9 @@ dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时
 - 跨文件改动（一次动 3 个以上文件，或需要通读整份契约/大段源码）默认由 lead 自己做；worker 只接单文件、单测试类或资料查找任务。
 - 给 worker 的任务描述只给关键接口与验收点，不要求它通读契约——2026-12-08 Loop 6 的三个 execute worker 里两个上下文耗尽、零产出。
 - 共享文件按写域拆开，同一文件同一时间只让一个 agent 写；跨文件接缝（接口类型）先由 lead 落定再并行。
+- 评审 subagent 的 prompt 要钉死被审范围（`jj diff -r a..b` 的 change id）与相关文件清单，并明说不要全仓探索——评审者的上下文也会耗尽。
+- route 报不可用（如 coding-plan 窗口耗尽）时换 `execute` 顶，不要对同一个 route 反复重试。
+- 给别的 agent 传 jj change id 时从 `jj log` 输出复制，不要手打；打错一次就白丢一轮评审。
 
 ## 参考
 

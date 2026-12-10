@@ -1,0 +1,121 @@
+/**
+ * Storybook fixtures for the handoff card, one story per page a handoff can show.
+ * @module dsh-handoff/client/picker.stories
+ */
+import { useEffect } from 'react'
+import type { Meta, StoryObj } from '@storybook/react-vite'
+import { Root } from '@dsh-extensions/ui'
+import { testHandles } from './index'
+
+const Picker = testHandles.Picker
+type PickerProps = React.ComponentProps<typeof Picker>
+type View = 'summary' | 'model' | 'effort'
+
+const CATALOG = {
+  groups: [
+    {
+      id: 'acp-antigravity',
+      name: 'Antigravity',
+      models: [
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { id: 'claude-opus-5', name: 'Claude Opus 5' },
+      ],
+    },
+    {
+      id: 'deepseek',
+      name: 'DeepSeek',
+      models: [
+        { id: 'chat', name: 'Chat' },
+        {
+          id: 'reasoner',
+          name: 'Reasoner',
+          reasoning: {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'high', name: 'High' },
+            ],
+            defaultEffort: 'low',
+          },
+        },
+      ],
+    },
+  ],
+}
+
+const OPERATIONS: PickerProps['operations'] = {
+  pending: () => Promise.resolve({ requests: [] }),
+  choose: () => Promise.resolve({ ok: true }),
+  cancel: () => Promise.resolve({ ok: true }),
+  modelCatalog: () => Promise.resolve({ ok: true, value: CATALOG }),
+}
+
+const REQUEST: PickerProps['request'] = {
+  id: 'story',
+  task: 'rework the handoff card, briefs and execution shapes',
+  inherited: { provider: 'deepseek', model: 'reasoner', reasoningEffort: 'high' },
+  fallback: { provider: 'deepseek', model: 'chat' },
+  defaultChoice: { kind: 'preset' },
+  preset: {
+    inherited: 'personal',
+    options: [
+      { id: 'personal', name: 'Personal' },
+      {
+        id: 'acp',
+        name: 'ACP · Antigravity',
+        description: 'external agent, owns its model routes',
+        models: { allowProviders: ['acp-antigravity'] },
+      },
+    ],
+    exclusiveProviders: { 'acp-antigravity': ['acp'] },
+    default: { kind: 'preset', id: 'acp' },
+  },
+  review: { defaultRounds: 5 },
+  agency: { team: true, goal: true },
+  agencyOn: { team: true },
+  origin: { id: 'origin', title: 'dsh-extensions', path: '~/Projects/dsh-extensions' },
+  workspaces: [],
+  pickWorkspace: false,
+}
+
+function labelOf(button: Element): string {
+  return button.textContent ?? ''
+}
+
+/** Drive the card to the requested page: the picker owns its section state, so the fixture clicks through it. */
+function PickerView({ view }: { view: View }) {
+  useEffect(() => {
+    if (view === 'summary') return undefined
+    const timer = window.setTimeout(() => {
+      const pick = [...document.querySelectorAll('button')].find((button) =>
+        labelOf(button).includes('更改'),
+      )
+      pick?.click()
+      if (view !== 'effort') return
+      window.setTimeout(() => {
+        const model = [...document.querySelectorAll('button')].find((button) =>
+          labelOf(button).includes('Reasoner'),
+        )
+        model?.click()
+      }, 120)
+    }, 120)
+    return () => window.clearTimeout(timer)
+  }, [view])
+
+  return (
+    <Root>
+      <Picker request={REQUEST} operations={OPERATIONS} onSettled={() => {}} />
+    </Root>
+  )
+}
+
+const meta = {
+  title: 'handoff/Picker',
+  parameters: { layout: 'fullscreen' },
+} satisfies Meta
+
+export default meta
+type Story = StoryObj
+
+export const Summary: Story = { render: () => <PickerView view="summary" /> }
+export const ModelPicker: Story = { render: () => <PickerView view="model" /> }
+export const EffortPicker: Story = { render: () => <PickerView view="effort" /> }

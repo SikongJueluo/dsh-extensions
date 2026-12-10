@@ -90,8 +90,9 @@ function scratchFor(deps: ContributorDeps, config: Config, session: Session): st
 
 const PROMPT_TEXT =
   "Session scratch (workspace-write only): in bash, /tmp IS this session's persistent scratch " +
-  'directory (shared by its subagents, invisible to other sessions). File tools cannot see that mount; use the ' +
-  'absolute path in $DSH_SCRATCH for them. Keep temporary artifacts there, not in the repository.'
+  'directory (shared by its subagents, invisible to other sessions). A shell path /tmp/x and the file-tool ' +
+  'path $DSH_SCRATCH/x are the same file, so hand a shell-written file to a file tool by respelling it under ' +
+  '$DSH_SCRATCH. Keep temporary artifacts there, not in the repository.'
 
 /**
  * Build the mount contributor: one `{ source: <session dir>, target: '/tmp' }`, or nothing when the
