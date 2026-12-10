@@ -1613,7 +1613,15 @@ test('--to hands the brief to an existing session instead of spawning one', asyn
     const meta = await metaFor(briefPath)
     assert.equal(meta.delivery.sessionId, 'target-live')
     assert.equal(meta.delivery.requestId, prompt.requestId)
-    assert.ok(meta.spawnedAt !== undefined)
+    const marked = await until(
+      async () => {
+        const current = await metaFor(briefPath)
+        return current.spawnedAt === undefined ? undefined : current
+      },
+      3000,
+      'delivery meta marked',
+    )
+    assert.equal(marked.delivery.sessionId, 'target-live')
     const receipt = await until(
       () => host.state.followups.get('origin-deliver-live')?.at(-1),
       3000,
