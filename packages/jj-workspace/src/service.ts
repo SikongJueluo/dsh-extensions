@@ -220,8 +220,11 @@ export default class JjWorktreeService extends Service {
       signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     const root = await findVcsRoot(directory, this.probe(operationSignal), operationSignal)
     if (root === undefined || !root.jj) {
-      throw new Error(
-        'detached jj workspace creation needs a jj repository; the stock Git runtime cannot create one without switching the session',
+      throw Object.assign(
+        new Error(
+          'detached jj workspace creation needs a jj repository; the stock Git runtime cannot create one without switching the session',
+        ),
+        { code: 'DETACHED_WORKSPACE_NEEDS_JJ' },
       )
     }
     const policy = this.ctx.sandboxPolicy.resolve({ session })

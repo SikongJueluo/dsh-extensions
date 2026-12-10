@@ -237,6 +237,7 @@ type AskOutcome =
       team?: boolean
       goal?: boolean
       createWorkspace?: { readonly name?: string; readonly from?: string }
+      createWorkspaceAsked?: boolean
       confirmedModel: boolean
     }
   | { kind: 'cancel'; reason?: string }
@@ -723,6 +724,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(outcome.createWorkspace === undefined
           ? {}
           : { createWorkspace: outcome.createWorkspace }),
+        ...(workspaceCreate === undefined ? {} : { createWorkspaceAsked: true }),
         confirmedModel: true,
       }
     }
@@ -1400,8 +1402,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
               }`,
             )
           }
-          createPick = outcome.createWorkspace
         }
+        if (outcome.createWorkspaceAsked === true) createPick = outcome.createWorkspace
         confirmedModel = outcome.confirmedModel
         const resolved =
           createPick !== undefined

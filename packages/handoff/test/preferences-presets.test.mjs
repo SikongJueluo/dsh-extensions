@@ -204,6 +204,10 @@ function makeHost({
             : {
                 async createDetached(request) {
                   worktreeCalls.records.push({ kind: 'detached', request })
+                  if (worktreeCalls.detachedRejects === true)
+                    throw Object.assign(new Error('needs a jj repository'), {
+                      code: 'DETACHED_WORKSPACE_NEEDS_JJ',
+                    })
                   if (worktreeCalls.failDetached === true) throw new Error('jj workspace failed')
                   return {
                     path: '/repo/.agents/worktrees/new',
@@ -410,7 +414,7 @@ function originModel(selection) {
 
 async function originFixture(host, label, livePreset = 'preset-a', selection) {
   const cwd = new URL(`./.smoke-prefs/${label}`, import.meta.url).pathname
-  await rm(cwd, { recursive: true, force: true })
+  await rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   await mkdir(cwd, { recursive: true })
   const id = `origin-${label}`
   host.state.followups.set(id, [])
@@ -580,7 +584,12 @@ test('a successful handoff remembers its model and the next card starts there', 
     await completeBrief(host, 'origin-second')
     await waitPref(host, (row) => row.choice.kind === 'default', 'accepted default preference')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -624,7 +633,12 @@ test('--model never overwrites the remembered default; a restart keeps it', asyn
     })
     assert.equal(created.meta.agentPreset, 'preset-a')
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a stale remembered route is reported and cannot be spawned silently', async () => {
@@ -741,7 +755,12 @@ test('a stale remembered route is reported and cannot be spawned silently', asyn
     const { created } = await completeBrief(host, 'origin-stale-effort')
     assert.deepEqual(created.agentOptions, { provider: 'origin-provider', model: 'origin-model' })
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('an inherited route follows the origin durable selection, not its creation options', async () => {
@@ -764,7 +783,12 @@ test('an inherited route follows the origin durable selection, not its creation 
       reasoningEffort: 'high',
     })
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -803,7 +827,12 @@ test('preset and model stay independent: default model keeps the origin preset; 
     assert.deepEqual(second.created.agentOptions, { provider: 'prov', model: 'simple' })
     assert.ok(presets.mounts.includes('preset-b'), `mounts: ${JSON.stringify(presets.mounts)}`)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -848,7 +877,12 @@ test('a broken preset fails visibly instead of composing a preset-less session',
     assert.match(answer.text, /不可用/u)
     assert.equal(host.state.followups.get('origin-broken-confirm-false').length, 0)
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a failed preference write only costs the memory, never the handoff', async () => {
@@ -884,7 +918,12 @@ test('a failed preference write only costs the memory, never the handoff', async
     assert.ok(notices.length >= 2, 'the briefing turn plus the notice')
     assert.equal(prefRows(host).length, 0, 'nothing was persisted')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -932,7 +971,12 @@ test('without effort metadata the remembered effort is left to the first request
     assert.equal((await pendingSecond).kind, 'success')
     await completeBrief(host, 'origin-llm-only-second')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -995,7 +1039,12 @@ test('the question-card fallback starts from the remembered model and asks for a
     const { created } = await completeBrief(host, 'origin-card-preset')
     assert.equal(created.meta.agentPreset, 'preset-b')
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a browser card timeout uses the retry default but never remembers it', async () => {
@@ -1052,7 +1101,12 @@ test('a browser card timeout uses the retry default but never remembers it', asy
       globalThis.setTimeout = realSetTimeout
     }
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('an unanswered question card uses its default but never remembers it', async () => {
@@ -1105,7 +1159,12 @@ test('an unanswered question card uses its default but never remembers it', asyn
       globalThis.setTimeout = realSetTimeout
     }
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a restricted target preset takes the disallowed default over and binds its own model', async () => {
@@ -1151,7 +1210,12 @@ test('a restricted target preset takes the disallowed default over and binds its
     })
     assert.deepEqual(host.state.disposed, [], 'a bound route keeps the session')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 
   const denied = await boot({ domains: new Map(), presets })
@@ -1171,7 +1235,12 @@ test('a restricted target preset takes the disallowed default over and binds its
     0,
     'an explicit --model route still fails before Agent creation',
   )
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a remembered exclusive route is chained away instead of blocking the target', async () => {
@@ -1217,7 +1286,12 @@ test('a remembered exclusive route is chained away instead of blocking the targe
     const { created } = await completeBrief(host, 'origin-exclusive-next')
     assert.equal(created.agentOptions.provider, 'prov', 'the deployment default takes over')
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('the chain ends at the first allowed catalog route when no default survives', async () => {
@@ -1260,7 +1334,12 @@ test('the chain ends at the first allowed catalog route when no default survives
     assert.equal(created.agentOptions.provider, 'prov')
     assert.equal(created.agentOptions.model, 'reasoner')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1299,7 +1378,12 @@ test('an explicit sidecar preset fails visibly when the registry is missing or u
     assert.equal(meta.spawnedAt, undefined, 'the record stays retryable')
     assert.deepEqual(meta.preset, preset, 'the explicit preset intent is preserved')
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('an omitted preset field keeps the retry sidecar intent', async () => {
@@ -1338,7 +1422,12 @@ test('an omitted preset field keeps the retry sidecar intent', async () => {
       'the record keeps the explicit intent',
     )
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1396,7 +1485,12 @@ test('a sidecar written before presets existed still retries and inherits the or
     assert.deepEqual(meta.preset, { kind: 'inherit' })
     assert.equal(typeof meta.spawnedAt, 'number')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1440,7 +1534,12 @@ test('the card opens agent team and a goal before the first prompt', async () =>
     assert.equal(goalCall.followups, 0, 'the goal exists before the first prompt')
     assert.equal(host.state.followups.get(sessionId).length, 1, 'exactly the bootstrap prompt')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1475,7 +1574,12 @@ test('agency flags on a composition without the services keep the handoff and sa
     assert.equal(host.state.agency.length, 0)
     assert.equal(host.state.followups.get(String(created.sessionId)).length, 1)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1502,7 +1606,12 @@ test('a rejected team switch costs a notice, not the handoff', async () => {
     assert.ok(text.includes('Agent team'), text)
     assert.ok(text.includes('交接继续'), text)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1555,7 +1664,12 @@ test('a restricted preset that binds no usable model rolls the session back', as
     assert.match(answer.text, /不被策略允许/u)
     assert.deepEqual(host.state.disposed, [String(host.state.createdAgents.at(-1).sessionId)])
   }
-  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  await rm(new URL('./.smoke-prefs', import.meta.url), {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 50,
+  })
 })
 
 test('a retried handoff keeps the execution shapes the card asked for', async () => {
@@ -1595,7 +1709,12 @@ test('a retried handoff keeps the execution shapes the card asked for', async ()
     assert.equal(String(goalCall.agent.id), String(created.sessionId))
     assert.equal(goalCall.followups, 0)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1671,7 +1790,12 @@ test('--to hands the brief to an existing session instead of spawning one', asyn
     )
     assert.ok(receipt.content[0].text.includes('已交接给'), receipt.content[0].text)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1697,7 +1821,12 @@ test('a stale or subagent delivery target never reaches the prompt', async () =>
     }
     assert.equal(host.state.prompts.length, 0, 'no prompt reached a stale target')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1723,7 +1852,12 @@ test('a retried delivery reuses the sidecar request id', async () => {
     assert.equal(calls[0].requestId, 'handoff:stored-key', 'the sidecar key is reused')
     assert.equal(String(calls[0].sessionId), 'target-live')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1739,7 +1873,12 @@ test('--to refuses subagent sessions and unknown targets', async () => {
     assert.equal(missing.kind, 'error', JSON.stringify(missing))
     assert.equal(host.state.prompts.length, 0)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1766,7 +1905,12 @@ test('a delivery failure stays visible and keeps the record retryable', async ()
     const meta = await metaFor(`${origin.cwd}/.dsh/handoff/20260102-000000-handoff.md`)
     assert.equal(meta.spawnedAt, undefined)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1799,7 +1943,12 @@ test('the card offers the sessions and the delivery choice skips the model rows'
     assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
     assert.equal(host.state.createdAgents.length, 0)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1814,7 +1963,12 @@ test('--to resolves a delivery target by a title fragment', async () => {
     await completeDeliveryBrief(host, 'origin-deliver-by-title')
     assert.equal(String(host.state.prompts[0].sessionId), 'target-cold')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1866,7 +2020,12 @@ test('the card offers workspace creation with the repository baselines', async (
       'the successor knows it is elsewhere',
     )
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1919,7 +2078,12 @@ test('a stock Git host falls back to creating the workspace from the fresh sessi
     )
     assert.equal(recorded.workspaceCreated.path, '/repo/.agents/worktrees/git')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1960,7 +2124,12 @@ test('a failed detached creation leaves no session and keeps the record retryabl
     assert.ok(notice.length > 0)
     assert.equal(host.state.createdAgents.length, 0, 'no session was made')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -1985,7 +2154,12 @@ test('a retried creation reuses the workspace a previous attempt recorded', asyn
     const meta = await metaFor(`${origin.cwd}/.dsh/handoff/20260102-000000-handoff.meta.json`)
     assert.equal(meta.workspaceCreated.path, '/repo/.agents/worktrees/old')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2006,7 +2180,12 @@ test('--workspace new carries the requested name and baseline', async () => {
     assert.equal(detached.request.name, 'ws-cli')
     assert.equal(detached.request.from, '@')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2022,7 +2201,12 @@ test('an unknown baseline fails fast and names the choices', async () => {
     assert.match(answer.text, /main/u)
     assert.equal(host.state.createdAgents.length, 0)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2044,7 +2228,12 @@ test('a creation without an explicit baseline starts from the committed layer', 
     const detached = worktreeCalls.records.find((row) => row.kind === 'detached')
     assert.equal(detached.request.from, '@-', 'the default baseline is the last committed layer')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2066,10 +2255,16 @@ test('a worktree service without a status call only promises HEAD', async () => 
       [undefined],
       'an unknown provider can only promise HEAD',
     )
+    assert.equal(pick.workspaceCreate.git, true, 'it is the stock Git runtime')
     await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
     assert.equal((await pending).kind, 'success')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2092,7 +2287,12 @@ test('a creation that failed once retries as a creation', async () => {
     assert.equal(detached.request.name, 'ws-retry')
     assert.equal(detached.request.from, 'main')
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })
 
@@ -2120,6 +2320,131 @@ test('a card baseline outside the offer fails fast with the choices', async () =
     assert.match(answer.text, /main/u)
     assert.equal(worktreeCalls.records.length, 0)
   } finally {
-    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
+  }
+})
+
+test('a detached entry that refuses a git repository falls back to the session order', async () => {
+  const presets = makePresets()
+  const worktreeCalls = {
+    status: { kind: 'git' },
+    records: [],
+    detachedRejects: true,
+  }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-fallback')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'fall back on git')
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
+    assert.equal((await pending).kind, 'success')
+    await completeBrief(host, 'origin-create-fallback')
+    const kinds = worktreeCalls.records.map((row) => row.kind)
+    assert.deepEqual(
+      kinds,
+      ['detached', 'create'],
+      'the unsupported attempt is followed by the fallback',
+    )
+    const created = host.state.createdAgents.at(-1)
+    const call = worktreeCalls.records.find((row) => row.kind === 'create')
+    assert.equal(call.session, String(created.sessionId))
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
+  }
+})
+
+test('a failing fallback creation disposes its session exactly once', async () => {
+  const presets = makePresets()
+  const worktreeCalls = {
+    status: { kind: 'git' },
+    records: [],
+    detached: false,
+    failCreate: true,
+  }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-fallback-fail')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'fallback fails')
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
+    assert.equal((await pending).kind, 'success')
+    const briefMsg = await until(
+      () => host.state.followups.get('origin-create-fallback-fail')?.[0],
+      3000,
+      'briefing followup',
+    )
+    const briefPath = briefMsg.content[0].text.match(/\S+handoff\.md/u)?.[0]
+    await writeFile(briefPath, `# Goal\nfail\n${COMPLETE}\n`, 'utf8')
+    const notice = await until(
+      () => {
+        const messages = host.state.followups.get('origin-create-fallback-fail') ?? []
+        const joined = messages.map((message) => message.content[0].text).join('\n')
+        return joined.includes('新建工作区失败') ? joined : undefined
+      },
+      3000,
+      'fallback failure notice',
+    )
+    assert.ok(notice.includes('已停止'))
+    assert.equal(host.state.disposed.length, 1, 'the session is stopped once')
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
+  }
+})
+
+test('a retried creation drops its intent when the card picks another workspace', async () => {
+  const presets = makePresets()
+  const worktreeCalls = { status: { kind: 'jj', bookmarks: JJ_BOOKMARKS }, records: [] }
+  const { host } = await boot({ domains: new Map(), presets, worktreeCalls })
+  try {
+    const origin = await originFixture(host, 'create-card-override')
+    await writeSidecar(origin.cwd, {
+      task: 'card override',
+      originSession: 'origin-create-card-override',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      createWorkspace: { name: 'ws-old' },
+    })
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, '')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'override pick',
+    )
+    assert.deepEqual(
+      pick.createWorkspace,
+      undefined,
+      'the card offers creation, not the old intent',
+    )
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, workspace: 'origin' })
+    assert.equal((await pending).kind, 'success')
+    await until(() => host.state.createdAgents.at(-1), 3000, 'override spawn')
+    assert.equal(
+      worktreeCalls.records.filter((row) => row.kind === 'detached').length,
+      0,
+      'no workspace was created after the override',
+    )
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    })
   }
 })

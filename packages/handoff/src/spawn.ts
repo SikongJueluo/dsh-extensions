@@ -403,6 +403,16 @@ async function createDetachedWorkspace(
   }
 }
 
+/** Whether a detached attempt failed because the repository needs the stock Git order instead. */
+function isDetachedUnsupported(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'DETACHED_WORKSPACE_NEEDS_JJ'
+  )
+}
+
 /** Create the workspace from the fresh session (stock Git runtime); throws after the session exists. */
 async function createWorkspaceFromSession(
   ctx: Context,
@@ -441,9 +451,12 @@ export async function spawnHandoff(
     try {
       created = await createDetachedWorkspace(ctx, pending, creation)
     } catch (error) {
-      throw new Error(`新建工作区失败：${String(error)}`, { cause: error })
+      if (!isDetachedUnsupported(error))
+        throw new Error(`新建工作区失败：${String(error)}`, { cause: error })
     }
-    await writeWorkspaceCreated(metaPathFor(pending.briefPath), created, ctx.logger(PACKAGE_NAME))
+    if (created !== undefined) {
+      await writeWorkspaceCreated(metaPathFor(pending.briefPath), created, ctx.logger(PACKAGE_NAME))
+    }
   }
 
   const sessionId = mintSessionId()

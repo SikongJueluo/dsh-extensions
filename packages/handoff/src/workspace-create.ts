@@ -46,6 +46,7 @@ export async function snapshotWorkspaceCreate(
   let git = false
   if (typeof worktrees.status !== 'function') {
     baselines = [BASELINE_HEAD]
+    git = true
   } else {
     try {
       const status = await worktrees.status(sessionId)
