@@ -162,11 +162,29 @@ function modelPolicyIssue(
   return verdict.allowed ? undefined : (verdict.reason ?? '所选模型不适用于目标预设')
 }
 
+function firstAllowedRoute(
+  catalog: CatalogSnapshot | undefined,
+  presetKit: {
+    checkModel(
+      id: string | undefined,
+      route: { provider: string; model: string },
+    ): { allowed: boolean }
+  },
+  presetId: string | undefined,
+): ModelChoice | undefined {
+  for (const entry of catalog?.models ?? []) {
+    const route = { provider: entry.provider, model: entry.model }
+    if (presetKit.checkModel(presetId, route).allowed) return { kind: 'model', ...route }
+  }
+  return undefined
+}
+
 function choiceForPreset(
   ctx: Context,
   agent: Agent,
   choice: ModelChoice,
   preset: PresetChoice,
+  catalog?: CatalogSnapshot,
 ): ModelChoice {
   const presetKit = ctx.get('presetKit')
   if (presetKit === undefined) return choice
@@ -179,7 +197,6 @@ function choiceForPreset(
     return route !== undefined && presetKit.checkModel(presetId, route).allowed
   }
   if (allowed(choice)) return choice
-  if (choice.kind === 'model') return choice
   if (allowed({ kind: 'default' })) return { kind: 'default' }
   const declared =
     presetId === undefined ? undefined : presetKit.policyFor(presetId)?.models?.default
@@ -187,7 +204,7 @@ function choiceForPreset(
     return { kind: 'model', ...declared }
   }
   if (restricted) return { kind: 'preset' }
-  return choice
+  return firstAllowedRoute(catalog, presetKit, presetId) ?? choice
 }
 
 /** Which execution-shape toggles this composition can honour: an absent service hides its row instead of failing after the brief. */
@@ -672,8 +689,8 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         workspace: outcome.workspace,
         ...(outcome.preset === undefined ? {} : { preset: outcome.preset }),
         ...(outcome.review === undefined ? {} : { review: outcome.review }),
-        ...(outcome.team ? { team: true } : {}),
-        ...(outcome.goal ? { goal: true } : {}),
+        team: outcome.team,
+        goal: outcome.goal,
         confirmedModel: true,
       }
     }
@@ -929,15 +946,22 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         (typeof suggestedPreset === 'string' && suggestedPreset.length > 0
           ? { kind: 'preset', id: suggestedPreset }
           : { kind: 'inherit' })
-      const defaultChoice =
+      let defaultChoice =
         flagChoice === undefined
           ? choiceForPreset(ctx, agent, preferredChoice, defaultPreset)
           : preferredChoice
       const presets = await snapshotPresets(ctx, agent)
       const browserAttached = rt.channel !== undefined && rt.channel.clientAttached()
-      const wantsRoutes = !browserAttached && flagChoice === undefined && config.modelMenu !== false
+      const needsCatalog =
+        flagChoice === undefined &&
+        modelPolicyIssue(ctx, agent, defaultChoice, defaultPreset) !== undefined
+      const wantsRoutes =
+        needsCatalog || (!browserAttached && flagChoice === undefined && config.modelMenu !== false)
       const wantsValidation = flagChoice === undefined && defaultChoice.kind === 'model'
       const catalog = wantsRoutes || wantsValidation ? await loadModelCatalog(ctx) : undefined
+      if (needsCatalog) {
+        defaultChoice = choiceForPreset(ctx, agent, preferredChoice, defaultPreset, catalog)
+      }
       const catalogChoiceIssue =
         flagChoice === undefined && catalog !== undefined
           ? modelChoiceIssue(catalog, defaultChoice)
@@ -1003,8 +1027,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       let preset: PresetChoice
       let target: HandoffTarget
       let dialogReview: ReviewPick | undefined
-      let teamOn = false
-      let goalOn = false
+      let teamOn = recovered?.meta.team === true
+      let goalOn = recovered?.meta.goal === true
       let confirmedModel = false
       const taskLabel = retry ? `重试：${taskText}` : taskText
       const reviewOpen = reviewWire !== undefined && reviewWire.fixed !== true
@@ -1045,8 +1069,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             return outcome.reason === undefined ? ok('Handoff cancelled.') : fail(outcome.reason)
           }
           if (outcome.review?.enabled === true) dialogReview = outcome.review
-          teamOn = outcome.team === true
-          goalOn = outcome.goal === true
+          if (outcome.team !== undefined) teamOn = outcome.team
+          if (outcome.goal !== undefined) goalOn = outcome.goal
           preset = outcome.preset ?? defaultPreset
         }
       } else if (config.confirm !== false) {
@@ -1071,8 +1095,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         choice = flagChoice ?? outcome.choice
         preset = outcome.preset ?? defaultPreset
         dialogReview = outcome.review
-        teamOn = outcome.team === true
-        goalOn = outcome.goal === true
+        if (outcome.team !== undefined) teamOn = outcome.team
+        if (outcome.goal !== undefined) goalOn = outcome.goal
         confirmedModel = outcome.confirmedModel
         const resolved = flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace))
         if ('error' in resolved) return fail(resolved.error)
@@ -1138,6 +1162,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           choice,
           preset,
           createdAt,
+          ...(teamOn ? { team: true } : {}),
+          ...(goalOn ? { goal: true } : {}),
           ...(review === undefined ? {} : { review }),
         })
       } catch (error) {

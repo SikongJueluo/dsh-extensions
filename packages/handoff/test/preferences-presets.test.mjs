@@ -83,7 +83,13 @@ function makePresets({ inherited = 'preset-a', rows = PRESET_ROWS } = {}) {
 }
 
 /** Stub host surface (shapes verified against host .d.ts files). */
-function makeHost({ domains, presets, catalog = CATALOG, putFails = false } = {}) {
+function makeHost({
+  domains,
+  presets,
+  catalog = CATALOG,
+  putFails = false,
+  defaultSelection,
+} = {}) {
   const state = {
     commandDefs: new Map(),
     createdAgents: [],
@@ -159,7 +165,7 @@ function makeHost({ domains, presets, catalog = CATALOG, putFails = false } = {}
   }
   const agentDefaultModel = {
     currentSelection() {
-      return { provider: 'prov', model: 'reasoner', reasoningEffort: 'low' }
+      return defaultSelection ?? { provider: 'prov', model: 'reasoner', reasoningEffort: 'low' }
     },
   }
   const connection = { requestRejection: () => undefined }
@@ -220,6 +226,7 @@ async function boot({
   presets,
   catalog,
   putFails = false,
+  defaultSelection,
   withChannel = true,
   withSessionController = true,
   userQuestions,
@@ -227,7 +234,7 @@ async function boot({
   agency,
   pickTimeoutMs = 120000,
 } = {}) {
-  const host = makeHost({ domains, presets, catalog, putFails })
+  const host = makeHost({ domains, presets, catalog, putFails, defaultSelection })
   const root = new Context()
   for (const [name, value] of Object.entries(host.storages)) {
     if (!withChannel && (name === 'connection' || name === 'webServer')) continue
@@ -388,6 +395,8 @@ async function writeSidecar(
     originSession = 'origin-sidecar',
     choice = { kind: 'inherit' },
     preset = { kind: 'inherit' },
+    team = false,
+    goal = false,
   } = {},
 ) {
   const dir = `${cwd}/.dsh/handoff`
@@ -406,6 +415,8 @@ async function writeSidecar(
         choice,
         preset,
         createdAt: Date.now(),
+        ...(team ? { team: true } : {}),
+        ...(goal ? { goal: true } : {}),
       },
       null,
       2,
@@ -1059,7 +1070,7 @@ test('a restricted target preset takes the disallowed default over and binds its
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }
 
-  const denied = await boot({ confirm: false, domains: new Map(), presets })
+  const denied = await boot({ domains: new Map(), presets })
   denied.root.provide('presetKit', {
     policyFor: () => ({ models: { allowProviders: ['allowed-provider'] } }),
     checkModel: (id, route) => ({
@@ -1068,69 +1079,102 @@ test('a restricted target preset takes the disallowed default over and binds its
     }),
   })
   const origin = await originFixture(denied.host, 'preset-policy-denied')
-  const { metaPath } = await writeSidecar(origin.cwd, {
-    task: 'preset policy deny',
-    originSession: 'origin-preset-policy-denied',
-    choice: { kind: 'model', provider: 'prov', model: 'reasoner' },
-    preset: { kind: 'preset', id: 'preset-b' },
-  })
-  const answer = await handoff(denied.host, origin.agent, '')
+  const answer = await handoff(denied.host, origin.agent, '--model prov/reasoner deny task')
   assert.equal(answer.kind, 'error', JSON.stringify(answer))
   assert.match(answer.text, /disallows prov/u)
   assert.equal(
     denied.host.state.createdAgents.length,
     0,
-    'a stale explicit route still fails before Agent creation',
+    'an explicit --model route still fails before Agent creation',
   )
-  assert.equal(JSON.parse(await readFile(metaPath, 'utf8')).spawnedAt, undefined)
   await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
 })
 
-test('an exclusive source route resolves to the deployment default for the target preset', async () => {
+test('a remembered exclusive route is chained away instead of blocking the target', async () => {
   const domains = new Map()
-  const rows = [...PRESET_ROWS, { id: 'acp' }, { id: 'personal' }]
-  const presets = makePresets({ inherited: 'acp', rows })
-  const { root, host } = await boot({ domains, presets })
-  root.provide('presetKit', {
-    policyFor(id) {
-      if (id === 'acp') return { features: { handoffDefaultPreset: 'personal' } }
-      return undefined
-    },
+  const presets = makePresets({ rows: [...PRESET_ROWS, { id: 'acp' }, { id: 'personal' }] })
+  const presetKit = {
+    policyFor: () => undefined,
     snapshot: () => ({ exclusiveProviders: { 'acp-antigravity': ['acp'] } }),
     checkModel: (id, route) =>
-      route.provider !== 'acp-antigravity' || id === 'acp'
-        ? { allowed: true }
-        : { allowed: false, reason: `Provider "${route.provider}" is exclusive to presets: acp` },
-  })
-  try {
-    const origin = await originFixture(host, 'exclusive-origin', 'acp', {
+      route.provider === 'acp-antigravity' && id !== 'acp'
+        ? { allowed: false, reason: 'Provider "acp-antigravity" is exclusive to presets: acp' }
+        : { allowed: true },
+  }
+  {
+    const { root, host } = await boot({ domains, presets })
+    root.provide('presetKit', presetKit)
+    const seed = await originFixture(host, 'exclusive-remember')
+    await channel(host, 'pending', {})
+    const seedPending = handoff(host, seed.agent, 'seed exclusive route')
+    await answerPick(host, {
+      kind: 'model',
+      provider: 'acp-antigravity',
+      model: 'gemini-4-neon',
+      preset: { kind: 'preset', id: 'acp' },
+    })
+    assert.equal((await seedPending).kind, 'success')
+    await completeBrief(host, 'origin-exclusive-remember')
+    await waitPref(
+      host,
+      (row) => row.choice.provider === 'acp-antigravity',
+      'remembered exclusive route',
+    )
+  }
+  {
+    const { root, host } = await boot({ confirm: false, domains, presets })
+    root.provide('presetKit', presetKit)
+    const next = await originFixture(host, 'exclusive-next', 'personal', {
       provider: 'acp-antigravity',
       model: 'gemini-4-neon',
     })
-    await channel(host, 'pending', {})
-    const pending = handoff(host, origin.agent, 'handoff from exclusive preset')
-    const pick = await until(
-      async () => (await channel(host, 'pending', {})).requests[0],
-      3000,
-      'exclusive handoff pick',
-    )
-    assert.deepEqual(pick.preset.default, { kind: 'preset', id: 'personal' })
-    assert.deepEqual(pick.defaultChoice, { kind: 'default' }, 'the exclusive route steps aside')
-    assert.equal(pick.defaultChoiceIssue, undefined)
-    assert.deepEqual(pick.preset.exclusiveProviders, { 'acp-antigravity': ['acp'] })
-    await answerPick(host, {
-      kind: 'default',
-      preset: { kind: 'preset', id: 'personal' },
+    const answer = await handoff(host, next.agent, 'plain task after exclusive')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const { created } = await completeBrief(host, 'origin-exclusive-next')
+    assert.equal(created.agentOptions.provider, 'prov', 'the deployment default takes over')
+  }
+  await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+})
+
+test('the chain ends at the first allowed catalog route when no default survives', async () => {
+  const presets = makePresets({ rows: [...PRESET_ROWS, { id: 'acp' }, { id: 'personal' }] })
+  const { root, host } = await boot({
+    confirm: false,
+    domains: new Map(),
+    presets,
+    defaultSelection: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+    catalog: {
+      default: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
+      routableProviders: ['prov', 'acp-antigravity'],
+      groups: [
+        {
+          id: 'acp-antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+        },
+        { id: 'prov', name: 'Provider', models: [{ id: 'reasoner', name: 'Reasoner' }] },
+      ],
+      failures: [],
+    },
+  })
+  root.provide('presetKit', {
+    policyFor: () => undefined,
+    snapshot: () => ({ exclusiveProviders: { 'acp-antigravity': ['acp'] } }),
+    checkModel: (id, route) =>
+      route.provider === 'acp-antigravity' && id !== 'acp'
+        ? { allowed: false, reason: 'Provider "acp-antigravity" is exclusive to presets: acp' }
+        : { allowed: true },
+  })
+  try {
+    const origin = await originFixture(host, 'catalog-tail', 'personal', {
+      provider: 'acp-antigravity',
+      model: 'gemini-4-neon',
     })
-    assert.equal((await pending).kind, 'success')
-    const { created } = await completeBrief(host, origin.agent.id)
-    assert.equal(created.meta.agentPreset, 'personal')
+    const answer = await handoff(host, origin.agent, 'catalog tail task')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const { created } = await completeBrief(host, 'origin-catalog-tail')
     assert.equal(created.agentOptions.provider, 'prov')
-    assert.deepEqual(host.state.modelSelections.get(String(created.sessionId)), {
-      provider: 'prov',
-      model: 'reasoner',
-      reasoningEffort: 'low',
-    })
+    assert.equal(created.agentOptions.model, 'reasoner')
   } finally {
     await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
   }
@@ -1428,4 +1472,36 @@ test('a restricted preset that binds no usable model rolls the session back', as
     assert.deepEqual(host.state.disposed, [String(host.state.createdAgents.at(-1).sessionId)])
   }
   await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+})
+
+test('a retried handoff keeps the execution shapes the card asked for', async () => {
+  const presets = makePresets()
+  const { host } = await boot({ domains: new Map(), presets, agency: 'ok' })
+  try {
+    const origin = await originFixture(host, 'agency-retry')
+    await writeSidecar(origin.cwd, {
+      task: 'retry agency',
+      originSession: 'origin-agency-retry',
+      choice: { kind: 'inherit' },
+      preset: { kind: 'inherit' },
+      team: true,
+      goal: true,
+    })
+    const answer = await handoff(host, origin.agent, '')
+    assert.equal(answer.kind, 'success', JSON.stringify(answer))
+    const created = await until(() => host.state.createdAgents.at(-1), 3000, 'retry spawn')
+    const calls = await until(
+      () => (host.state.agency.length >= 2 ? host.state.agency : undefined),
+      3000,
+      'agency calls',
+    )
+    const teamCall = calls.find((call) => call.kind === 'team')
+    const goalCall = calls.find((call) => call.kind === 'goal')
+    assert.equal(teamCall.enabled, true)
+    assert.equal(String(teamCall.agent.id), String(created.sessionId))
+    assert.equal(String(goalCall.agent.id), String(created.sessionId))
+    assert.equal(goalCall.followups, 0)
+  } finally {
+    await rm(new URL('./.smoke-prefs', import.meta.url), { recursive: true, force: true })
+  }
 })

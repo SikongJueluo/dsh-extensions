@@ -350,8 +350,7 @@ export async function spawnHandoff(
   const choice = settleChoice(ctx, pending, preset.id, presetKit)
   const agentOptions = resolveAgentOptions(ctx, pending.agent, choice)
   const policy = preset.id === undefined ? undefined : presetKit?.policyFor(preset.id)
-  const restricted =
-    policy?.models?.allowProviders !== undefined || policy?.models?.exclusive === true
+  const restricted = policy?.models?.allowProviders !== undefined
 
   const handle: AgentHandle = await ctx.agents.create({
     sessionId,
@@ -365,7 +364,7 @@ export async function spawnHandoff(
   const boundIssue = boundRouteIssue(presetKit, preset.id, restricted, handle.agent)
   if (boundIssue !== undefined) {
     await handle.dispose()
-    throw new Error(boundIssue)
+    throw new Error(`${boundIssue}（会话 ${String(sessionId)} 已停止，宿主保留其持久化记录）`)
   }
   await markSpawned(metaPathFor(pending.briefPath))
   await rememberModel(rt, pending)

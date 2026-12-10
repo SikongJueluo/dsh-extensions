@@ -32,8 +32,8 @@
 ## Principle and decisions
 
 - **模型选择新增语义 `{ kind: 'preset' }`（由目标预设决定）**，与现有 `inherit` / `default` / `model` 并列，出现在浏览器 payload 与 sidecar meta 里。受限预设（`models.allowProviders` 或 `models.exclusive` 生效）的默认选择就是它。
-- **spawn 对 `preset` 选择不塞 provider/model**：`agents.create` 不带路由，由 `agent/created` 时预设自己绑（preset-kit 的 `models.default`，或 ACP 适配器的 backend 默认模型）。创建完成后读 `agent.model.current()`：策略允许即成功；不允许或为空则 `handle.dispose()` 回滚，抛出点名预设的错误。创建前不再为受限预设抛错。
-- **默认选择的解析链（客户端与宿主同一顺序）**：继承当前会话（策略允许时）→ 部署默认路由（策略允许时）→ 由目标预设决定（仅受限预设）→ 目录里第一个允许的模型。整条链都不成立才报错。
+- **spawn 对 `preset` 选择不塞 provider/model**：`agents.create` 不带路由，由 `agent/created` 时预设自己绑（preset-kit 的 `models.default`，或 ACP 适配器的 backend 默认模型）。创建完成后读 `agent.model.current()`：策略允许即成功；不允许或为空则 `handle.dispose()` 停止 agent 并抛出点名预设**与会话 id**的错误。实测 `dispose()` 只卸载 live agent、不删除已持久化的会话，所以错误信息必须点名那条冷会话，不假装删干净。创建前不再为受限预设抛错。
+- **默认选择的解析链（客户端与宿主同一顺序）**：继承当前会话 / 已记住的路由（策略允许时）→ 部署默认路由（策略允许时）→ 预设自己声明的 `models.default`（声明且允许时，当作显式路由展示，所有权仍归预设）→ 由目标预设决定（仅受限预设）→ 目录里第一个允许的模型。整条链都不成立才报错；宿主在需要时二次加载目录后重算一次。`defaultChoiceIssue` 只在宿主侧链真正耗尽时下发，卡片按它阻断。
 - **「由目标预设决定」时卡片不显示具体模型名**：显示「由 <预设名> 决定」。首次运行没有 ACP 目录缓存时，卡片不能提前显示具体模型，这是本轮接受的代价。
 - **开关默认关，能力检测驱动**：`agentTeams` / `goals` service 缺失时卡片不显示对应开关；host 端遇到缺失只写一行通知，交接继续。
 - **英文提示词保留现有六节骨架**（Task / Current state / Key decisions / Files / Next steps / Open questions），新增 matt 要素：写下时间与入口、状态可能已变、Suggested skills、已有 artifact 不重复生成、凭据脱敏、按 Task 定制。
@@ -53,6 +53,9 @@
     - 受限预设 spawn：choice `{kind:'preset'}` → `agents.create` 的 agentOptions 不含 provider/model；`model.current()` 返回允许路由 → 成功；返回不允许路由或空 → `handle.dispose()` 一次并抛出含预设名的错误。
     - 受限预设卡片：目录里没有允许 provider 的模型 → 默认选择 `{kind:'preset'}`，不出现「所选模型不适用于目标预设」，提交 payload 为 `{kind:'preset'}`。
     - 反方向：origin 路由为 exclusive、目标预设不受限 → 默认选择解析到部署默认，提交成功。
+    - 存入偏好的 exclusive 显式路由：下一次普通交接被链式解析掉（部署默认接手），不再被 `modelPolicyIssue` 挡住。
+    - 部署默认也被策略拒绝时：链尾落到目录里第一个允许的模型。
+    - 受限预设绑定失败（绑定为空）：`handle.dispose()` 被调用一次，错误文本同时点名预设与会话 id。
     - 回归：现有 host 与 client 测试全部保持绿色；被本轮语义主动改写的用例限于「exclusive source routes are rejected…」与「handoff defaults its target preset and blocks a disallowed route…」，改写后断言链式解析结果。
 - Default behaviour:
   - 安装后默认：team / goal 两开关默认关，不改变现有交接结果；受限预设的模型行默认「由目标预设决定」；普通会话之间的交接与今天完全一致。

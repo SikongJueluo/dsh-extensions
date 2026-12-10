@@ -25,6 +25,8 @@ export interface HandoffMeta {
   readonly preset: PresetChoice
   readonly createdAt: number
   readonly spawnedAt?: number
+  readonly team?: boolean
+  readonly goal?: boolean
   readonly review?: HandoffReviewMeta
 }
 
@@ -103,6 +105,10 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
   if (typeof record.createdAt !== 'number') return undefined
   const spawnedAt = record.spawnedAt
   if (spawnedAt !== undefined && typeof spawnedAt !== 'number') return undefined
+  const team = record.team
+  const goal = record.goal
+  if (team !== undefined && typeof team !== 'boolean') return undefined
+  if (goal !== undefined && typeof goal !== 'boolean') return undefined
   const review = record.review === undefined ? undefined : coerceReview(record.review)
   if (record.review !== undefined && review === undefined) return undefined
   return {
@@ -118,6 +124,8 @@ function coerceMeta(value: unknown): HandoffMeta | undefined {
     preset,
     createdAt: record.createdAt,
     ...(spawnedAt === undefined ? {} : { spawnedAt }),
+    ...(team === undefined ? {} : { team }),
+    ...(goal === undefined ? {} : { goal }),
     ...(review === undefined ? {} : { review }),
   }
 }
