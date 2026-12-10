@@ -13,7 +13,7 @@ pnpm typecheck      # 各包 tsc --noEmit（含 src/client 的 DOM/JSX 检查）
 pnpm check          # 旧聚合：typecheck + build + client 产物检查
 pnpm check:quality  # 全部门禁（迭代期用 --only=format,comments,lint,types,smoke,tests 快速收敛；改提示词或用户可见文案必须带上 smoke，交付前跑全量）
 pnpm check:smoke    # 可无人值守的 smoke（数量与被排除项由脚本打印）
-pnpm shot <story>   # 截 storybook 静态页到 $DSH_SCRATCH（客户端观感验收，如 `pnpm shot handoff-picker--summary --theme light`）
+pnpm shot <story>   # 截 storybook 静态页到 .tmp/shots/（客户端观感验收，如 `pnpm shot handoff-picker--summary --theme light`）
 pnpm clean
 ```
 
@@ -71,6 +71,7 @@ dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时
 - **profile**：`$DSH_HOME/profiles/<name>` 下的可启动组合。层序：bundles → profile 自身 patch → 用户层 patch → `--patch` overlays。后层按 id 覆盖前层，且 config 整体替换而非深合并——覆盖一行必须重述它需要的所有键。
 - **双半插件**：`package.json` 的 `dsh.client`（`platform` + `inject` 依赖图）声明浏览器半插件，代码经 `exports["./client"]` 装载；宿主半插件走 `lib/index.js`。两侧经 Typed Client Remote wire（`ctx.remote.*`）或插件自有 webServer 前缀路由通信。
   浏览器半的源码在 `src/client/index.tsx`，由 Vite 构建成 `lib/client.js`：Vite 负责 TSX、组件打包与 Tailwind，`tooling/client` 把它包成 DSH 的 `window.__ModuleLoader__.load({ id, factory })`，并把抽取出的 CSS 内联进 factory（loader 会在插件卸载/HMR 时清理这个 `<style data-plugin>`）。只把 `react` / `react/jsx-runtime` / `react-dom` / `react-dom/client` 留给宿主平台表，Base UI 等第三方依赖全部打进 bundle；唯一例外是钉版的 `@deepseek-ai/dsh-client-ui-primitives`（经 `@dsh-extensions/ui/host` 使用），必须在 `dsh.client.external` 精确声明。`exports["./client"]` 指向 `./lib/client.js`；`pnpm check` 的 `scripts/check-client.mjs` 校验产物包装、注册 id、外部请求、样式内联，并实际 materialize factory、执行 `apply`、渲染每个注册的 slot 组件。
+- **投影值**：`projections.values.<key>` 是投影声明的**扁平值**（如 `title` 就是 `string | null`），不是日志事件对象；怀疑形状时先读 `dsh-session-projection` 与提供方包的 `SessionProjectionMap` 声明。
 - **凭据**：秘密只存 `ctx.credentials`（`<scope>/<id>`），`modifyRecord` 的独占写窗口即跨进程刷新锁；settings 只有引用。
 - **settings（0.2 模型）**：无自定义配置节——`ctx.settings` 自动把每个在挂插件行的 `Config` schema 投影成表单，namespace ≡ profile 行 id；编辑写入即改行 config。volatile 字段（`.volatile()`）热生效不重挂（通过 `Volatile.get()` 读活值、监听 `loader/volatile-update`），非 volatile 字段编辑则重挂插件行。LLM 目录的 `settingsNs` 填行 id、`settingsPath` 填行 config 内的路径。
 - service（`ctx.llm` / `ctx.settings` / `ctx.authorization` / `ctx.credentials` / `ctx.logger` 等）由宿主提供；`inject` 列表让 `apply` 等到 service 就绪才执行，`ctx.inject([...], fn)` 等运行期才出现的 service。
@@ -82,6 +83,7 @@ dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时
 - **挂载只走 slot**：UI 经 `ctx.slots.register` / `ctx.slots.inject`（contribution slot）进宿主界面；不 patch Desktop DOM（`querySelector` / `MutationObserver` / 改 `document.*`）——手机端没有对应结构，slot 是唯一稳定挂载点。
 - **通信只走双通道**：`ctx.remote.*`，或本包 `webServer.register` 前缀路由 + client 侧相对路径 fetch（`/dsh-<name>/…`）。不硬编码回环连接（`new WebSocket("ws://localhost:…")`、`fetch("http://127.0.0.1:…/api")`）——手机上 localhost 指向手机自身，且绕过 connection/授权层。
 - **触摸优先**：交互绑 `onClick`；hover（`onMouseEnter`）、`onMouseDown` 背景关闭、键盘快捷键、`autoFocus` 只作桌面增强（`pointer: coarse` 退避），须有点按兜底。宽度用 `min(<px>, <vw>)` 自适应，可点目标 ≥ 44px。
+- **可访问名称**：控件的可访问名称必须包含它显示的可见文字（`aria-label` 不得覆盖可见文案），状态用 `aria-pressed` / `aria-checked` 表达；`packages/handoff/test/a11y.test.mjs` 是本仓在这条上的现成检查样式。
 - **dsh-mobile 网关边界**：网关以同源代理普通插件路由（GET/HEAD/POST/PUT/PATCH/DELETE，配对 Session + CSRF），相对路径 fetch 原样穿透；回环端口（如 OAuth `localhost:1455` 回跳）**不在代理范围**——登录类流程取舍为「电脑端登录、手机端消费状态」；第三方 WebSocket 路径默认拦截、只能在诊断页按精确路径放行（不支持前缀/查询串），client 侧不建自有 WS。
 
 ## 共享 UI 与构建

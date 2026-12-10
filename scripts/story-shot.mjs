@@ -141,7 +141,9 @@ async function assertStory(story) {
 async function main() {
   const options = parseArgs(process.argv.slice(2))
   if (options.story === undefined) {
-    console.error('usage: pnpm shot <story-id> [--out path.png] [--size 760x720] [--theme light]')
+    console.error(
+      'usage: pnpm shot <story-id> [--out path.png] [--size 760x720] [--theme light] [--no-build]',
+    )
     process.exit(2)
   }
   const chromium = chrommiumBinary()
@@ -149,8 +151,8 @@ async function main() {
     throw new Error('no chromium binary found; install chromium or set PATH')
   await ensureBuild(options.build)
   const story = await assertStory(options.story)
-  const scratch = process.env.DSH_SCRATCH ?? '/tmp'
-  const out = resolve(options.out ?? join(scratch, `${story}.png`))
+  const shots = join(ROOT, '.tmp', 'shots')
+  const out = resolve(options.out ?? join(shots, `${story}.png`))
   await mkdir(join(out, '..'), { recursive: true })
 
   const server = await serve(STATIC)
