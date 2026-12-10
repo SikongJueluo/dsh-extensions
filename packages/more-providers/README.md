@@ -63,6 +63,13 @@ providers:
     kind: builtin
     secretName: minimax-coding-api-key
 
+  # 百炼 Token Plan（订阅制；key 以 sk-sp- 开头，和按量付费的 sk- 不通用）。
+  # 路由名与 catalog 同名，省略 catalog；国际个人版改 qwen-token-plan / -individual。
+  # qwen-token-plan-cn:
+  #   kind: builtin
+  #   displayName: 百炼 Token 套餐
+  #   secretName: qwen-token-plan-cn-api-key
+
   command-code:
     kind: command-code
     displayName: Command Code
@@ -204,6 +211,20 @@ ChatGPT 订阅走统一的 provider 形状：`kind: chatgpt`，LLM 路由固定�
 | `chatgpt` | ChatGPT 订阅（OAuth，见上） | 只有 `kind` 必填 |
 
 `api` 只支持 `openai-completions`、`openai-responses`、`anthropic-messages`。
+
+#### 订阅套餐 catalog
+
+pi-ai 除按量计费的厂商目录外，还内置订阅套餐端点，`kind: builtin` 直接用：
+
+| catalog | 端点 | 说明 |
+|---|---|---|
+| `qwen-token-plan-cn` | `token-plan.cn-beijing.maas.aliyuncs.com` | 阿里云百炼 Token Plan 国内版 |
+| `qwen-token-plan` | `token-plan.ap-southeast-1.maas.aliyuncs.com` | 国际版 |
+| `qwen-token-plan-individual` | 同上 | 国际个人版子集（9 个模型） |
+
+这三条只是换了端点与模型目录（Qwen / DeepSeek / GLM / Kimi / MiniMax 的订阅目录），计费在
+订阅里，模型 `cost` 报 0 属预期。key 要用 Token Plan 专属的 `sk-sp-` key，按量付费 key 打不通
+这个端点。配额进度条不在本包，见 [dsh-plan-usage](../plan-usage/)。
 
 所有 provider 都接受 `enabled`（默认 `true`）与 `routeId`（默认 = YAML 键名，不能占用保留名
 `chatgpt`）。`enabled: false` 的 provider 仍会被完整校验、仍出现在设置页状态里（标「未启用」），

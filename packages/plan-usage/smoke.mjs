@@ -1,5 +1,9 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
+  BailianTokenPlanSource,
   CommandCodeSource,
   Config,
   MiniMaxSource,
@@ -13,11 +17,17 @@ import {
   monitoredProviders,
   name,
   parseCodexUsage,
+  gatewayFor,
+  hasWindows,
+  parseBailianUsage,
   parseCommandCodeCredits,
   parseMiniMaxRemains,
   parseOpenCodeGoUsage,
   parseQuotaBody,
+  readConsoleSession,
   resolveMonitor,
+  usageRequestBody,
+  usageUrl,
 } from './lib/index.js'
 
 let failures = 0
@@ -695,6 +705,235 @@ check(
   (await commandCodeCreditsDown.get('command-code')) === undefined,
 )
 
+const bailianEnvelope = {
+  code: '200',
+  data: {
+    DataV2: {
+      ret: ['SUCCESS::ok'],
+      data: {
+        msg: 'Success.',
+        code: 'SUCCESS',
+        success: true,
+        data: {
+          per5HourPercentage: 0.4217,
+          per5HourResetTime: 1789200000000,
+          per1WeekPercentage: 0.7356,
+          per1WeekResetTime: 1789600000000,
+          per1MonthPercentage: 0.44,
+          per1MonthResetTime: 1794067200000,
+        },
+      },
+    },
+  },
+  httpStatusCode: '200',
+  successResponse: true,
+}
+const bailian = parseBailianUsage(bailianEnvelope)
+check(
+  'bailian: double envelope yields all three windows',
+  !('error' in bailian) &&
+    bailian.fiveHour?.percent === 42 &&
+    bailian.weekly?.percent === 74 &&
+    bailian.monthly?.percent === 44,
+)
+check(
+  'bailian: epoch-ms resets survive',
+  !('error' in bailian) &&
+    bailian.fiveHour?.resetAt === 1789200000000 &&
+    bailian.monthly?.resetAt === 1794067200000,
+)
+check(
+  'bailian: 5h and weekly advertise window length, monthly does not',
+  !('error' in bailian) &&
+    bailian.fiveHour?.windowMinutes === 300 &&
+    bailian.weekly?.windowMinutes === 10080 &&
+    bailian.monthly?.windowMinutes === undefined,
+)
+const monthlyOnly = parseBailianUsage({
+  data: { per1MonthPercentage: 1, per1MonthResetTime: 1794067200000 },
+})
+check(
+  'bailian: monthly-only payload is a monthly window, not zeros',
+  !('error' in monthlyOnly) &&
+    monthlyOnly.fiveHour === undefined &&
+    hasWindows(monthlyOnly) &&
+    monthlyOnly.monthly?.percent === 100,
+)
+check(
+  'bailian: absent percentage is no window',
+  (() => {
+    const parsed = parseBailianUsage({ data: { per1WeekPercentage: 0.5 } })
+    return !('error' in parsed) && parsed.fiveHour === undefined && parsed.weekly?.percent === 50
+  })(),
+)
+check(
+  'bailian: empty payload has no windows',
+  (() => {
+    const parsed = parseBailianUsage({ data: {} })
+    return !('error' in parsed) && hasWindows(parsed) === false
+  })(),
+)
+check(
+  'bailian: NotLogined is an auth rejection',
+  (() => {
+    const parsed = parseBailianUsage({
+      success: false,
+      errorCode: 'BailianGateway.Login.NotLogined',
+    })
+    return 'error' in parsed && parsed.authRejected === true
+  })(),
+)
+check(
+  'bailian: other gateway errors are not auth rejections',
+  (() => {
+    const parsed = parseBailianUsage({ success: false, errorCode: 'SystemExeptionError' })
+    return 'error' in parsed && parsed.authRejected === undefined
+  })(),
+)
+check(
+  'bailian: out-of-range ratio is an error, never 0%',
+  'error' in parseBailianUsage({ data: { per5HourPercentage: 1.4 } }),
+)
+check(
+  'bailian: bogus reset dropped, percent kept',
+  (() => {
+    const parsed = parseBailianUsage({ data: { per5HourPercentage: 0.2, per5HourResetTime: 12 } })
+    return (
+      !('error' in parsed) &&
+      parsed.fiveHour?.percent === 20 &&
+      parsed.fiveHour?.resetAt === undefined
+    )
+  })(),
+)
+check(
+  'bailian: gateway matrix follows region x site',
+  gatewayFor('cn-beijing', 'domestic').host === 'bailian-cs.console.aliyun.com' &&
+    gatewayFor('cn-beijing', 'international').host === 'bailian-cs.console.alibabacloud.com' &&
+    gatewayFor('ap-southeast-1', 'domestic').host === 'modelstudio-cs.console.aliyun.com' &&
+    gatewayFor('ap-southeast-1', 'international').host === 'bailian-singapore-cs.alibabacloud.com',
+)
+check(
+  'bailian: international cells carry the Intl action',
+  gatewayFor('ap-southeast-1', 'international').action === 'IntlBroadScopeAspnGateway' &&
+    gatewayFor('cn-beijing', 'domestic').action === 'BroadScopeAspnGateway',
+)
+check(
+  'bailian: usage URL keeps every slash of the api param encoded',
+  (() => {
+    const url = usageUrl(gatewayFor('cn-beijing', 'domestic'))
+    const api = new URL(url).searchParams.get('api') ?? ''
+    return url.includes('%2Ftokenplan%2Fpersonal') && api.includes('/tokenplan/personal')
+  })(),
+)
+check(
+  'bailian: form body encodes the region and params fields',
+  (() => {
+    const body = usageRequestBody(gatewayFor('cn-beijing', 'domestic'))
+    return (
+      body.startsWith('region=cn-beijing&params=%7B') &&
+      body.includes('%22productCode%22%3A%22p_efm%22')
+    )
+  })(),
+)
+
+const bailianDir = mkdtempSync(join(tmpdir(), 'bailian-plan-'))
+const bailianLogin = join(bailianDir, 'config.json')
+writeFileSync(
+  bailianLogin,
+  JSON.stringify({
+    access_token: 'tok-console',
+    console_site: 'domestic',
+    console_region: 'cn-beijing',
+  }),
+)
+check(
+  'bailian: login file resolves the domestic cell',
+  readConsoleSession(bailianLogin)?.gateway.host === 'bailian-cs.console.aliyun.com',
+)
+const bailianCalls = []
+const bailianSource = new BailianTokenPlanSource({
+  env: {},
+  configPath: bailianLogin,
+  retryDelayMs: 0,
+  sleep: async () => {},
+  fetchImpl: async (url, init) => {
+    bailianCalls.push({ url: String(url), auth: init?.headers?.authorization, body: init?.body })
+    return new Response(JSON.stringify(bailianEnvelope), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  },
+  logger: { warn() {} },
+})
+check(
+  'bailian: login file makes the route ready',
+  bailianSource.ready('qwen-token-plan-cn') && bailianSource.ready('qwen-token-plan-x') === false,
+)
+const bailianSnapshot = await bailianSource.get('qwen-token-plan-cn')
+check(
+  'bailian: snapshot comes from the console gateway',
+  bailianSnapshot?.source === 'bailian-token-plan' &&
+    bailianSnapshot.fiveHour?.percent === 42 &&
+    bailianSnapshot.monthly?.resetAt === 1794067200000 &&
+    bailianSnapshot.provider === 'qwen-token-plan-cn',
+)
+check(
+  'bailian: request carries the bearer token and form body',
+  bailianCalls[0]?.auth === 'Bearer tok-console' &&
+    bailianCalls[0]?.url.includes('action=BroadScopeAspnGateway') &&
+    String(bailianCalls[0]?.body).startsWith('region=cn-beijing&params='),
+)
+
+let emptyCalls = 0
+const flakyBailian = new BailianTokenPlanSource({
+  env: {},
+  configPath: bailianLogin,
+  retryDelayMs: 0,
+  sleep: async () => {},
+  fetchImpl: async () => {
+    emptyCalls += 1
+    const body = emptyCalls === 1 ? { success: true, data: {} } : bailianEnvelope
+    return new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  },
+  logger: { warn() {} },
+})
+check(
+  'bailian: empty envelope is retried before giving up',
+  (await flakyBailian.get('qwen-token-plan'))?.weekly?.percent === 74 && emptyCalls === 2,
+)
+
+const missingBailian = new BailianTokenPlanSource({
+  env: {},
+  configPath: join(bailianDir, 'absent.json'),
+  fetchImpl: async () => {
+    throw new Error('should not fetch without a session')
+  },
+  logger: { warn() {} },
+})
+check(
+  'bailian: missing login file → not ready, no fetch',
+  missingBailian.ready('qwen-token-plan') === false &&
+    (await missingBailian.get('qwen-token-plan')) === undefined,
+)
+
+const expiredBailian = new BailianTokenPlanSource({
+  env: {},
+  configPath: bailianLogin,
+  fetchImpl: async () =>
+    new Response(JSON.stringify({ success: false, errorCode: 'BailianGateway.Login.NotLogined' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  logger: { warn() {} },
+})
+check(
+  'bailian: expired session resolves undefined',
+  (await expiredBailian.get('qwen-token-plan')) === undefined,
+)
+
 const serviceKeyCalls = []
 const serviceMonitor = new QuotaMonitor({
   resolveKey: (provider) => (provider === 'zai-coding-cn' ? 'service-glm-key' : undefined),
@@ -773,7 +1012,9 @@ check(
     unfiltered.includes('chatgpt') &&
     unfiltered.includes('minimax-cn') &&
     unfiltered.includes('opencode-go') &&
-    unfiltered.includes('command-code'),
+    unfiltered.includes('command-code') &&
+    unfiltered.includes('qwen-token-plan-cn') &&
+    unfiltered.includes('qwen-token-plan-individual'),
 )
 
 class StubLlm extends Service {

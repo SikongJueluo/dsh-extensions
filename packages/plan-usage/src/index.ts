@@ -6,6 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { PLUGIN_NAME } from './identity.js'
 import type { ProviderMonitorSettings } from './sources/glm.js'
+import type { BailianMonitorSettings } from './sources/bailian.js'
 import type { CommandCodeMonitorSettings } from './sources/commandcode.js'
 import { PlanUsageService } from './service.js'
 import { registerChannel } from './channel.js'
@@ -16,11 +17,29 @@ export { OpenAiUsageSource, parseCodexUsage } from './sources/openai.js'
 export { MiniMaxSource, parseMiniMaxRemains, consumedFromRemaining } from './sources/minimax.js'
 export { OpenCodeGoSource, parseOpenCodeGoUsage } from './sources/opencode.js'
 export {
+  BailianTokenPlanSource,
+  consoleConfigPath,
+  gatewayFor,
+  hasWindows,
+  parseBailianUsage,
+  readConsoleSession,
+  usageRequestBody,
+  usageUrl,
+} from './sources/bailian.js'
+export {
   CommandCodeSource,
   parseCommandCodeCredits,
   COMMAND_CODE_API_BASE,
 } from './sources/commandcode.js'
 export type { OpenCodeGoWindows, OpenCodeGoError } from './sources/opencode.js'
+export type {
+  BailianError,
+  BailianGateway,
+  BailianMonitorSettings,
+  BailianSession,
+  BailianWindows,
+  BailianTokenPlanSourceOptions,
+} from './sources/bailian.js'
 export type {
   CommandCodeWindows,
   CommandCodeError,
@@ -36,9 +55,10 @@ export interface Config {
   quotaCacheMs: number
   providers: Record<string, ProviderMonitorSettings>
   commandCode?: CommandCodeMonitorSettings
+  bailian?: BailianMonitorSettings
 }
 
-export const Config: Schema<Config> = Schema.object({
+export const Config = Schema.object({
   quotaCacheMs: Schema.number()
     .step(1)
     .min(5_000)
@@ -68,6 +88,20 @@ export const Config: Schema<Config> = Schema.object({
   })
     .default({})
     .description('Command Code quota monitor overrides.'),
+  bailian: Schema.object({
+    configPath: Schema.string()
+      .description(
+        'Path to the `bl` CLI login file (default: $BAILIAN_CONFIG_DIR/config.json, then ~/.bailian/config.json).',
+      )
+      .default(''),
+    routes: Schema.array(Schema.string())
+      .default([])
+      .description(
+        'Provider routes served by the console gateway (default: the qwen-token-plan family).',
+      ),
+  })
+    .default({})
+    .description('Bailian Token Plan console-gateway overrides.'),
 })
 
 export const name = PLUGIN_NAME

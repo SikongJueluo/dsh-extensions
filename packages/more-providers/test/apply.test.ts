@@ -425,6 +425,26 @@ describe('apply: build reports', () => {
     })
   })
 
+  it('builds the Qwen Token Plan catalog under the route id', async () => {
+    vi.stubEnv(TEST_ENV_KEY, TEST_API_KEY)
+    const { profiles, reports } = await buildRoutes(
+      toProviderSpecs(
+        resolveConfig({
+          providers: { 'qwen-token-plan-cn': { kind: 'builtin', apiKeyEnv: TEST_ENV_KEY } },
+        }),
+      ),
+      LOG,
+    )
+
+    const provider = profiles.get('qwen-token-plan-cn')?.piProvider
+    expect(provider?.id).toBe('qwen-token-plan-cn')
+    expect(provider?.baseUrl).toBe(
+      'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    )
+    expect(provider?.getModels().length).toBeGreaterThan(0)
+    expect(reports.get('qwen-token-plan-cn')?.registered).toBe(true)
+  })
+
   it('reports every configured route in configuration order', async () => {
     vi.stubEnv(TEST_ENV_KEY, TEST_API_KEY)
     const reports = await reportsFor({

@@ -9,6 +9,8 @@ import type {} from './shims.js'
 import { SERVICE_NAME } from './identity.js'
 import type { QuotaSource } from './sources/contracts.js'
 import type { QuotaSnapshot } from './types.js'
+import { BailianTokenPlanSource } from './sources/bailian.js'
+import type { BailianMonitorSettings } from './sources/bailian.js'
 import { CommandCodeSource } from './sources/commandcode.js'
 import type { CommandCodeMonitorSettings } from './sources/commandcode.js'
 import { MiniMaxSource } from './sources/minimax.js'
@@ -22,6 +24,7 @@ export interface PlanUsageConfig {
   quotaCacheMs: number
   providers: Record<string, ProviderMonitorSettings>
   commandCode?: CommandCodeMonitorSettings
+  bailian?: BailianMonitorSettings
 }
 
 /** Read options accepted by {@link PlanUsageService.get}. */
@@ -99,6 +102,13 @@ export class PlanUsageService extends Service {
       }),
       new OpenCodeGoSource({
         getKey,
+        logger: { warn: (m, ...a) => ctx.logger.warn(m, ...a) },
+      }),
+      new BailianTokenPlanSource({
+        ...(config.bailian?.configPath ? { configPath: config.bailian.configPath } : {}),
+        ...(config.bailian?.routes && config.bailian.routes.length > 0
+          ? { routes: config.bailian.routes }
+          : {}),
         logger: { warn: (m, ...a) => ctx.logger.warn(m, ...a) },
       }),
     ]

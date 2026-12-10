@@ -261,18 +261,22 @@ function ProviderCard({ t, view, nowTick }: { t: Translate; view: ProviderView; 
       </div>
       {snapshot ? (
         <>
-          <WindowBar
-            t={t}
-            label={windowLabel(t, t('fiveHour'), snapshot.fiveHour)}
-            window={snapshot.fiveHour}
-            nowTick={nowTick}
-          />
-          <WindowBar
-            t={t}
-            label={windowLabel(t, t('weekly'), snapshot.weekly)}
-            window={snapshot.weekly}
-            nowTick={nowTick}
-          />
+          {snapshot.fiveHour ? (
+            <WindowBar
+              t={t}
+              label={windowLabel(t, t('fiveHour'), snapshot.fiveHour)}
+              window={snapshot.fiveHour}
+              nowTick={nowTick}
+            />
+          ) : null}
+          {snapshot.weekly ? (
+            <WindowBar
+              t={t}
+              label={windowLabel(t, t('weekly'), snapshot.weekly)}
+              window={snapshot.weekly}
+              nowTick={nowTick}
+            />
+          ) : null}
           {snapshot.monthly ? (
             <WindowBar t={t} label={t('monthly')} window={snapshot.monthly} nowTick={nowTick} />
           ) : null}

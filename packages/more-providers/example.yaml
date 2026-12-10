@@ -23,6 +23,11 @@ providers:
     kind: builtin
     secretName: minimax-coding-api-key
 
+  qwen-token-plan-cn:
+    kind: builtin
+    displayName: 百炼 Token 套餐
+    secretName: qwen-token-plan-cn-api-key
+
   command-code:
     kind: command-code
     displayName: Command Code

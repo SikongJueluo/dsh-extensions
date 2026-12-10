@@ -34,7 +34,9 @@ async function quotaView(
         error:
           sourceId === 'openai-codex'
             ? 'no signed-in ChatGPT token, or the usage fetch failed (see host logs)'
-            : 'quota fetch failed (see host logs)',
+            : sourceId === 'bailian-token-plan'
+              ? 'Bailian console session missing or expired — run `bl auth login --console`'
+              : 'quota fetch failed (see host logs)',
       }
     }),
   )
