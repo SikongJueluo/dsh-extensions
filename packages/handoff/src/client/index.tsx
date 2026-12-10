@@ -561,10 +561,6 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     )
   }
 
-  function handleDialogClose(): void {
-    void cancel()
-  }
-
   const modelValue = modelFixed
     ? routeText(fixedModel, '由 --model 指定')
     : effectiveChoice.kind === 'model'
@@ -795,7 +791,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                       busy={busy}
                       onPick={() => {
                         setChoice({ kind: 'model', provider: group.id, model: model.id })
-                        setSection(null)
+                        setSection((model.reasoning?.efforts?.length ?? 0) > 0 ? 'effort' : null)
                       }}
                     />
                   )
@@ -833,6 +829,19 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     const currentEffort = routeNow?.reasoningEffort
     return (
       <div className="dshx:flex dshx:flex-col">
+        {routeNow === null ? null : (
+          <Entry
+            label="模型默认强度"
+            description="不额外指定，由模型自己决定"
+            badge={currentEffort === undefined ? CURRENT_BADGE : undefined}
+            busy={busy}
+            onPick={() => {
+              setChoice({ kind: 'model', provider: routeNow.provider, model: routeNow.model })
+              setSection(null)
+            }}
+          />
+        )}
+        {efforts.length === 0 ? null : <div className={DIVIDER_CLASS} />}
         {efforts.map((effort) => {
           const marker =
             effort.id === currentEffort
@@ -996,35 +1005,41 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   const statusLine = [issueText, error].filter(Boolean).join('；') || null
 
-  const footer = (
-    <>
-      {statusLine !== null ? (
-        <Alert variant="error" className="dshx:mr-auto dshx:min-w-0 dshx:max-w-full">
-          {statusLine}
-        </Alert>
-      ) : null}
-      {section === null ? (
-        <>
-          <Button
-            variant="secondary"
-            disabled={busy}
-            onClick={() => {
-              void cancel()
-            }}
-          >
-            取消
-          </Button>
-          <Button disabled={busy || issueText !== null} onClick={finalize}>
-            开始交接
-          </Button>
-        </>
-      ) : (
-        <Button variant="secondary" disabled={busy} onClick={() => setSection(null)}>
-          返回配置
-        </Button>
-      )}
-    </>
-  )
+  /** The dialog can dismiss itself (outside press, Escape): a nested view only steps back, and only the root view cancels the handoff. */
+  function handleDialogClose(): void {
+    if (section !== null) {
+      setSection(null)
+      return
+    }
+    void cancel()
+  }
+
+  const footer =
+    section !== null && statusLine === null ? undefined : (
+      <>
+        {statusLine !== null ? (
+          <Alert variant="error" className="dshx:mr-auto dshx:min-w-0 dshx:max-w-full">
+            {statusLine}
+          </Alert>
+        ) : null}
+        {section === null ? (
+          <>
+            <Button
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                void cancel()
+              }}
+            >
+              取消
+            </Button>
+            <Button disabled={busy || issueText !== null} onClick={finalize}>
+              开始交接
+            </Button>
+          </>
+        ) : null}
+      </>
+    )
 
   return (
     <Dialog
@@ -1035,7 +1050,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       title={sectionTitle}
       description={request.task}
       className="dshx:w-[min(560px,92vw)] dshx:max-h-[72vh]"
-      footer={footer}
+      {...(section === null ? {} : { onBack: () => setSection(null), backLabel: '返回' })}
+      {...(footer === undefined ? {} : { footer })}
     >
       {body}
     </Dialog>

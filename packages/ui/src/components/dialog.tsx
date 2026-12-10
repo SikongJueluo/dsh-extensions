@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
-import { X } from 'lucide-react'
+import { ArrowLeft, X } from 'lucide-react'
 import { cn } from '../lib/cn'
 import { useTopLayer } from '../lib/top-layer'
 
@@ -12,13 +12,15 @@ export interface DialogProps {
   children?: React.ReactNode
   footer?: React.ReactNode
   closeLabel?: string
+  onBack?: () => void
+  backLabel?: string
   className?: string
 }
 
 /**
  * Modal dialog on Base UI. Focus trapping, Escape, and focus return are Base UI's contract; the
- * portal stays inside the slot subtree for the host theme, and joins the top layer while open so
- * a transformed or overflowing host surface cannot clip or cover it.
+ * portal stays inside the slot subtree for the host theme, and joins the top layer while open.
+ * `onBack` swaps the dismiss button for a header back control, so a nested view steps out.
  */
 export function Dialog({
   open,
@@ -28,6 +30,8 @@ export function Dialog({
   children,
   footer,
   closeLabel = 'Close',
+  onBack,
+  backLabel = 'Back',
   className,
 }: DialogProps) {
   const [container, setContainer] = React.useState<HTMLDivElement | null>(null)
@@ -64,7 +68,22 @@ export function Dialog({
               )}
             >
               <div className="dshx:flex dshx:items-start dshx:justify-between dshx:gap-3 dshx:border-b dshx:border-border dshx:px-5 dshx:py-3.5">
-                <div className="dshx:flex dshx:min-w-0 dshx:flex-col dshx:gap-0.5">
+                {onBack ? (
+                  <button
+                    type="button"
+                    aria-label={backLabel}
+                    onClick={onBack}
+                    className={cn(
+                      'dshx:-ml-2 dshx:inline-flex dshx:min-h-8 dshx:shrink-0 dshx:cursor-pointer dshx:items-center dshx:gap-1',
+                      'dshx:rounded-control dshx:px-1.5 dshx:text-sm dshx:text-fg-muted',
+                      'dshx:hover:bg-surface-2 dshx:hover:text-fg dshx:pointer-coarse:min-h-11',
+                    )}
+                  >
+                    <ArrowLeft className="dshx:size-4" aria-hidden />
+                    <span>{backLabel}</span>
+                  </button>
+                ) : null}
+                <div className="dshx:flex dshx:min-w-0 dshx:flex-1 dshx:flex-col dshx:gap-0.5">
                   <BaseDialog.Title className="dshx:text-base dshx:font-semibold dshx:text-fg">
                     {title}
                   </BaseDialog.Title>
@@ -74,16 +93,18 @@ export function Dialog({
                     </BaseDialog.Description>
                   ) : null}
                 </div>
-                <BaseDialog.Close
-                  aria-label={closeLabel}
-                  className={cn(
-                    'dshx:-mr-1.5 dshx:inline-flex dshx:size-8 dshx:shrink-0 dshx:items-center dshx:justify-center',
-                    'dshx:rounded-control dshx:text-fg-muted dshx:hover:bg-surface-2 dshx:hover:text-fg',
-                    'dshx:pointer-coarse:size-11',
-                  )}
-                >
-                  <X className="dshx:size-4" />
-                </BaseDialog.Close>
+                {onBack ? null : (
+                  <BaseDialog.Close
+                    aria-label={closeLabel}
+                    className={cn(
+                      'dshx:-mr-1.5 dshx:inline-flex dshx:size-8 dshx:shrink-0 dshx:items-center dshx:justify-center',
+                      'dshx:rounded-control dshx:text-fg-muted dshx:hover:bg-surface-2 dshx:hover:text-fg',
+                      'dshx:pointer-coarse:size-11',
+                    )}
+                  >
+                    <X className="dshx:size-4" />
+                  </BaseDialog.Close>
+                )}
               </div>
               {children ? (
                 <div className="dshx:min-h-0 dshx:flex-1 dshx:overflow-y-auto dshx:px-5 dshx:py-4">

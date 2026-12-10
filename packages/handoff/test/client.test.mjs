@@ -14,7 +14,20 @@ const CATALOG = {
     {
       id: 'deepseek',
       name: 'DeepSeek',
-      models: [{ id: 'chat', name: 'Chat' }],
+      models: [
+        { id: 'chat', name: 'Chat' },
+        {
+          id: 'reasoner',
+          name: 'Reasoner',
+          reasoning: {
+            efforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'high', name: 'High' },
+            ],
+            defaultEffort: 'low',
+          },
+        },
+      ],
     },
   ],
 }
@@ -214,6 +227,87 @@ describe('confirmation card', () => {
       await Promise.resolve()
     })
     expect(ops.cancel).toHaveBeenCalledWith('req-1')
+  })
+
+  it('chains a model pick straight into its effort selector', async () => {
+    const ops = operations()
+    await renderPicker(ops, request())
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('Reasoner').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('开始交接')
+    expect(textOf(container)).toContain('High')
+    await act(async () => {
+      buttonWith('High').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('强度 High')
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith('req-1', {
+      kind: 'model',
+      provider: 'deepseek',
+      model: 'reasoner',
+      reasoningEffort: 'high',
+      preset: { kind: 'inherit' },
+      review: { enabled: false, rounds: 5 },
+    })
+  })
+
+  it('keeps the model default effort reachable from the effort page', async () => {
+    const ops = operations()
+    await renderPicker(ops, request())
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('Reasoner').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('模型默认强度').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('开始交接')
+    await act(async () => {
+      buttonWith('开始交接').click()
+      await Promise.resolve()
+    })
+    expect(ops.choose).toHaveBeenCalledWith('req-1', {
+      kind: 'model',
+      provider: 'deepseek',
+      model: 'reasoner',
+      preset: { kind: 'inherit' },
+      review: { enabled: false, rounds: 5 },
+    })
+  })
+
+  it('steps back out of a selector without cancelling the handoff', async () => {
+    const ops = operations()
+    await renderPicker(ops, request())
+    await act(async () => {
+      buttonWith('更改').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('开始交接')
+    expect(container.querySelector('[aria-label="Close"]')).toBeNull()
+    const back = container.querySelector('[aria-label="返回"]')
+    expect(back).not.toBeNull()
+    await act(async () => {
+      back.click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('开始交接')
+    expect(ops.cancel).not.toHaveBeenCalled()
+    expect(ops.choose).not.toHaveBeenCalled()
   })
 
   it('filters models for the target preset and selects its default when the prior route is disallowed', async () => {
