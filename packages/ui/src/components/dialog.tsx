@@ -11,6 +11,7 @@ export interface DialogProps {
   description?: React.ReactNode
   children?: React.ReactNode
   footer?: React.ReactNode
+  headerActions?: React.ReactNode
   closeLabel?: string
   onBack?: () => void
   backLabel?: string
@@ -29,6 +30,7 @@ export function Dialog({
   description,
   children,
   footer,
+  headerActions,
   closeLabel = 'Close',
   onBack,
   backLabel = 'Back',
@@ -93,6 +95,9 @@ export function Dialog({
                     </BaseDialog.Description>
                   ) : null}
                 </div>
+                {headerActions === undefined ? null : (
+                  <div className="dshx:flex dshx:shrink-0 dshx:items-center">{headerActions}</div>
+                )}
                 {onBack ? null : (
                   <BaseDialog.Close
                     aria-label={closeLabel}

@@ -127,10 +127,8 @@ function PickerView({ view }: { view: View }) {
     if (view === 'summary') return undefined
     const timer = window.setTimeout(() => {
       if (view === 'delivery' || view === 'delivery-picker') {
-        const mode = [...document.querySelectorAll('button')].find((button) =>
-          labelOf(button).includes('投递已有会话'),
-        )
-        mode?.click()
+        const mode = document.querySelector('[aria-label="切换交接目标"]')
+        if (mode instanceof HTMLElement) mode.click()
         if (view === 'delivery-picker') {
           window.setTimeout(() => {
             const open = [...document.querySelectorAll('button')].find((button) =>

@@ -559,13 +559,14 @@ describe('confirmation card', () => {
       ops,
       request({ delivery: { sessions: SESSIONS }, agency: { team: true, goal: true } }),
     )
-    expect(textOf(container)).toContain('新建会话')
+    expect(container.querySelector('[aria-label="切换交接目标"]')).not.toBeNull()
+    expect(textOf(container)).toContain('新建')
     expect(textOf(container)).toContain('Preset')
     expect(textOf(container)).toContain('自动审核')
     expect(textOf(container)).toContain('Agent team')
     expect(textOf(container)).toContain('Goal')
     await act(async () => {
-      buttonWith('投递已有会话').click()
+      container.querySelector('[aria-label="切换交接目标"]').click()
       await Promise.resolve()
     })
     expect(textOf(container)).not.toContain('Preset')
@@ -573,13 +574,13 @@ describe('confirmation card', () => {
     expect(textOf(container)).not.toContain('Agent team')
     expect(textOf(container)).not.toContain('Goal')
     await act(async () => {
-      buttonWith('新建会话').click()
+      container.querySelector('[aria-label="切换交接目标"]').click()
       await Promise.resolve()
     })
     expect(textOf(container)).toContain('Preset')
     expect(textOf(container)).toContain('Agent team')
     await act(async () => {
-      buttonWith('投递已有会话').click()
+      container.querySelector('[aria-label="切换交接目标"]').click()
       await Promise.resolve()
     })
     await act(async () => {
@@ -605,7 +606,7 @@ describe('confirmation card', () => {
     const ops = operations()
     await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
     await act(async () => {
-      buttonWith('投递已有会话').click()
+      container.querySelector('[aria-label="切换交接目标"]').click()
       await Promise.resolve()
     })
     await act(async () => {
@@ -628,7 +629,7 @@ describe('confirmation card', () => {
     const ops = operations()
     await renderPicker(ops, request({ delivery: { sessions: [] } }))
     await act(async () => {
-      buttonWith('投递已有会话').click()
+      container.querySelector('[aria-label="切换交接目标"]').click()
       await Promise.resolve()
     })
     await act(async () => {

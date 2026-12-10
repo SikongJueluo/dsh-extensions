@@ -20,8 +20,6 @@ const POLL_MS = 1500
 
 const INHERIT_LABEL = '继承当前会话'
 const PRESET_MODEL_LABEL = '由目标预设决定'
-const MODE_NEW_LABEL = '新建会话'
-const MODE_SESSION_LABEL = '投递已有会话'
 const DEFAULT_LABEL = '全局默认'
 const ORIGIN_LABEL = '原工作区'
 const CURRENT_BADGE = '当前'
@@ -746,27 +744,41 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     )
   }
 
-  const modeRow =
-    request.delivery === undefined ? null : (
-      <div className="dshx:flex dshx:min-h-11 dshx:items-center dshx:gap-2.5 dshx:px-2 dshx:py-1.5">
-        <span className={FIELD_LABEL_CLASS}>目标</span>
-        <span className="dshx:flex dshx:flex-1 dshx:flex-wrap dshx:gap-1.5">
-          <Button
-            variant={mode === 'new' ? 'default' : 'secondary'}
-            disabled={busy}
-            onClick={() => setMode('new')}
-          >
-            {MODE_NEW_LABEL}
-          </Button>
-          <Button
-            variant={mode === 'session' ? 'default' : 'secondary'}
-            disabled={busy}
-            onClick={() => setMode('session')}
-          >
-            {MODE_SESSION_LABEL}
-          </Button>
+  const modeToggle =
+    request.delivery === undefined ? undefined : (
+      <button
+        type="button"
+        aria-label="切换交接目标"
+        title={
+          mode === 'new' ? '目标：新建会话（点击改为投递）' : '目标：投递已有会话（点击改为新建）'
+        }
+        disabled={busy}
+        onClick={() => {
+          setMode(mode === 'new' ? 'session' : 'new')
+        }}
+        className={cn(
+          'dshx:mr-1 dshx:inline-flex dshx:h-7 dshx:shrink-0 dshx:cursor-pointer dshx:items-center',
+          'dshx:gap-0.5 dshx:rounded-full dshx:border dshx:border-border-strong dshx:bg-surface-2',
+          'dshx:p-0.5 dshx:text-2xs dshx:pointer-coarse:h-9 dshx:disabled:opacity-50',
+        )}
+      >
+        <span
+          className={cn(
+            'dshx:rounded-full dshx:px-2 dshx:py-0.5',
+            mode === 'new' ? 'dshx:bg-fg dshx:font-medium dshx:text-bg' : 'dshx:text-fg-muted',
+          )}
+        >
+          新建
         </span>
-      </div>
+        <span
+          className={cn(
+            'dshx:rounded-full dshx:px-2 dshx:py-0.5',
+            mode === 'session' ? 'dshx:bg-fg dshx:font-medium dshx:text-bg' : 'dshx:text-fg-muted',
+          )}
+        >
+          投递
+        </span>
+      </button>
     )
 
   /** The picked delivery target, named for the summary row. */
@@ -825,7 +837,6 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function summaryBody() {
     return (
       <div className="dshx:divide-y dshx:divide-border">
-        {modeRow}
         {mode === 'session' ? (
           <FieldRow
             label="会话"
@@ -1255,6 +1266,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       description={request.task}
       className="dshx:w-[min(560px,92vw)] dshx:max-h-[72vh]"
       {...(section === null ? {} : { onBack: () => setSection(null), backLabel: '返回' })}
+      {...(section === null && modeToggle !== undefined ? { headerActions: modeToggle } : {})}
       {...(footer === undefined ? {} : { footer })}
     >
       {body}
