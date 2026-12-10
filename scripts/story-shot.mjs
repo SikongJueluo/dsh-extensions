@@ -159,7 +159,7 @@ async function main() {
   const { port } = server.address()
   const theme = options.theme === undefined ? '' : `&globals=theme:${options.theme}`
   const url = `http://127.0.0.1:${port}/iframe.html?id=${encodeURIComponent(story)}${theme}`
-  const profile = join(scratch, 'story-shot-profile')
+  const profile = join(shots, 'profile')
   try {
     await screenshot(chromium, url, out, options, profile)
   } finally {
