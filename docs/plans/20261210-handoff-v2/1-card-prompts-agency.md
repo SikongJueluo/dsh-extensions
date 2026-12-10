@@ -31,7 +31,7 @@
 
 ## Principle and decisions
 
-- **模型选择新增语义 `{ kind: 'preset' }`（由目标预设决定）**，与现有 `inherit` / `default` / `model` 并列，出现在浏览器 payload 与 sidecar meta 里。受限预设（`models.allowProviders` 或 `models.exclusive` 生效）的默认选择就是它。
+- **模型选择新增语义 `{ kind: 'preset' }`（由目标预设决定）**，与现有 `inherit` / `default` / `model` 并列，出现在浏览器 payload 与 sidecar meta 里。受限预设的默认选择就是它；这里的「受限」只按 `models.allowProviders` 判定——`exclusive` 只有在同时声明了 `allowProviders` 时才有意义（索引就是遍历 allowProviders 建的），单独声明 `exclusive` 无法指认任何路由。
 - **spawn 对 `preset` 选择不塞 provider/model**：`agents.create` 不带路由，由 `agent/created` 时预设自己绑（preset-kit 的 `models.default`，或 ACP 适配器的 backend 默认模型）。创建完成后读 `agent.model.current()`：策略允许即成功；不允许或为空则 `handle.dispose()` 停止 agent 并抛出点名预设**与会话 id**的错误。实测 `dispose()` 只卸载 live agent、不删除已持久化的会话，所以错误信息必须点名那条冷会话，不假装删干净。创建前不再为受限预设抛错。
 - **默认选择的解析链（客户端与宿主同一顺序）**：继承当前会话 / 已记住的路由（策略允许时）→ 部署默认路由（策略允许时）→ 预设自己声明的 `models.default`（声明且允许时，当作显式路由展示，所有权仍归预设）→ 由目标预设决定（仅受限预设）→ 目录里第一个允许的模型。整条链都不成立才报错；宿主在需要时二次加载目录后重算一次。`defaultChoiceIssue` 只在宿主侧链真正耗尽时下发，卡片按它阻断。
 - **「由目标预设决定」时卡片不显示具体模型名**：显示「由 <预设名> 决定」。首次运行没有 ACP 目录缓存时，卡片不能提前显示具体模型，这是本轮接受的代价。
@@ -47,7 +47,7 @@
   - Cases:
     - 卡片（`test/client.test.mjs`）：点带 efforts 的模型项 → 强度选项同页出现；选 effort → 回摘要且 `choose` payload 为 `{kind:'model', provider, model, reasoningEffort}`。
     - 卡片：模型/强度子页点「返回」→ 回摘要，`cancel` 与 `choose` 均 0 次；摘要页 X → `cancel` 1 次；子页 Esc = 返回且不取消。
-    - 简报（新增 `test/brief.test.mjs`）：`briefInstruction()` 与 `bootstrapPrompt()` 输出无中文字符（`/[\u4e00-\u9fff]/` 不匹配），且含 `written at`（ISO 时间）、`Suggested skills`、`may have changed`、`do not duplicate`、凭据脱敏、按 Task 定制的措辞。
+    - 简报（新增 `test/brief.test.mjs`）：`briefInstruction()` 与 `bootstrapPrompt()` 输出无中文字符（`/[\u4e00-\u9fff]/` 不匹配），且含 `written at`（ISO 时间）、`Suggested skills`、`may have changed`、`do not duplicate`、凭据脱敏的措辞；「按 Task 定制」写在 `briefInstruction()` 里，bootstrap 面向后继会话只保留前五项与来源/透传。
     - Team 开关（`test/preferences-presets.test.mjs`）：payload `team: true` → 对新 agent 调 `agentTeams.setEnabled(agent, true)` 一次且在首条 `followup` 之前；未勾 → 0 次；service 缺失 → 交接成功且源会话收到一条降级通知。
     - Goal 开关：payload `goal: true` → `goals.create(agent, { objective: task })` 一次且在首条 `followup` 之前；实现抛错 → 交接成功且通知可见。
     - 受限预设 spawn：choice `{kind:'preset'}` → `agents.create` 的 agentOptions 不含 provider/model；`model.current()` 返回允许路由 → 成功；返回不允许路由或空 → `handle.dispose()` 一次并抛出含预设名的错误。

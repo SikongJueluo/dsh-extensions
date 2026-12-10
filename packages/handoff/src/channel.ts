@@ -81,6 +81,10 @@ export interface ChoiceRequestWire {
     readonly team?: boolean
     readonly goal?: boolean
   }
+  readonly agencyOn?: {
+    readonly team?: boolean
+    readonly goal?: boolean
+  }
 }
 
 /** The workspace verdict riding a choice: `'origin'` (the literal the callers compare against) or a registry id. */
@@ -239,6 +243,7 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
             ...(entry.previous === undefined ? {} : { previous: entry.previous }),
             ...(entry.review === undefined ? {} : { review: entry.review }),
             ...(entry.agency === undefined ? {} : { agency: entry.agency }),
+            ...(entry.agencyOn === undefined ? {} : { agencyOn: entry.agencyOn }),
           })
         }
         return { requests }

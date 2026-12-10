@@ -1487,7 +1487,16 @@ test('a retried handoff keeps the execution shapes the card asked for', async ()
       team: true,
       goal: true,
     })
-    const answer = await handoff(host, origin.agent, '')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, '')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'retry card',
+    )
+    assert.deepEqual(pick.agencyOn, { team: true, goal: true }, 'the card starts from the sidecar')
+    await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, team: true, goal: true })
+    const answer = await pending
     assert.equal(answer.kind, 'success', JSON.stringify(answer))
     const created = await until(() => host.state.createdAgents.at(-1), 3000, 'retry spawn')
     const calls = await until(

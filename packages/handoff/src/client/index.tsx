@@ -118,6 +118,7 @@ interface ChoiceRequestWire {
   previous?: { workspaceId?: string }
   review?: { defaultRounds: number; enabled?: boolean; fixed?: boolean }
   agency?: { team?: boolean; goal?: boolean }
+  agencyOn?: { team?: boolean; goal?: boolean }
 }
 
 interface RpcResult {
@@ -307,7 +308,10 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [choice, setChoice] = useState<ModelChoice | null>(null)
   const [presetPick, setPresetPick] = useState<PresetChoice | null>(null)
   const [wsPick, setWsPick] = useState<string | null>(null)
-  const [agency, setAgency] = useState({ team: false, goal: false })
+  const [agency, setAgency] = useState({
+    team: request.agencyOn?.team === true,
+    goal: request.agencyOn?.goal === true,
+  })
   const reviewOffer = request.review ?? null
   const reviewFixed = reviewOffer?.fixed === true
   const [review, setReview] = useState({

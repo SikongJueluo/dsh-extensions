@@ -25,6 +25,7 @@ export function bootstrapPrompt(
     : ''
   return [
     `[handoff] You are a fresh session with no history. The previous session's full context is in the brief below (source ${pending.originLabel ?? String(pending.agent.id)}, file ${pending.briefPath}).${crossNote} Start on the Task directly and follow Next steps; ask the user only about gaps the brief does not cover and you cannot verify.`,
+    "Treat the brief's Written at line as the boundary: every claim was true then but state (branches, PRs, issues, running jobs) may have moved on, so verify before acting on it. Load the skills named under Suggested skills. Do not duplicate artifacts the brief already references, and never print secrets it redacted.",
     '',
     '---',
     brief,

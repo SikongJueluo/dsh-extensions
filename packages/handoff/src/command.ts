@@ -576,6 +576,7 @@ interface ResolveChoiceInput {
   readonly catalog?: CatalogSnapshot
   readonly previous?: PreviousDefaults
   readonly reviewWire?: ReviewWire
+  readonly agencyOn?: { readonly team?: boolean; readonly goal?: boolean }
   readonly fixedRoute?: RouteSummary
   readonly fixedWorkspace?: WorkspaceWire
 }
@@ -593,6 +594,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     catalog,
     previous,
     reviewWire,
+    agencyOn,
     fixedRoute,
     fixedWorkspace,
   } = input
@@ -678,6 +680,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
           : { previous: { workspaceId: previous.workspaceId } }),
         ...(reviewWire === undefined ? {} : { review: reviewWire }),
         ...(agency === undefined ? {} : { agency }),
+        ...(agencyOn === undefined ? {} : { agencyOn }),
       },
       rt.pickTimeoutMs,
     )
@@ -1062,6 +1065,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             ...(catalog === undefined ? {} : { catalog }),
             ...(previous === undefined ? {} : { previous }),
             ...(reviewWire === undefined ? {} : { reviewWire }),
+            ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
             fixedRoute,
             fixedWorkspace,
           })
@@ -1086,6 +1090,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ...(catalog === undefined ? {} : { catalog }),
           ...(previous === undefined ? {} : { previous }),
           ...(reviewWire === undefined ? {} : { reviewWire }),
+          ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
           fixedRoute,
           fixedWorkspace,
         })

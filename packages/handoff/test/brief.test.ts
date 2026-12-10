@@ -48,13 +48,18 @@ describe('brief instruction', () => {
 })
 
 describe('bootstrap prompt', () => {
-  it('hands the brief to the successor in English', () => {
+  it('hands the brief to the successor in English with the matt reminders', () => {
     const text = bootstrapPrompt(pendingFor(), '# Goal\nship it', undefined)
     expect(text).not.toMatch(CJK)
     expect(text).toContain('[handoff] You are a fresh session')
     expect(text).toContain(BRIEF_PATH)
     expect(text).toContain('# Goal\nship it')
     expect(text).not.toContain('[triggers]')
+    expect(text).toContain('Written at')
+    expect(text).toContain('may have moved on')
+    expect(text).toContain('Suggested skills')
+    expect(text).toContain('Do not duplicate')
+    expect(text).toContain('secrets it redacted')
   })
 
   it('carries the review contract when the handoff binds one', () => {
