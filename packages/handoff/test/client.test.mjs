@@ -656,13 +656,15 @@ describe('confirmation card', () => {
   })
 
   const CREATION_OFFER = {
-    git: false,
-    baselines: [
-      { label: '最近已提交层（@-）', from: '@-' },
-      { label: '当前工作副本（@，含未提交）', from: '@' },
-      { label: 'main', from: 'main' },
-      { label: 'dev', from: 'dev' },
-    ],
+    origin: {
+      git: false,
+      baselines: [
+        { label: '最近已提交层（@-）', from: '@-' },
+        { label: '当前工作副本（@，含未提交）', from: '@' },
+        { label: 'main', from: 'main' },
+        { label: 'dev', from: 'dev' },
+      ],
+    },
   }
 
   it('offers a new workspace with the repository baselines', async () => {
@@ -677,7 +679,11 @@ describe('confirmation card', () => {
         .click()
       await Promise.resolve()
     })
-    expect(textOf(container)).toContain('新建工作区')
+    await act(async () => {
+      buttonWith('原工作区').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('直接使用该工作区')
     await act(async () => {
       buttonWith('新建工作区').click()
       await Promise.resolve()
@@ -734,6 +740,10 @@ describe('confirmation card', () => {
     }
     await openWorkspaceRow()
     await act(async () => {
+      buttonWith('原工作区').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
       buttonWith('新建工作区').click()
       await Promise.resolve()
     })
@@ -771,6 +781,11 @@ describe('confirmation card', () => {
       await Promise.resolve()
     })
     expect(textOf(container)).not.toContain('新建工作区')
+    await act(async () => {
+      buttonWith('原工作区').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).not.toContain('直接使用该工作区')
   })
 
   it('submits the selected target preset with the target policy default model', async () => {

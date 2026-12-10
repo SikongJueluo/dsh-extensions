@@ -71,6 +71,13 @@ interface WorkspaceBaselineWire {
   from?: string
 }
 
+/** What one target directory supports for a fresh workspace. */
+interface TargetCreateWire {
+  baselines: WorkspaceBaselineWire[]
+  git: boolean
+  blocked?: string
+}
+
 /** One existing session the card may deliver the brief to. */
 interface SessionWire {
   id: string
@@ -137,7 +144,7 @@ interface ChoiceRequestWire {
   agency?: { team?: boolean; goal?: boolean }
   agencyOn?: { team?: boolean; goal?: boolean }
   delivery?: { sessions: SessionWire[] }
-  workspaceCreate?: { baselines: WorkspaceBaselineWire[]; git: boolean }
+  workspaceCreate?: { origin?: TargetCreateWire; byPath?: Record<string, TargetCreateWire> }
 }
 
 interface RpcResult {
@@ -295,7 +302,7 @@ function FieldRow({ label, value, badge, changeable, busy, onOpen }: FieldRowPro
   )
 }
 
-type Section = 'model' | 'effort' | 'preset' | 'workspace' | 'workspace-new' | 'session'
+type Section = 'model' | 'effort' | 'preset' | 'workspace' | 'workspace-form' | 'session'
 
 function isCurrentModel(
   effectiveChoice: ModelChoice,
@@ -332,6 +339,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [createPick, setCreatePick] = useState<{ name?: string; from?: string } | null>(null)
   const [createName, setCreateName] = useState('')
   const [baselineIndex, setBaselineIndex] = useState(0)
+  const [draftOpen, setDraftOpen] = useState(false)
   const [agency, setAgency] = useState({
     team: request.agencyOn?.team === true,
     goal: request.agencyOn?.goal === true,
@@ -1163,54 +1171,109 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     )
   }
 
+  /** What the picked target directory supports for a fresh workspace, when it supports any. */
+  function createFor(id: string, path: string | undefined): TargetCreateWire | undefined {
+    const block = request.workspaceCreate
+    if (block === undefined) return undefined
+    if (id === 'origin') return block.origin
+    return path === undefined ? undefined : block.byPath?.[path]
+  }
+
+  /** The target the workspace row currently names, as the chained form needs it. */
+  function pickedTarget(): { id: string; path?: string; title: string } {
+    const ws = effectiveWorkspace()
+    if (ws === 'origin') {
+      return {
+        id: 'origin',
+        title: request.origin?.title ?? '原工作区',
+        path: request.origin?.path,
+      }
+    }
+    const row = (request.workspaces ?? []).find((entry) => entry.id === ws)
+    return {
+      id: ws,
+      title: row?.title ?? ws,
+      ...(row?.path === undefined ? {} : { path: row.path }),
+    }
+  }
+
   /** The creation request as the summary row spells it: name or automatic, plus the baseline. */
   function createValue(): string {
     if (createPick === null) return '未选择'
-    const offer = request.workspaceCreate
-    const baseline = offer?.baselines[baselineIndex] ?? offer?.baselines[0]
+    const target = pickedTarget()
+    const baselines = createFor(target.id, target.path)?.baselines ?? []
+    const baseline = baselines[baselineIndex] ?? baselines[0]
     const name = createName.trim().length === 0 ? '自动命名' : createName.trim()
     return `${name} · ${baseline?.label ?? '默认基线'}`
   }
 
-  function newWorkspaceBody() {
-    const offer = request.workspaceCreate
-    const baselines = offer?.baselines ?? []
+  function workspaceFormBody() {
+    const target = pickedTarget()
+    const create = createFor(target.id, target.path)
+    const baselines = create?.baselines ?? []
     return (
       <div className="dshx:flex dshx:flex-col">
-        <div className="dshx:px-2.5 dshx:pb-2 dshx:pt-1">
-          <Input
-            value={createName}
-            placeholder="工作区名字（留空自动生成）"
-            aria-label="新工作区名字"
-            onChange={(event) => setCreateName(event.target.value)}
-          />
-        </div>
-        <div className={GROUP_TITLE_CLASS}>基线</div>
-        {baselines.map((baseline, index) => (
-          <Entry
-            key={`b:${baseline.from ?? 'head'}`}
-            label={baseline.label}
-            badge={index === baselineIndex ? CURRENT_BADGE : undefined}
-            busy={busy}
-            onPick={() => {
-              setBaselineIndex(index)
-            }}
-          />
-        ))}
-        <div className={DIVIDER_CLASS} />
         <Entry
-          label="创建并使用该工作区"
-          description="建好后新会话直接开在里面"
-          busy={busy || baselines.length === 0}
+          label="直接使用该工作区"
+          description={target.title}
+          badge={createPick === null ? CURRENT_BADGE : undefined}
+          busy={busy}
           onPick={() => {
-            const baseline = baselines[baselineIndex] ?? baselines[0]
-            setCreatePick({
-              ...(createName.trim().length === 0 ? {} : { name: createName.trim() }),
-              ...(baseline?.from === undefined ? {} : { from: baseline.from }),
-            })
+            setCreatePick(null)
             setSection(null)
           }}
         />
+        <div className={DIVIDER_CLASS} />
+        <Entry
+          label="新建工作区"
+          description={
+            create?.git === true ? '在该仓库新建 Git worktree' : '在该仓库新建 jj 工作区'
+          }
+          badge={createPick !== null ? CURRENT_BADGE : undefined}
+          busy={busy || create === undefined || create.blocked !== undefined}
+          onPick={() => {
+            setDraftOpen(true)
+          }}
+        />
+        {create?.blocked === undefined ? null : <div className={EMPTY_CLASS}>{create.blocked}</div>}
+        {draftOpen ? (
+          <div className="dshx:flex dshx:flex-col">
+            <div className="dshx:px-2.5 dshx:pb-2 dshx:pt-1">
+              <Input
+                value={createName}
+                placeholder="工作区名字（留空自动生成）"
+                aria-label="新工作区名字"
+                onChange={(event) => setCreateName(event.target.value)}
+              />
+            </div>
+            <div className={GROUP_TITLE_CLASS}>基线</div>
+            {baselines.map((baseline, index) => (
+              <Entry
+                key={`b:${baseline.from ?? 'head'}`}
+                label={baseline.label}
+                badge={index === baselineIndex ? CURRENT_BADGE : undefined}
+                busy={busy}
+                onPick={() => {
+                  setBaselineIndex(index)
+                }}
+              />
+            ))}
+            <div className={DIVIDER_CLASS} />
+            <Entry
+              label="创建并使用该工作区"
+              description="建好后新会话直接开在里面"
+              busy={busy || baselines.length === 0}
+              onPick={() => {
+                const baseline = baselines[baselineIndex] ?? baselines[0]
+                setCreatePick({
+                  ...(createName.trim().length === 0 ? {} : { name: createName.trim() }),
+                  ...(baseline?.from === undefined ? {} : { from: baseline.from }),
+                })
+                setSection(null)
+              }}
+            />
+          </div>
+        ) : null}
       </div>
     )
   }
@@ -1229,18 +1292,6 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return (
       <div className="dshx:flex dshx:flex-col">
         {searchBox('搜索工作区 / 路径…')}
-        {request.workspaceCreate === undefined ? null : (
-          <Entry
-            label="新建工作区"
-            description={
-              request.workspaceCreate.git ? '在当前仓库新建 Git worktree' : '新建 jj 工作区'
-            }
-            busy={busy}
-            onPick={() => {
-              openSection('workspace-new')
-            }}
-          />
-        )}
         <Entry
           label={ORIGIN_LABEL}
           badge={effectiveWs === 'origin' ? CURRENT_BADGE : undefined}
@@ -1249,7 +1300,10 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           onPick={() => {
             setWsPick('origin')
             setCreatePick(null)
-            setSection(null)
+            setDraftOpen(false)
+            setSection(
+              createFor('origin', request.origin?.path) === undefined ? null : 'workspace-form',
+            )
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1273,7 +1327,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                   if (w.missing !== true) {
                     setWsPick(w.id)
                     setCreatePick(null)
-                    setSection(null)
+                    setDraftOpen(false)
+                    setSection(createFor(w.id, w.path) === undefined ? null : 'workspace-form')
                   }
                 }}
               />
@@ -1286,7 +1341,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   let body
   if (section === 'session') body = sessionBody()
-  else if (section === 'workspace-new') body = newWorkspaceBody()
+  else if (section === 'workspace-form') body = workspaceFormBody()
   else if (section === 'model') body = modelBody()
   else if (section === 'effort') body = effortBody()
   else if (section === 'preset') body = presetBody()
@@ -1304,8 +1359,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             ? '新会话开在哪个工作区？'
             : section === 'session'
               ? '投递到哪个会话？'
-              : section === 'workspace-new'
-                ? '新建工作区'
+              : section === 'workspace-form'
+                ? '这个工作区要不要再新建一个？'
                 : '交接任务'
 
   const statusLine =

@@ -213,8 +213,9 @@ function makeHost({
           ...(worktreeCalls.noStatus === true
             ? {}
             : {
-                async status() {
-                  return worktreeCalls.status
+                async status(_sessionId, path) {
+                  const byPath = worktreeCalls.statusByPath ?? {}
+                  return (path === undefined ? undefined : byPath[path]) ?? worktreeCalls.status
                 },
               }),
           ...(worktreeCalls.detached === false
@@ -299,6 +300,7 @@ async function boot({
   sessions,
   promptFails = false,
   worktreeCalls,
+  workspaceRegistry,
   withChannel = true,
   withSessionController = true,
   userQuestions,
@@ -324,6 +326,7 @@ async function boot({
   }
   if (presets !== undefined) root.provide('agentPresets', presets)
   if (userQuestions !== undefined) root.provide('userQuestions', userQuestions)
+  if (workspaceRegistry !== undefined) root.provide('workspaceRegistry', workspaceRegistry)
   if (agency !== undefined) {
     root.provide('agentTeams', {
       async setEnabled(agent, enabled) {
@@ -1840,6 +1843,32 @@ test('--to resolves a delivery target by a title fragment', async () => {
   }
 })
 
+/** One registry row the roster resolver consumes. */
+function registryEntity(id, title, path) {
+  return {
+    id,
+    title,
+    path,
+    async status() {
+      return 'ok'
+    },
+    async attachSession() {},
+  }
+}
+
+/** A workspace registry with one origin and any number of extra rows. */
+function makeRegistry(originPath, extra) {
+  const origin = registryEntity('ws-origin', 'Origin', originPath)
+  const rows = [origin, ...extra]
+  return {
+    list: () => rows,
+    get: (id) => rows.find((row) => row.id === id),
+    async resolveByPath(path) {
+      return rows.find((row) => row.path === path)
+    },
+  }
+}
+
 const JJ_BOOKMARKS = ['main', 'dev']
 
 test('the card offers workspace creation with the repository baselines', async () => {
@@ -1856,7 +1885,7 @@ test('the card offers workspace creation with the repository baselines', async (
       'creation pick',
     )
     assert.deepEqual(
-      pick.workspaceCreate.baselines.map((row) => row.from),
+      pick.workspaceCreate.origin.baselines.map((row) => row.from),
       ['@-', '@', 'main', 'dev'],
       'committed and working baselines lead, then every bookmark',
     )
@@ -1910,7 +1939,7 @@ test('a stock Git host falls back to creating the workspace from the fresh sessi
       'git creation pick',
     )
     assert.deepEqual(
-      pick.workspaceCreate.baselines.map((row) => row.from),
+      pick.workspaceCreate.origin.baselines.map((row) => row.from),
       [undefined],
       'a git host only promises HEAD',
     )
@@ -2084,11 +2113,11 @@ test('a worktree service without a status call only promises HEAD', async () => 
       'head-only pick',
     )
     assert.deepEqual(
-      pick.workspaceCreate.baselines.map((row) => row.from),
+      pick.workspaceCreate.origin.baselines.map((row) => row.from),
       [undefined],
       'an unknown provider can only promise HEAD',
     )
-    assert.equal(pick.workspaceCreate.git, true, 'it is the stock Git runtime')
+    assert.equal(pick.workspaceCreate.origin.git, true, 'it is the stock Git runtime')
     await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
     assert.equal((await pending).kind, 'success')
   } finally {
@@ -2139,7 +2168,7 @@ test('a card baseline outside the offer fails fast with the choices', async () =
     })
     const answer = await pending
     assert.equal(answer.kind, 'error', JSON.stringify(answer))
-    assert.match(answer.text, /不在可选基线里/u)
+    assert.match(answer.text, /不在这个工作区的可选基线里/u)
     assert.match(answer.text, /main/u)
     assert.equal(worktreeCalls.records.length, 0)
   } finally {
@@ -2247,6 +2276,63 @@ test('a retried creation drops its intent when the card picks another workspace'
       0,
       'no workspace was created after the override',
     )
+  } finally {
+    await cleanSmoke()
+  }
+})
+
+test('a workspace target offers its own repository baselines and builds there', async () => {
+  const presets = makePresets()
+  const worktreeCalls = {
+    status: { kind: 'jj', bookmarks: ['main'] },
+    statusByPath: { '/repo/target': { kind: 'jj', bookmarks: ['base-ui'] } },
+    records: [],
+  }
+  const { host } = await boot({
+    domains: new Map(),
+    presets,
+    worktreeCalls,
+    workspaceRegistry: makeRegistry('/repo/origin', [
+      registryEntity('ws-target', 'Target', '/repo/target'),
+    ]),
+  })
+  try {
+    const origin = await originFixture(host, 'create-target-repo')
+    await channel(host, 'pending', {})
+    const pending = handoff(host, origin.agent, 'build in the target repo')
+    const pick = await until(
+      async () => (await channel(host, 'pending', {})).requests[0],
+      3000,
+      'target library pick',
+    )
+    assert.deepEqual(
+      pick.workspaceCreate.origin.baselines.map((row) => row.from),
+      ['@-', '@', 'main'],
+      'the origin repository keeps its own baselines',
+    )
+    const library = (pick.workspaces ?? []).find((row) => row.id === 'ws-target')
+    assert.ok(library !== undefined, 'the registered workspace is offered')
+    assert.deepEqual(
+      pick.workspaceCreate.byPath['/repo/target'].baselines.map((row) => row.from),
+      ['@-', '@', 'base-ui'],
+      'the target repository brings its own bookmarks',
+    )
+    void library
+    await answerPick(host, {
+      kind: 'inherit',
+      preset: { kind: 'inherit' },
+      workspace: 'ws-target',
+      createWorkspace: { from: 'base-ui' },
+    })
+    assert.equal((await pending).kind, 'success')
+    await completeBrief(host, 'origin-create-target-repo')
+    const created = host.state.createdAgents.at(-1)
+    assert.equal(created.meta.cwd, '/repo/target', 'the session starts in the target workspace')
+    const kinds = worktreeCalls.records.map((row) => row.kind)
+    assert.deepEqual(kinds, ['create'], 'outside the origin directory the session creates first')
+    const call = worktreeCalls.records[0]
+    assert.equal(call.request.from, 'base-ui')
+    assert.equal(call.session, String(created.sessionId))
   } finally {
     await cleanSmoke()
   }

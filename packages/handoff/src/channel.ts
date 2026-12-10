@@ -106,10 +106,17 @@ export interface WorkspaceBaselineWire {
   readonly from?: string
 }
 
-/** The new-workspace option on the wire; its presence is what makes the entry offerable. */
-export interface WorkspaceCreateRequestWire {
+/** What one target directory supports for a fresh workspace; its absence hides the option there. */
+export interface TargetCreateWire {
   readonly baselines: readonly WorkspaceBaselineWire[]
   readonly git: boolean
+  readonly blocked?: string
+}
+
+/** The new-workspace option on the wire: per target directory, not one global list. */
+export interface WorkspaceCreateRequestWire {
+  readonly origin?: TargetCreateWire
+  readonly byPath?: Readonly<Record<string, TargetCreateWire>>
 }
 
 /** The delivery roster on the wire; its presence is what makes the mode switch offerable. */

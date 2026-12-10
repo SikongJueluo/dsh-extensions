@@ -93,7 +93,12 @@ export interface WorktreesShim {
     signal?: AbortSignal,
   ): Promise<{ readonly path: string; readonly vcs?: 'git' | 'jj' }>
   createDetached?(
-    request: { readonly sessionId: string; readonly name?: string; readonly from?: string },
+    request: {
+      readonly sessionId: string
+      readonly cwd?: string
+      readonly name?: string
+      readonly from?: string
+    },
     signal?: AbortSignal,
   ): Promise<{
     readonly path: string
@@ -102,7 +107,10 @@ export interface WorktreesShim {
     readonly bookmark?: string
     readonly baseChange?: string
   }>
-  status?(sessionId: string): Promise<{
+  status?(
+    sessionId: string,
+    path?: string,
+  ): Promise<{
     readonly kind: 'jj' | 'git' | 'none'
     readonly bookmarks?: readonly string[]
   }>

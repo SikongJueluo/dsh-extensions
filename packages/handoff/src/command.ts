@@ -11,18 +11,20 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deliverHandoff, spawnHandoff } from './spawn.js'
 import { resolveDeliveryTarget, snapshotDeliverySessions, type DeliveryRoster } from './delivery.js'
-import {
-  baselineFor,
-  snapshotWorkspaceCreate,
-  type WorkspaceCreateOffer,
-} from './workspace-create.js'
+import { baselineFor, snapshotTargetCreate, type TargetCreate } from './workspace-create.js'
 import { debugQuietly, errorTag } from './diagnostics.js'
 import { COMMAND_NAME, COMPLETE_MARKER, DEFAULT_BRIEF_DIR, PACKAGE_NAME } from './identity.js'
 import { briefInstruction, continueInstruction, startHandoffWatch, timestampSlug } from './brief.js'
 import type { ModelChoice, PresetChoice } from './choice.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
 import { findLatestUnspawned, metaPathFor, writeMeta, type RecoveredHandoff } from './meta.js'
-import type { ReviewPick, WorkspacePick, WorkspaceWire } from './channel.js'
+import type {
+  ReviewPick,
+  TargetCreateWire,
+  WorkspaceCreateRequestWire,
+  WorkspacePick,
+  WorkspaceWire,
+} from './channel.js'
 import {
   consumeTitleSpec,
   resolveFlagTarget,
@@ -215,6 +217,20 @@ function choiceForPreset(
   }
   if (restricted) return { kind: 'preset' }
   return firstAllowedRoute(catalog, presetKit, presetId) ?? choice
+}
+
+/** One target's creation support as the card receives it. */
+function wireCreate(target: TargetCreate): { wire: TargetCreateWire } {
+  return {
+    wire: {
+      baselines: target.baselines.map((baseline) => ({
+        label: baseline.label,
+        ...(baseline.from === undefined ? {} : { from: baseline.from }),
+      })),
+      git: target.git,
+      ...(target.blocked === undefined ? {} : { blocked: target.blocked }),
+    },
+  }
 }
 
 /** Which execution-shape toggles this composition can honour: an absent service hides its row instead of failing after the brief. */
@@ -591,7 +607,7 @@ interface ResolveChoiceInput {
   readonly reviewWire?: ReviewWire
   readonly agencyOn?: { readonly team?: boolean; readonly goal?: boolean }
   readonly delivery?: DeliveryRoster
-  readonly workspaceCreate?: WorkspaceCreateOffer
+  readonly workspaceCreate?: WorkspaceCreateRequestWire
   readonly fixedRoute?: RouteSummary
   readonly fixedWorkspace?: WorkspaceWire
 }
@@ -1080,20 +1096,41 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       }
 
       const roster = await snapshotRoster(ctx, cwd)
-      const workspaceCreate = await snapshotWorkspaceCreate(ctx, key)
-      if (workspaceSpec === 'new' && workspaceCreate === undefined)
+      const originCreate = await snapshotTargetCreate(ctx, key, roster.origin.path)
+      const createsByPath = new Map<string, { wire: TargetCreateWire } | undefined>()
+      if (originCreate !== undefined)
+        createsByPath.set(roster.origin.path, wireCreate(originCreate))
+      await Promise.all(
+        roster.others.map(async (row) => {
+          if (row.missing) return
+          const target = await snapshotTargetCreate(ctx, key, row.path)
+          if (target !== undefined) createsByPath.set(row.path, wireCreate(target))
+        }),
+      )
+      const creationOffered = createsByPath.size > 0
+      const originTargetCreate = createsByPath.get(roster.origin.path)
+      const workspaceCreateWire: WorkspaceCreateRequestWire | undefined = creationOffered
+        ? {
+            ...(originTargetCreate === undefined ? {} : { origin: originTargetCreate.wire }),
+            byPath: Object.fromEntries(
+              [...createsByPath.entries()]
+                .filter(([path]) => path !== roster.origin.path)
+                .map(([path, entry]) => [path, entry?.wire ?? { baselines: [], git: true }]),
+            ),
+          }
+        : undefined
+      if (workspaceSpec === 'new' && originCreate === undefined)
         return fail('当前组合没有可用的工作区创建能力（worktrees 服务缺失或该目录不是仓库）。')
-      if (baseSpec !== undefined && baselineFor(workspaceCreate, baseSpec) === undefined)
+      if (baseSpec !== undefined && baselineFor(originCreate, baseSpec) === undefined)
         return fail(
           `${BASE_FLAG} "${baseSpec}" 不在可选基线里：${
-            workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
+            originCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
             '(无)'
           }`,
         )
       const needWorkspace =
         flagTarget === undefined &&
-        (roster.others.some((row) => !row.missing) ||
-          (workspaceCreate !== undefined && workspaceSpec !== 'new'))
+        (roster.others.some((row) => !row.missing) || (creationOffered && workspaceSpec !== 'new'))
       const deliveryRoster = await snapshotDeliverySessions(ctx, key)
       let deliveryTarget:
         | { sessionId: string; title?: string; cwd?: string; requestId?: string }
@@ -1350,7 +1387,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ...(reviewWire === undefined ? {} : { reviewWire }),
           ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
           ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
-          ...(workspaceCreate === undefined ? {} : { workspaceCreate }),
+          ...(workspaceCreateWire === undefined ? {} : { workspaceCreate: workspaceCreateWire }),
           fixedRoute,
           fixedWorkspace,
         })
@@ -1392,23 +1429,33 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         dialogReview = outcome.review
         if (outcome.team !== undefined) teamOn = outcome.team
         if (outcome.goal !== undefined) goalOn = outcome.goal
-        if (
-          outcome.createWorkspace !== undefined &&
-          baselineFor(workspaceCreate, outcome.createWorkspace.from) === undefined
-        ) {
-          return fail(
-            `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在可选基线里：${
-              workspaceCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
-              '(无)'
-            }`,
-          )
+        const pickedPath =
+          outcome.workspace === 'origin'
+            ? roster.origin.path
+            : (roster.others.find((row) => row.id === outcome.workspace)?.path ?? cwd)
+        const pickedCreate = createsByPath.get(pickedPath)?.wire
+        if (outcome.createWorkspace !== undefined) {
+          const offered =
+            pickedCreate?.blocked === undefined &&
+            pickedCreate !== undefined &&
+            (outcome.createWorkspace.from === undefined
+              ? pickedCreate.baselines.length > 0
+              : pickedCreate.baselines.some(
+                  (baseline) => baseline.from === outcome.createWorkspace?.from,
+                ))
+          if (!offered) {
+            return fail(
+              `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在这个工作区的可选基线里：${
+                pickedCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
+                pickedCreate?.blocked ??
+                '(无)'
+              }`,
+            )
+          }
         }
         if (outcome.createWorkspaceAsked === true) createPick = outcome.createWorkspace
         confirmedModel = outcome.confirmedModel
-        const resolved =
-          createPick !== undefined
-            ? targetForOrigin(roster)
-            : (flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace)))
+        const resolved = flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace))
         if ('error' in resolved) return fail(resolved.error)
         target = resolved
       } else if (previous !== undefined) {

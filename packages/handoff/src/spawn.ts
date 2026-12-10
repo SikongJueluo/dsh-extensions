@@ -391,6 +391,7 @@ async function createDetachedWorkspace(
   if (worktrees?.createDetached === undefined) throw new Error('no detached workspace entry point')
   const created = await worktrees.createDetached({
     sessionId: String(source.agent.id),
+    cwd: source.target.path,
     ...(request.name === undefined ? {} : { name: request.name }),
     from: request.from ?? '@-',
   })
@@ -447,7 +448,8 @@ export async function spawnHandoff(
   if (!needsCreation) await preflightTarget(rt, pending)
 
   let created: CreatedWorkspaceState | undefined = pending.workspaceCreated
-  if (needsCreation && creation !== undefined && canCreateDetached(ctx)) {
+  const ownDirectory = pending.target.path === pending.cwd
+  if (needsCreation && creation !== undefined && ownDirectory && canCreateDetached(ctx)) {
     try {
       created = await createDetachedWorkspace(ctx, pending, creation)
     } catch (error) {

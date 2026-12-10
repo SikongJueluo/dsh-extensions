@@ -76,13 +76,15 @@ const REQUEST: PickerProps['request'] = {
   workspaces: [],
   pickWorkspace: false,
   workspaceCreate: {
-    git: false,
-    baselines: [
-      { label: '最近已提交层（@-）', from: '@-' },
-      { label: '当前工作副本（@，含未提交）', from: '@' },
-      { label: 'main', from: 'main' },
-      { label: 'feat/handoff-v3', from: 'feat/handoff-v3' },
-    ],
+    origin: {
+      git: false,
+      baselines: [
+        { label: '最近已提交层（@-）', from: '@-' },
+        { label: '当前工作副本（@，含未提交）', from: '@' },
+        { label: 'main', from: 'main' },
+        { label: 'feat/handoff-v3', from: 'feat/handoff-v3' },
+      ],
+    },
   },
   delivery: {
     sessions: [
@@ -141,10 +143,16 @@ function PickerView({ view }: { view: View }) {
         )[2]
         change?.click()
         window.setTimeout(() => {
-          const create = [...document.querySelectorAll('button')].find((button) =>
-            labelOf(button).includes('新建工作区'),
+          const origin = [...document.querySelectorAll('button')].find((button) =>
+            labelOf(button).includes('原工作区'),
           )
-          create?.click()
+          origin?.click()
+          window.setTimeout(() => {
+            const create = [...document.querySelectorAll('button')].find((button) =>
+              labelOf(button).includes('新建工作区'),
+            )
+            create?.click()
+          }, 120)
         }, 120)
         return
       }

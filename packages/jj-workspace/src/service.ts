@@ -136,6 +136,7 @@ export type CreateWorkspaceRequest = CreateWorktreeRequest & { origin?: JjTaskOr
  */
 export interface CreateDetachedWorkspaceRequest {
   readonly sessionId: string
+  readonly cwd?: string
   readonly name?: string
   readonly from?: string
   readonly origin?: JjTaskOrigin
@@ -215,7 +216,7 @@ export default class JjWorktreeService extends Service {
   ): Promise<CreatedWorkspace> {
     const session = this.ctx.sessions.get(SessionId(request.sessionId))
     if (session === undefined) throw new Error(`no live session ${request.sessionId}`)
-    const directory = this.ctx.workingDirectory.get(session)
+    const directory = request.cwd ?? this.ctx.workingDirectory.get(session)
     const operationSignal =
       signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     const root = await findVcsRoot(directory, this.probe(operationSignal), operationSignal)
@@ -278,11 +279,11 @@ export default class JjWorktreeService extends Service {
     return this.git.restore(agent, request, signal, onPhase)
   }
 
-  /** Classify the Session's effective directory for the new-session option. */
-  async status(sessionId: string): Promise<JjStatus> {
+  /** Classify a directory for the new-session option: the Session's own, or an explicit path its sandbox may read. */
+  async status(sessionId: string, path?: string): Promise<JjStatus> {
     const session = this.ctx.sessions.get(SessionId(sessionId))
     if (session === undefined) return { kind: 'none' }
-    const directory = this.ctx.workingDirectory.get(session)
+    const directory = path ?? this.ctx.workingDirectory.get(session)
     const root = await findVcsRoot(
       directory,
       this.probe(this.lifetime.signal),
