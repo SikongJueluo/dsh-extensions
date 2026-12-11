@@ -290,6 +290,32 @@ describe('confirmation card', () => {
     })
   })
 
+  it('steps back one level from a chained view', async () => {
+    const ops = operations()
+    await renderPicker(ops, request())
+    await act(async () => {
+      buttons()
+        .find((button) => button.textContent.includes('更改'))
+        .click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('Reasoner').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('思考强度')
+    await act(async () => {
+      buttonWith('返回').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('新会话使用哪个模型？')
+    await act(async () => {
+      buttonWith('返回').click()
+      await Promise.resolve()
+    })
+    expect(textOf(container)).toContain('开始交接')
+  })
+
   it('steps back out of a selector without cancelling the handoff', async () => {
     const ops = operations()
     await renderPicker(ops, request())

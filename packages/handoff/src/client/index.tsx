@@ -330,7 +330,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [section, setSection] = useState<Section | null>(null)
+  const [sections, setSections] = useState<Section[]>([])
   const [choice, setChoice] = useState<ModelChoice | null>(null)
   const [presetPick, setPresetPick] = useState<PresetChoice | null>(null)
   const [wsPick, setWsPick] = useState<string | null>(null)
@@ -344,6 +344,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     team: request.agencyOn?.team === true,
     goal: request.agencyOn?.goal === true,
   })
+  const section = sections.at(-1) ?? null
   const reviewOffer = request.review ?? null
   const reviewFixed = reviewOffer?.fixed === true
   const [review, setReview] = useState({
@@ -363,12 +364,27 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     }
   const effectiveChoice = choice ?? presetDefaultChoice(effectivePreset)
 
+  /** Push one nested view; the back control returns to the view it came from. */
+  function pushSection(name: Section) {
+    setSections((current) => [...current, name])
+  }
+
+  /** Step one level out of a nested view. */
+  function backSection() {
+    setSections((current) => current.slice(0, -1))
+  }
+
+  /** Leave every nested view for the summary. */
+  function closeSections() {
+    setSections([])
+  }
+
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key !== 'Escape' || section === null) return
       event.preventDefault()
       event.stopPropagation()
-      setSection(null)
+      setSections((current) => current.slice(0, -1))
     }
     window.addEventListener('keydown', onKey, true)
     return () => {
@@ -412,7 +428,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** Expand one field's selector with a fresh search, so a query typed for another field never filters the next one. */
   function openSection(name: Section) {
     setQuery('')
-    setSection(name)
+    setSections([name])
   }
 
   /** The ONE effective workspace verdict, shared by the summary row AND the submit payload: this pick -> the retry's previous pick (when it is still in the roster) -> origin. Display and payload must never disagree - a card that shows "Other" must not submit "origin". */
@@ -552,7 +568,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function pickEffort(effortId: string) {
     const route = effortRoute()
     if (!route) {
-      setSection(null)
+      closeSections()
       return
     }
     setChoice({
@@ -561,7 +577,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       model: route.model,
       reasoningEffort: effortId,
     })
-    setSection(null)
+    closeSections()
   }
 
   const modelIssue =
@@ -854,7 +870,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                 busy={busy}
                 onPick={() => {
                   setSessionPick(session.id)
-                  setSection(null)
+                  closeSections()
                 }}
               />
             )
@@ -965,7 +981,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'inherit' })
-              setSection(null)
+              closeSections()
             }}
           />
         ) : null}
@@ -977,7 +993,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'default' })
-              setSection(null)
+              closeSections()
             }}
           />
         ) : null}
@@ -989,7 +1005,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'preset' })
-              setSection(null)
+              closeSections()
             }}
           />
         ) : null}
@@ -1032,7 +1048,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                       busy={busy}
                       onPick={() => {
                         setChoice({ kind: 'model', provider: group.id, model: model.id })
-                        setSection((model.reasoning?.efforts?.length ?? 0) > 0 ? 'effort' : null)
+                        if ((model.reasoning?.efforts?.length ?? 0) > 0) pushSection('effort')
+                        else closeSections()
                       }}
                     />
                   )
@@ -1078,7 +1095,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'model', provider: routeNow.provider, model: routeNow.model })
-              setSection(null)
+              closeSections()
             }}
           />
         )}
@@ -1133,7 +1150,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             selectPreset({ kind: 'inherit' })
-            setSection(null)
+            closeSections()
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1161,7 +1178,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
               onPick={() => {
                 if (option.broken === undefined) {
                   selectPreset({ kind: 'preset', id: option.id })
-                  setSection(null)
+                  closeSections()
                 }
               }}
             />
@@ -1220,7 +1237,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             setCreatePick(null)
-            setSection(null)
+            closeSections()
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1269,7 +1286,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                   ...(createName.trim().length === 0 ? {} : { name: createName.trim() }),
                   ...(baseline?.from === undefined ? {} : { from: baseline.from }),
                 })
-                setSection(null)
+                closeSections()
               }}
             />
           </div>
@@ -1301,9 +1318,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             setWsPick('origin')
             setCreatePick(null)
             setDraftOpen(false)
-            setSection(
-              createFor('origin', request.origin?.path) === undefined ? null : 'workspace-form',
-            )
+            if (createFor('origin', request.origin?.path) === undefined) closeSections()
+            else pushSection('workspace-form')
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1328,7 +1344,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                     setWsPick(w.id)
                     setCreatePick(null)
                     setDraftOpen(false)
-                    setSection(createFor(w.id, w.path) === undefined ? null : 'workspace-form')
+                    if (createFor(w.id, w.path) === undefined) closeSections()
+                    else pushSection('workspace-form')
                   }
                 }}
               />
@@ -1369,7 +1386,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** The dialog can dismiss itself (outside press, Escape): a nested view only steps back, and only the root view cancels the handoff. */
   function handleDialogClose(): void {
     if (section !== null) {
-      setSection(null)
+      backSection()
       return
     }
     void cancel()
@@ -1411,7 +1428,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       title={sectionTitle}
       description={request.task}
       className="dshx:w-[min(560px,92vw)] dshx:max-h-[72vh]"
-      {...(section === null ? {} : { onBack: () => setSection(null), backLabel: '返回' })}
+      {...(section === null ? {} : { onBack: () => backSection(), backLabel: '返回' })}
       {...(section === null && modeToggle !== undefined ? { headerActions: modeToggle } : {})}
       {...(footer === undefined ? {} : { footer })}
     >
