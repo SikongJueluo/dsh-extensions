@@ -19,6 +19,13 @@ interface NamePolicy {
   name: string
 }
 
+/** Replace a policy file the way editors do: a complete temp file, then a rename. */
+async function replaceAtomically(file: string, content: string): Promise<void> {
+  const temporary = `${file}.tmp`
+  await writeFile(temporary, content)
+  await rename(temporary, file)
+}
+
 function validateName(value: unknown): NamePolicy {
   if (typeof value !== 'object' || value === null)
     throw new ConfigError('config: expected an object')
@@ -439,12 +446,12 @@ describe('config reload', () => {
   it('reads a changed file without a watcher', async () => {
     const directory = await tempDirectory()
     const file = join(directory, 'test.yaml')
-    await writeFile(file, 'name: first\n')
+    await replaceAtomically(file, 'name: first\n')
     const store = await watchedStore(file, false)
     const initial = await store.ready
     expect(initial.value).toEqual({ name: 'first' })
 
-    await writeFile(file, 'name: second\n')
+    await replaceAtomically(file, 'name: second\n')
     const state = await store.reload()
     expect(state.value).toEqual({ name: 'second' })
     expect(state.revision).toBe(initial.revision + 1)
@@ -458,13 +465,13 @@ describe('config reload', () => {
   it('serializes concurrent reloads and never reports a lower revision', async () => {
     const directory = await tempDirectory()
     const file = join(directory, 'test.yaml')
-    await writeFile(file, 'name: first\n')
+    await replaceAtomically(file, 'name: first\n')
     const store = await watchedStore(file, false)
     await store.ready
 
-    await writeFile(file, 'name: second\n')
+    await replaceAtomically(file, 'name: second\n')
     const first = store.reload()
-    await writeFile(file, 'name: third\n')
+    await replaceAtomically(file, 'name: third\n')
     const second = store.reload()
     const [firstState, secondState] = await Promise.all([first, second])
 
