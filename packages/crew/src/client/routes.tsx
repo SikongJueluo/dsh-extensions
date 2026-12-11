@@ -203,7 +203,7 @@ export function RoutesSection({ operations, t }: { operations: Operations; t: Tr
   }
 
   return (
-    <Root className="dshx:flex dshx:w-full dshx:max-w-[min(960px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-6 dshx:pb-6 dshx:pt-1">
+    <Root className="dshx:flex dshx:w-full dshx:max-w-[min(1120px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-6 dshx:pb-6 dshx:pt-1">
       {state.status === 'loading' ? (
         <p className="dshx:flex dshx:items-center dshx:gap-2 dshx:text-sm dshx:text-fg-muted">
           <Spinner label={t('loading')} />
@@ -1162,8 +1162,8 @@ function InlineNameInput(props: InputProps) {
 
 function LabeledRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="dshx:flex dshx:flex-col dshx:gap-1 dshx:sm:flex-row dshx:sm:items-center dshx:sm:gap-3">
-      <span className="dshx:text-left dshx:text-xs dshx:text-fg-muted dshx:sm:w-20 dshx:sm:shrink-0">
+    <div className="dshx:flex dshx:items-center dshx:gap-3">
+      <span className="dshx:w-16 dshx:shrink-0 dshx:text-left dshx:text-xs dshx:text-fg-muted">
         {label}
       </span>
       <div className="dshx:min-w-0 dshx:flex-1">{children}</div>
