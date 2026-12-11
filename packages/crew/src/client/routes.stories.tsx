@@ -103,7 +103,7 @@ function Page({
   t?: ReturnType<typeof translator>
 }) {
   return (
-    <Root className="dshx:flex dshx:w-full dshx:max-w-[min(960px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-6 dshx:pb-6 dshx:pt-1">
+    <Root className="dshx:@container dshx:flex dshx:w-full dshx:max-w-[min(1120px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-4 dshx:pb-6 dshx:pt-1">
       <RoutesPage
         view={view}
         operations={ops}

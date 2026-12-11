@@ -203,7 +203,7 @@ export function RoutesSection({ operations, t }: { operations: Operations; t: Tr
   }
 
   return (
-    <Root className="dshx:flex dshx:w-full dshx:max-w-[min(1120px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-6 dshx:pb-6 dshx:pt-1">
+    <Root className="dshx:@container dshx:flex dshx:w-full dshx:max-w-[min(1120px,100vw)] dshx:flex-col dshx:gap-4 dshx:px-4 dshx:pb-6 dshx:pt-1">
       {state.status === 'loading' ? (
         <p className="dshx:flex dshx:items-center dshx:gap-2 dshx:text-sm dshx:text-fg-muted">
           <Spinner label={t('loading')} />
@@ -718,24 +718,29 @@ export function RoutesPage({
         </section>
       ) : null}
       {editable ? (
-        <div className="dshx:flex dshx:flex-col dshx:gap-4 dshx:sm:flex-row">
-          <div className="dshx:flex dshx:flex-col dshx:gap-2 dshx:sm:w-[220px] dshx:sm:shrink-0">
+        <div className="dshx:flex dshx:flex-col dshx:gap-4 dshx:@[720px]:flex-row">
+          <div className="dshx:flex dshx:flex-col dshx:gap-2 dshx:@[720px]:w-[200px] dshx:@[720px]:shrink-0">
             <h3 className="dshx:text-sm dshx:font-semibold dshx:text-fg">{t('routesTitle')}</h3>
-            <p className="dshx:text-2xs dshx:text-fg-muted">{t('routesHint')}</p>
+            <p className="dshx:hidden dshx:text-2xs dshx:text-fg-muted dshx:@[720px]:block">
+              {t('routesHint')}
+            </p>
             {draft.length === 0 ? (
               <p className="dshx:text-xs dshx:text-fg-muted">{t('noRoutes')}</p>
             ) : (
               <ul
                 aria-label={t('routesTitle')}
-                className="dshx:flex dshx:list-none dshx:flex-col dshx:gap-1 dshx:p-0"
+                className="dshx:flex dshx:list-none dshx:flex-row dshx:flex-wrap dshx:gap-1 dshx:p-0 dshx:@[720px]:flex-col"
               >
                 {draft.map((route) => {
                   const active = route.id === activeRoute?.id
                   return (
-                    <li key={route.id} className="dshx:flex dshx:items-center dshx:gap-1">
+                    <li
+                      key={route.id}
+                      className="dshx:group dshx:flex dshx:items-center dshx:gap-1"
+                    >
                       {renaming?.id === route.id ? (
                         <InlineNameInput
-                          className="dshx:min-w-0 dshx:flex-1"
+                          className="dshx:w-[160px] dshx:min-w-0 dshx:@[720px]:w-full dshx:@[720px]:flex-1"
                           aria-label={t('renameRoute')}
                           value={renaming.value}
                           onChange={(event) =>
@@ -751,7 +756,7 @@ export function RoutesPage({
                         <Button
                           variant={active ? 'secondary' : 'ghost'}
                           aria-pressed={active}
-                          className="dshx:flex dshx:min-w-0 dshx:flex-1 dshx:items-center dshx:justify-between dshx:gap-2"
+                          className="dshx:flex dshx:min-w-0 dshx:flex-none dshx:items-center dshx:justify-between dshx:gap-2 dshx:border dshx:border-transparent dshx:hover:border-border dshx:hover:bg-surface-2 dshx:@[720px]:w-full dshx:@[720px]:flex-1"
                           onClick={() => setActiveId(route.id)}
                         >
                           <span className="dshx:truncate">{route.id}</span>
@@ -778,6 +783,12 @@ export function RoutesPage({
                             aria-label={t('routeActions', { id: route.id })}
                             aria-haspopup="menu"
                             aria-expanded={routeMenu === route.id}
+                            className={cn(
+                              'dshx:transition-opacity',
+                              routeMenu === route.id
+                                ? 'dshx:opacity-100'
+                                : 'dshx:opacity-0 dshx:group-hover:opacity-100 dshx:focus-visible:opacity-100 dshx:pointer-coarse:opacity-100',
+                            )}
                             onClick={() =>
                               setRouteMenu(routeMenu === route.id ? undefined : route.id)
                             }
