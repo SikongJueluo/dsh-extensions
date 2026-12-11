@@ -736,7 +736,13 @@ export function RoutesPage({
                   return (
                     <li
                       key={route.id}
-                      className="dshx:group dshx:flex dshx:items-center dshx:gap-1"
+                      className={cn(
+                        'dshx:group dshx:flex dshx:items-center dshx:gap-1 dshx:rounded-control dshx:border dshx:pr-1 dshx:transition-colors',
+                        active
+                          ? 'dshx:border-border dshx:bg-surface-2'
+                          : 'dshx:border-transparent dshx:hover:border-border dshx:hover:bg-surface-2',
+                        'dshx:@[720px]:w-full',
+                      )}
                     >
                       {renaming?.id === route.id ? (
                         <InlineNameInput
@@ -754,9 +760,14 @@ export function RoutesPage({
                         />
                       ) : (
                         <Button
-                          variant={active ? 'secondary' : 'ghost'}
+                          variant="ghost"
                           aria-pressed={active}
-                          className="dshx:flex dshx:min-w-0 dshx:flex-none dshx:items-center dshx:justify-between dshx:gap-2 dshx:border dshx:border-transparent dshx:hover:border-border dshx:hover:bg-surface-2 dshx:@[720px]:w-full dshx:@[720px]:flex-1"
+                          className={cn(
+                            'dshx:flex dshx:min-w-0 dshx:flex-none dshx:items-center dshx:justify-between dshx:gap-2',
+                            'dshx:bg-transparent dshx:px-3 dshx:hover:bg-transparent',
+                            'dshx:@[720px]:w-full dshx:@[720px]:flex-1',
+                            active && 'dshx:text-fg',
+                          )}
                           onClick={() => setActiveId(route.id)}
                         >
                           <span className="dshx:truncate">{route.id}</span>
@@ -784,7 +795,7 @@ export function RoutesPage({
                             aria-haspopup="menu"
                             aria-expanded={routeMenu === route.id}
                             className={cn(
-                              'dshx:transition-opacity',
+                              'dshx:shrink-0 dshx:transition-opacity',
                               routeMenu === route.id
                                 ? 'dshx:opacity-100'
                                 : 'dshx:opacity-0 dshx:group-hover:opacity-100 dshx:focus-visible:opacity-100 dshx:pointer-coarse:opacity-100',
