@@ -4,7 +4,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { QuotaSnapshot } from '../types.js'
 import { isRecord } from './contracts.js'
 import type { FetchLike, QuotaSource, SourceLogger } from './contracts.js'
@@ -13,6 +13,8 @@ const USAGE_API = 'zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage'
 const USAGE_API_ENCODED = 'zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage'
 const PRODUCT = 'sfm_bailian'
 const CONFIG_DIR_ENV = 'BAILIAN_CONFIG_DIR'
+const DEFAULT_REGION = 'cn-beijing'
+const DEFAULT_SITE = 'domestic'
 const DEFAULT_ROUTES = [
   'qwen-token-plan',
   'qwen-token-plan-cn',
@@ -20,6 +22,7 @@ const DEFAULT_ROUTES = [
 ] as const
 const ATTEMPTS = 3
 const RETRY_DELAY_MS = 400
+const TOKEN_SKEW_MS = 30_000
 const MIN_RESET_MS = 1_577_836_800_000
 const MAX_RESET_MS = 4_102_444_800_000
 
@@ -30,10 +33,10 @@ export interface BailianGateway {
   region: string
 }
 
-/** The console session `bl auth login --console` stores. */
+/** The console session `bl` keeps on disk, with the token it stamps onto gateway calls when cached. */
 export interface BailianSession {
-  accessToken: string
   gateway: BailianGateway
+  token?: string
 }
 
 /** Parsed rolling-window percentages, already converted to consumed percent. */
@@ -102,8 +105,108 @@ export function consoleConfigPath(env: NodeJS.ProcessEnv, override?: string): st
   return join(homedir(), '.bailian', 'config.json')
 }
 
-/** Read the CLI's console session; a missing or malformed file reads as absent. */
-export function readConsoleSession(path: string): BailianSession | undefined {
+/** A non-empty trimmed string field, or `undefined`. */
+function stringOf(record: Record<string, unknown> | null, key: string): string | undefined {
+  const value = record?.[key]
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
+/** The host of an absolute http(s) origin, or `undefined` for anything else. */
+function originHost(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
+    return url.host
+  } catch {
+    return undefined
+  }
+}
+
+/** The key the CLI stamps its cached console token under (`Ni` in bailian-cli-core). */
+function consoleTokenKey(
+  region: string,
+  site: string,
+  switchAgent: string | undefined,
+  gateway: string | undefined,
+): string {
+  return JSON.stringify([region, site, switchAgent ?? null, gateway ?? null])
+}
+
+/** One cached console token, dropped once `expiresAt` is near or past. */
+function consoleTokenOf(value: unknown, now: number): string | undefined {
+  const entry = asRecord(value)
+  if (entry === null) return undefined
+  const token = stringOf(entry, 'token')
+  if (token === undefined) return undefined
+  const expiresAt = entry.expiresAt
+  if (
+    typeof expiresAt === 'number' &&
+    Number.isFinite(expiresAt) &&
+    expiresAt <= now + TOKEN_SKEW_MS
+  ) {
+    return undefined
+  }
+  return token
+}
+
+/** One parsed `[region, site, switchAgent, gateway]` cache key, when it has the expected shape. */
+function cellTupleOf(
+  value: unknown,
+): { region: string; site: string; agent: string | null } | undefined {
+  if (!Array.isArray(value)) return undefined
+  const tuple: unknown[] = value
+  const region: unknown = tuple[0]
+  const site: unknown = tuple[1]
+  const agent: unknown = tuple[2]
+  if (typeof region !== 'string' || typeof site !== 'string') return undefined
+  return { region, site, agent: typeof agent === 'string' ? agent : null }
+}
+
+/** The console token for one target: exact key, then a logged-in cell with the same region and site. */
+function consoleTokenFor(
+  tokens: Record<string, unknown> | null,
+  region: string,
+  site: string,
+  switchAgent: string | undefined,
+  gateway: string | undefined,
+  now: number,
+): string | undefined {
+  if (tokens === null) return undefined
+  const exact = consoleTokenOf(tokens[consoleTokenKey(region, site, switchAgent, gateway)], now)
+  if (exact !== undefined) return exact
+  const cells: string[] = []
+  let unparsed: string | undefined
+  for (const [key, value] of Object.entries(tokens)) {
+    const token = consoleTokenOf(value, now)
+    if (token === undefined) continue
+    let keyed: unknown
+    try {
+      keyed = JSON.parse(key)
+    } catch {
+      unparsed ??= token
+      continue
+    }
+    const cell = cellTupleOf(keyed)
+    if (cell === undefined) {
+      unparsed ??= token
+      continue
+    }
+    if (cell.region !== region || cell.site !== site) continue
+    if (cell.agent !== null && cell.agent !== (switchAgent ?? null)) continue
+    cells.push(token)
+  }
+  return cells[0] ?? unparsed
+}
+
+/**
+ * Read the CLI's console session. `bl` keeps the OAuth tokens and the minted console token in a
+ * separate file under `oauth/<session_ref>.json`; the config only points at it. The gateway rejects
+ * the OAuth access token itself, so the token is present only while the CLI has cached one.
+ */
+export function readConsoleSession(path: string, now = Date.now()): BailianSession | undefined {
   let raw: string
   try {
     raw = readFileSync(path, 'utf8')
@@ -118,16 +221,41 @@ export function readConsoleSession(path: string): BailianSession | undefined {
   }
   const file = asRecord(parsed)
   if (file === null) return undefined
-  const token =
-    typeof file.access_token === 'string'
-      ? file.access_token
-      : typeof file.accessToken === 'string'
-        ? file.accessToken
-        : undefined
-  if (token === undefined || token.trim() === '') return undefined
-  const site = typeof file.console_site === 'string' ? file.console_site : ''
-  const region = typeof file.console_region === 'string' ? file.console_region : ''
-  return { accessToken: token.trim(), gateway: gatewayFor(region, site) }
+  const oauth = asRecord(file.aliyun_oauth)
+  const sessionRef = stringOf(oauth, 'session_ref')
+  if (sessionRef === undefined || !/^[A-Za-z0-9._-]+$/u.test(sessionRef)) return undefined
+  let sessionRaw: string
+  try {
+    sessionRaw = readFileSync(join(dirname(path), 'oauth', `${sessionRef}.json`), 'utf8')
+  } catch {
+    return undefined
+  }
+  let sessionDoc: unknown
+  try {
+    sessionDoc = JSON.parse(sessionRaw)
+  } catch {
+    return undefined
+  }
+  const session = asRecord(asRecord(sessionDoc)?.session)
+  const region =
+    stringOf(oauth, 'console_region') ?? stringOf(file, 'console_region') ?? DEFAULT_REGION
+  const site = stringOf(oauth, 'console_site') ?? stringOf(file, 'console_site') ?? DEFAULT_SITE
+  const switchAgent = stringOf(file, 'console_switch_agent')
+  const gatewayValue = stringOf(oauth, 'console_gateway')
+  const token = consoleTokenFor(
+    asRecord(session?.consoleTokens),
+    region,
+    site,
+    switchAgent,
+    gatewayValue,
+    now,
+  )
+  const gateway = gatewayFor(region, site)
+  const host = originHost(gatewayValue)
+  return {
+    gateway: host === undefined ? gateway : { ...gateway, host },
+    ...(token === undefined ? {} : { token }),
+  }
 }
 
 /** The form body: the region plus the fixed ONE_CONSOLE parameter blob, both percent-encoded. */
@@ -304,14 +432,22 @@ export class BailianTokenPlanSource implements QuotaSource {
     const session = readConsoleSession(this.path())
     if (session === undefined) {
       this.logger?.warn(
-        'plan-usage: no Bailian console session for "%s" (run `bl auth login --console`)',
+        'plan-usage: no Bailian console login for "%s" (run `bl auth login --console`)',
+        route,
+      )
+      return undefined
+    }
+    const { token } = session
+    if (token === undefined) {
+      this.logger?.warn(
+        'plan-usage: Bailian console token missing or expired for "%s" (run `bl usage token-plan` to refresh it)',
         route,
       )
       return undefined
     }
     for (let attempt = 0; attempt < this.attempts; attempt += 1) {
       if (attempt > 0) await this.sleep(this.retryDelayMs)
-      const parsed = await this.fetchAndParse(session)
+      const parsed = await this.fetchAndParse({ ...session, token })
       if ('error' in parsed) {
         this.logger?.warn('plan-usage: bailian payload for "%s" unusable — %s', route, parsed.error)
         return undefined
@@ -333,14 +469,16 @@ export class BailianTokenPlanSource implements QuotaSource {
     return undefined
   }
 
-  private async fetchAndParse(session: BailianSession): Promise<BailianWindows | BailianError> {
+  private async fetchAndParse(
+    session: BailianSession & { token: string },
+  ): Promise<BailianWindows | BailianError> {
     const url = usageUrl(session.gateway)
     let response: Response
     try {
       response = await this.fetchImpl(url, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${session.accessToken}`,
+          authorization: `Bearer ${session.token}`,
           'content-type': 'application/x-www-form-urlencoded',
           accept: 'application/json',
         },

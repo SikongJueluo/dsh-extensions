@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -838,17 +838,121 @@ check(
 
 const bailianDir = mkdtempSync(join(tmpdir(), 'bailian-plan-'))
 const bailianLogin = join(bailianDir, 'config.json')
+const bailianRef = '11111111-2222-3333-4444-555555555555'
+const bailianGateway = 'https://bailian-cs.console.aliyun.com'
+const bailianCellKey = JSON.stringify(['cn-beijing', 'domestic', null, bailianGateway])
+mkdirSync(join(bailianDir, 'oauth'))
 writeFileSync(
   bailianLogin,
   JSON.stringify({
-    access_token: 'tok-console',
-    console_site: 'domestic',
+    aliyun_oauth: {
+      session_ref: bailianRef,
+      console_region: 'cn-beijing',
+      console_site: 'domestic',
+      console_gateway: bailianGateway,
+      console_enabled: true,
+      openapi_enabled: true,
+    },
     console_region: 'cn-beijing',
+    console_site: 'domestic',
   }),
 )
+const writeBailianSession = (dir, ref, session) =>
+  writeFileSync(join(dir, 'oauth', `${ref}.json`), JSON.stringify({ reference: ref, session }))
+writeBailianSession(bailianDir, bailianRef, {
+  accessToken: 'oauth-token',
+  refreshToken: 'refresh-token',
+  consoleTokens: { [bailianCellKey]: { token: 'tok-console' } },
+})
+const bailianSession = readConsoleSession(bailianLogin)
 check(
-  'bailian: login file resolves the domestic cell',
-  readConsoleSession(bailianLogin)?.gateway.host === 'bailian-cs.console.aliyun.com',
+  'bailian: console token comes from the oauth session file, not config.json',
+  bailianSession?.token === 'tok-console' &&
+    bailianSession?.gateway.host === 'bailian-cs.console.aliyun.com',
+)
+
+const bailianCellDir = mkdtempSync(join(tmpdir(), 'bailian-cell-'))
+mkdirSync(join(bailianCellDir, 'oauth'))
+writeFileSync(
+  join(bailianCellDir, 'config.json'),
+  JSON.stringify({ aliyun_oauth: { session_ref: bailianRef } }),
+)
+writeBailianSession(bailianCellDir, bailianRef, {
+  consoleTokens: {
+    [JSON.stringify(['cn-beijing', 'domestic', null, `${bailianGateway}/`])]: { token: 'tok-cell' },
+  },
+})
+check(
+  'bailian: a gateway spelling difference still matches the logged-in cell',
+  readConsoleSession(join(bailianCellDir, 'config.json'))?.token === 'tok-cell',
+)
+
+const bailianPreDir = mkdtempSync(join(tmpdir(), 'bailian-pre-'))
+mkdirSync(join(bailianPreDir, 'oauth'))
+writeFileSync(
+  join(bailianPreDir, 'config.json'),
+  JSON.stringify({
+    aliyun_oauth: {
+      session_ref: bailianRef,
+      console_gateway: 'https://pre-bailian-cs.console.aliyun.com',
+    },
+  }),
+)
+writeBailianSession(bailianPreDir, bailianRef, {
+  consoleTokens: {
+    [JSON.stringify(['cn-beijing', 'domestic', null, 'https://pre-bailian-cs.console.aliyun.com'])]:
+      {
+        token: 'tok-pre',
+      },
+  },
+})
+const bailianPre = readConsoleSession(join(bailianPreDir, 'config.json'))
+check(
+  'bailian: console_gateway overrides the region x site host',
+  bailianPre?.token === 'tok-pre' &&
+    usageUrl(bailianPre.gateway).startsWith('https://pre-bailian-cs.console.aliyun.com/'),
+)
+
+const bailianExpiredDir = mkdtempSync(join(tmpdir(), 'bailian-expired-'))
+mkdirSync(join(bailianExpiredDir, 'oauth'))
+writeFileSync(
+  join(bailianExpiredDir, 'config.json'),
+  JSON.stringify({ aliyun_oauth: { session_ref: bailianRef } }),
+)
+writeBailianSession(bailianExpiredDir, bailianRef, {
+  consoleTokens: { [bailianCellKey]: { token: 'tok-old', expiresAt: 1_700_000_000_000 } },
+})
+const bailianExpired = readConsoleSession(join(bailianExpiredDir, 'config.json'))
+check(
+  'bailian: an expired console token leaves the session without a token',
+  bailianExpired !== undefined && bailianExpired.token === undefined,
+)
+
+const bailianFlatDir = mkdtempSync(join(tmpdir(), 'bailian-flat-'))
+writeFileSync(
+  join(bailianFlatDir, 'config.json'),
+  JSON.stringify({ access_token: 'oauth-only', console_site: 'domestic' }),
+)
+check(
+  'bailian: a flat access_token config is not a console session',
+  readConsoleSession(join(bailianFlatDir, 'config.json')) === undefined,
+)
+
+let staleFetch = 0
+const staleBailian = new BailianTokenPlanSource({
+  env: {},
+  configPath: join(bailianExpiredDir, 'config.json'),
+  fetchImpl: async () => {
+    staleFetch += 1
+    return new Response('{}', { status: 200 })
+  },
+  logger: { warn() {} },
+})
+check(
+  'bailian: a session without a minted token is monitored but never fetches',
+  staleBailian.ready('qwen-token-plan') === true &&
+    (await staleBailian.get('qwen-token-plan')) === undefined &&
+    staleFetch === 0,
 )
 const bailianCalls = []
 const bailianSource = new BailianTokenPlanSource({

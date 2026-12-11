@@ -13,7 +13,7 @@
 | MiniMax | `minimax`, `minimax-cn` | `{host}/v1/token_plan/remains` | API key（`MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY`） | ai-usagebar（MIT） |
 | OpenCode Go | `opencode-go` | `https://opencode.ai/zen/go/v1/usage` | API key（`OPENCODE_API_KEY`；403 = 无 Go 订阅） | 官方未公开端点，实测 2026-10-13 |
 | Command Code | `command-code` | `https://api.commandcode.ai/alpha/billing/credits`（+ `whoami` / `subscriptions`） | API key（`CMD_API_KEY` / `COMMAND_CODE_API_KEY`） | CLI 1.53.0 alpha 路由；hermes / opencodex / CodexBar 交叉验证 |
-| 百炼 Token Plan | `qwen-token-plan`, `qwen-token-plan-cn`, `qwen-token-plan-individual` | 控制台网关 `/cli/api.json?api=zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage`（按登录文件的 region × site 选 host） | **`bl` CLI 控制台登录态**（`~/.bailian/config.json` 的 access_token） | 阿里云官方 CLI `bl usage token-plan`；ai-usagebar（MIT）同网关实现；未登录探测返回 `BailianGateway.Login.NotLogined` |
+| 百炼 Token Plan | `qwen-token-plan`, `qwen-token-plan-cn`, `qwen-token-plan-individual` | 控制台网关 `/cli/api.json?api=zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage`（按登录文件的 region × site 选 host） | **`bl` CLI 控制台登录态**：`config.json` 的 `aliyun_oauth.session_ref` 指向 `oauth/<ref>.json`，取其中缓存的 console token | 阿里云官方 CLI `bl usage token-plan`（2.21.0 源码与实测）；OAuth access token 直调返回 `BailianGateway.Login.NotLogined` |
 
 各家 wire 语义在源内归一为 `fiveHour`（滚动短窗）+ `weekly`（+ `monthly` 月度窗 / GLM 的 `monthlyMcp`），统一为「已消耗 %」与 **epoch 毫秒** 重置时间：
 
@@ -28,7 +28,7 @@
 
 **key 解析**：装了 [dsh-more-providers](../more-providers/) 时，GLM / OpenCode / MiniMax / CommandCode source 优先调用 `ctx.get('providerKeys')?.key(route)`，再回退各 source 的 env / `providers` 配置；未装该插件时行为与旧版完全一致。`chatgpt` 走同一 bundle 的 `oauthProviders` 服务。
 
-**百炼的凭证不是 API key**：Token Plan 没有任何「用 `sk-sp-` key 查余量」的端点，源改读官方 `bl` CLI 的登录文件（`bl auth login --console` 写入 `~/.bailian/config.json`，可用 `BAILIAN_CONFIG_DIR` 或行配置 `bailian.configPath` 指到别处），用 Bearer 调控制台网关。没登录就不出卡片，模型调用本身不受影响。
+**百炼的凭证不是 API key**：Token Plan 没有任何「用 `sk-sp-` key 查余量」的端点，源改读官方 `bl` CLI 的登录态（可用 `BAILIAN_CONFIG_DIR` 或行配置 `bailian.configPath` 指到别处）。`bl auth login --console` 只在 `~/.bailian/config.json` 写 `aliyun_oauth.session_ref`；真正的凭证是 `oauth/<ref>.json` 里 `session.consoleTokens` 的 console token（键为 `[region, site, switchAgent, gateway]` 的 JSON 数组），**OAuth access token 本身会被网关拒绝**（`BailianGateway.Login.NotLogined`）。所以还需跑一次 `bl usage token-plan` 让 CLI 铸出并缓存这个 token；token 缺失或过期时卡片显示「run `bl usage token-plan`」而不是静默消失。没登录就不出卡片，模型调用本身不受影响。
 
 ## 服务契约
 

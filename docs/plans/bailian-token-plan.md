@@ -6,8 +6,8 @@
 
 1. **pi-ai 原生支持**。`@earendil-works/pi-ai` 1.5.x 内置三个 catalog：`qwen-token-plan`（国际）、`qwen-token-plan-cn`（国内）、`qwen-token-plan-individual`（国际个人版子集），都是 OpenAI Chat Completions 协议，baseUrl 分别是 `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` 和 `https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1`。
 2. **more-providers 不用改代码**。用 `kind: builtin`，`catalog` 省略即等于路由 id。本地用 `buildRoutes` 实测：`qwen-token-plan-cn` 路由建出 21 个模型，baseUrl 与 provider id 都正确重写。
-3. **用量没有 API-key 端点**。`token-plan.*.maas.aliyuncs.com` 下只有 chat/models；本次实测 `/compatible-mode/v1/usage`、`/v1/token_plan/remains` 等路径要么 404，要么被网关在路由前统一 401，**拿 `sk-sp-` key 换不出百分比**。个人版唯一可编程的数据源是控制台网关 `https://bailian-cs.console.aliyun.com/cli/api.json`，凭证是 `bl auth login --console` 写进 `~/.bailian/config.json` 的 access_token。
-4. 这个登录态现在**本机还没有**：`bl` 未安装，`~/.bailian/config.json` 不存在。装 CLI 并登录之前，plan-usage 的卡片不会出现（源按「凭证不可解析」处理，不出空卡）。
+3. **用量没有 API-key 端点**。`token-plan.*.maas.aliyuncs.com` 下只有 chat/models；本次实测 `/compatible-mode/v1/usage`、`/v1/token_plan/remains` 等路径要么 404，要么被网关在路由前统一 401，**拿 `sk-sp-` key 换不出百分比**。个人版唯一可编程的数据源是控制台网关 `https://bailian-cs.console.aliyun.com/cli/api.json`，凭证是 `bl` CLI 的**控制台 token**：`config.json` 只有 `aliyun_oauth.session_ref`，token 缓存在 `oauth/<ref>.json` 的 `session.consoleTokens` 里（OAuth access token 直调会被拒，见 §4.1）。
+4. 联调后修正：第一版把 `config.json` 里并不存在的 `access_token` 当凭证，导致卡片连监控列表都进不去。2026-12-11 用本机真实登录态（bl 2.21.0）定位并改为读 console token。
 
 ## 2. 事实核对
 
@@ -17,7 +17,9 @@
 | `kind: builtin` 可直接用这套 catalog | 用 `resolveConfig` + `buildRoutes` 跑通，`piProvider.getModels()` 返回 21 条，`baseUrl` 为 CN token-plan 端点 |
 | stock `dsh-llm-pi-ai` 也认这三个 provider id | 其模块文档写明「route 命中已安装的 pi-ai provider 即继承端点、协议与模型目录」；本 bundle 把它 `disabled: true`，所以实际走 more-providers 自己的 registry |
 | Token Plan 是订阅月 Credits，不是 token 包，也没有固定 5h 窗口 | 阿里云文档：额度按订阅月重置（订阅日起算，不结转），Credits 折算系数不公开 |
-| 个人版配额只能查控制台网关 | 未登录探测 `POST /cli/api.json?action=BroadScopeAspnGateway&product=sfm_bailian&api=zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage` 返回 `BailianGateway.Login.NotLogined`；`ai-usagebar`（MIT）用同一网关 + CLI 登录态读 `~/.bailian/config.json` |
+| 个人版配额只能查控制台网关 | 未登录探测 `POST /cli/api.json?action=BroadScopeAspnGateway&product=sfm_bailian&api=zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage` 返回 `BailianGateway.Login.NotLogined`；`ai-usagebar`（MIT）用同一网关 + CLI 登录态 |
+| 网关只认 console token，不认 OAuth access token | 2026-12-11 本机实测：同一 URL/表单，`Bearer <aliyun_oauth.access_token>` → `BailianGateway.Login.NotLogined`；`Bearer <consoleTokens[...].token>` → 200 + 真实 `per1Month*` |
+| token 缓存位置与键 | `bl` 2.21.0 源码（`bailian-cli-core` 的 `getConsoleCredential` / `Ni` / `exchangeConsoleToken`）：`oauth/<session_ref>.json` 的 `session.consoleTokens[JSON.stringify([region, site, switchAgent, gateway])]`，`gateway` 取 `aliyun_oauth.console_gateway` |
 | 团队版另有官方 OpenAPI | `GetSubscriptionStats`（`modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats`），AccessKey 签名，只覆盖团队版；个人版不适用 |
 
 ## 3. more-providers 侧（flake 改动，用户执行）
@@ -47,15 +49,16 @@ providers:
 
 ### 4.1 凭证与前置
 
-- 读 `$BAILIAN_CONFIG_DIR/config.json`，否则 `~/.bailian/config.json`；取 `access_token`（兼容 camelCase `accessToken`）、`console_site`、`console_region`。
-- 该文件由 `bl auth login --console` 生成。**只读，不写、不刷新**；过期后要用户重新登录。
-- 宿主侧前置（flake）：`bailian-cli` 包进环境 → `bl auth login --console`（国际站加 `--console-site international`）。
+- 读 `$BAILIAN_CONFIG_DIR/config.json`，否则 `~/.bailian/config.json`：取 `aliyun_oauth.session_ref`、`console_region` / `console_site`、`console_gateway`。
+- 再读同目录 `oauth/<session_ref>.json`，从 `session.consoleTokens` 里取当前 target 的 `{ token, expiresAt? }`：先按 `JSON.stringify([region, site, switch_agent ?? null, console_gateway ?? null])` 精确匹配，再退化为「同 region+site 的已登录 cell」，`expiresAt` 已过期的条目不算。
+- 该文件由 `bl auth login --console` 生成，**只读，不写、不刷新**。但登录本身不铸 console token：`bl usage token-plan`（或任何控制台命令）第一次调用时才由 CLI 用 STS 调 `GenerateCLIAccessToken` 换出并写回；因此用户跑一次 `bl usage token-plan` 是必要的。token 缺失/过期时卡片显示可操作文案，而不是静默消失。
+- 宿主侧前置（flake）：`bailian-cli` 包进环境 → `bl auth login --console`（国际站加 `--console-site international`）→ `bl usage token-plan` 一次。
 
 ### 4.2 请求
 
 ```
 POST https://{host}/cli/api.json?action={action}&product=sfm_bailian&api=zeldaHttp.apikeyMgr.%2Ftokenplan%2Fpersonal%2Fapi%2Fv2%2Fusage
-Authorization: Bearer <access_token>
+Authorization: Bearer <consoleTokens entry token>
 Content-Type: application/x-www-form-urlencoded
 
 region=<console_region>&params=<encodeURIComponent(JSON)>
@@ -102,13 +105,13 @@ region=<console_region>&params=<encodeURIComponent(JSON)>
 新增 `src/sources/bailian.ts`，实现 `QuotaSource`：
 
 - `id`: `bailian-token-plan`；`routes`: `qwen-token-plan`、`qwen-token-plan-cn`、`qwen-token-plan-individual`。
-- `ready(route)`：路由在列表内且登录文件能解出 `access_token`。
+- `ready(route)`：路由在列表内且 `config.json` + `oauth/<ref>.json` 可读（登录存在）；token 缺失/过期仍算「可监控」，交给 `get` 返回 `undefined` 并打日志，让设置页显示可操作错误而不是静默无卡。
 - `get(route)`：解析 5h / 周 / 月三个窗口 → `QuotaSnapshot.fiveHour` / `weekly` / `monthly`；`windowMinutes` 只对 5h（300）与周（10080）填写，月度由订阅日起算（28–31 天），不填。
 - **重试**：网关偶发 200 + `Success` 但不带窗口字段，按上游实现的做法立即重试，最多 3 次、间隔 400ms；仍空则返回 `undefined`，不出 0% 假数据。
 - 强制 `fetch` 走注入的 `fetchImpl`，便于 smoke 用假响应验证；不 spawn 子进程、不读浏览器 Cookie。
 - 配置项：`bailian.configPath`（可选）覆盖登录文件路径；默认按 `BAILIAN_CONFIG_DIR` → `~/.bailian/config.json`。
 
-`service.ts` 装配一个实例，`channel.ts` 给该源加一条错误文案（登录过期时提示 `bl auth login --console`，而不是笼统的 fetch failed）。
+`service.ts` 装配一个实例，`channel.ts` 给该源加一条错误文案（token 被网关拒绝时提示 `bl usage token-plan` 刷新，而不是笼统的 fetch failed）。
 
 ### 4.5 不做的事
 
@@ -122,7 +125,7 @@ region=<console_region>&params=<encodeURIComponent(JSON)>
 1. `pnpm -C packages/plan-usage build`，`pnpm -C packages/plan-usage smoke`：新增的解析向量（双层信封、只有月窗、缺字段、`NotLogined`、非法比例）与假 gateway 端到端断言。
 2. more-providers 侧加一条 catalog 断言（`qwen-token-plan-cn` 建出 21 个模型），防止 pi-ai 目录改名后静默失效。
 3. 装 `bl` 登录后，在设置页看「Coding 套餐用量」是否出现 `qwen-token-plan-cn` 卡片、百分比与重置时间是否与 `bl usage token-plan --output json` 一致。
-4. 未验证：真实登录态下的响应形状（本机没有 `~/.bailian/config.json`），只能按上游实现的抓包结构写，并在联调时用日志核对。
+4. 2026-12-11 已用本机真实登录态验证：用构建产物直接 `readConsoleSession` + `BailianTokenPlanSource.get('qwen-token-plan-cn')` 得到 `monthly.percent = 2`、`resetAt = 1799596800000`，与 `bl usage token-plan --output json`（`per1MonthPercentage: 0.016216685`）一致。仍需重启 dsh 后确认设置页卡片。
 
 ## 6. 风险与限制
 
@@ -140,11 +143,13 @@ region=<console_region>&params=<encodeURIComponent(JSON)>
 - [smoke.mjs](../../packages/plan-usage/smoke.mjs)：21 条百炼断言（信封各层、只有月窗、缺字段、非法比例、`NotLogined`、网关矩阵、URL/表单编码、假 gateway 端到端、空窗口重试、缺登录文件、会话过期）。
 - [more-providers 测试](../../packages/more-providers/test/apply.test.ts)：断言 `qwen-token-plan-cn` catalog 能建出路由与 CN 端点；README 与 example.yaml 补订阅套餐目录说明。
 
-门禁：`format` / `comments` / `lint` / `types` / `build` / `smoke` / `client` / `pack` / `storybook` 通过；`pnpm test` 里 `packages/handoff` 的 review 集成用例在整仓并发跑时偶发 `ENOTEMPTY` 清理竞态（与该包无关，单独跑两次全绿）。
+门禁：`pnpm check:quality` 全绿（format / comments / lint / types / build / patch-config / tests / smoke / client / pack / storybook）。
+
+后续修正（同一功能，第二层 commit）：凭证改读 `oauth/<ref>.json` 的 console token；`ready()` 只看登录文件是否存在，token 缺失时由 `get` 报错；`channel.ts` 文案改为 `bl usage token-plan`；smoke 增 6 条（console token 位置、网关拼写差异、pre 网关覆盖、过期 token、平铺 `access_token` 不算会话、无 token 不 fetch）。
 
 还需要用户执行：
 
-1. flake 里装 `bailian-cli`，执行 `bl auth login --console`。
+1. flake 里装 `bailian-cli`，执行 `bl auth login --console`，再跑一次 `bl usage token-plan` 让 CLI 铸出 console token。
 2. 在 `more-providers.yaml` 加 §3 的路由、把 `sk-sp-` key 放进 agenix。
 3. `pnpm -C packages/plan-usage build && pnpm -C packages/more-providers build`，再重启 dsh-web（或按安装循环重新 `dsh plugin add`）。
-4. 装完看设置页卡片是否与 `bl usage token-plan --output json` 一致；不一致把网关响应贴回来，按日志核对字段。
+4. **重启 dsh-web**（宿主插件在启动时装载，`lib/index.js` 已重建），设置页「Coding 套餐用量」应出现 `qwen-token-plan-cn` 卡片，数值与 `bl usage token-plan --output json` 一致；不一致把网关响应贴回来，按日志核对字段。
