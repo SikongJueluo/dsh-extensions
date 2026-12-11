@@ -19,6 +19,7 @@ export const zh = {
   'toast.optionError': '菜单操作失败',
   'toast.close': '关闭提示',
   'toast.aria': '模型菜单提示',
+  'toast.retry': '重试',
   'option.loadError': '目录加载失败：{message}',
 } satisfies Record<string, string>
 
@@ -45,5 +46,6 @@ export const en = {
   'toast.optionError': 'Menu action failed',
   'toast.close': 'Dismiss notification',
   'toast.aria': 'Model menu notifications',
+  'toast.retry': 'Retry',
   'option.loadError': 'Catalog failed to load: {message}',
 } satisfies Record<ModelKey, string>

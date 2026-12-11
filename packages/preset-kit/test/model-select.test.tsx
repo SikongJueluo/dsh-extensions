@@ -51,6 +51,14 @@ const flash: ModelCatalogModel = {
 }
 const chat: ModelCatalogModel = { id: 'chat', name: 'DeepSeek Chat' }
 const deepseek = providerGroup('deepseek', 'DeepSeek', [flash, chat])
+const catalogFailure = {
+  id: 'chatgpt',
+  name: 'ChatGPT (OpenAI)',
+  message: 'ChatGPT backend unreachable at https://chatgpt.com/backend-api/codex: fetch failed',
+}
+
+const catalogToast = (within: ParentNode): HTMLElement | null =>
+  within.querySelector<HTMLElement>('[data-model-toast-viewport] [role="dialog"]')
 
 async function renderMenu(options: RenderOptions = {}) {
   return renderSelect({ state: directoryState([deepseek]), ...options })
@@ -293,6 +301,59 @@ it.each(['refresh first', 'selection first', 'refresh fails'])(
     }
   },
 )
+
+it('retries the catalog failure from its toast instead of leaving it on screen', async () => {
+  const load = vi.fn(() => {})
+  const store = memoryStore(directoryState([deepseek], { failures: [catalogFailure] }))
+  const { toolbar, overlaySeat } = await renderSelect({ directory: store, load })
+  const seat = trigger(toolbar)
+  await click(seat)
+  await settle()
+  const toast = requireFound(catalogToast(overlaySeat), 'the catalog failure toast')
+  expect(toast.textContent).toContain(catalogFailure.message)
+
+  const attempts = load.mock.calls.length
+  await click(button('Retry', toast))
+  await settle()
+  expect(load.mock.calls.length).toBe(attempts + 1)
+  expect(catalogToast(overlaySeat)).toBeNull()
+
+  await click(seat)
+  await click(seat)
+  await settle()
+  expect(catalogToast(overlaySeat)).toBeNull()
+})
+
+it('reopens the catalog toast only for a changed failure after a dismissal', async () => {
+  const store = memoryStore(directoryState([deepseek], { failures: [catalogFailure] }))
+  const { toolbar, overlaySeat } = await renderSelect({ directory: store })
+  const seat = trigger(toolbar)
+  await click(seat)
+  await settle()
+  const toast = requireFound(catalogToast(overlaySeat), 'the catalog failure toast')
+  await click(
+    requireFound(
+      toast.querySelector<HTMLElement>('[aria-label="Dismiss notification"]'),
+      'the toast dismiss button',
+    ),
+  )
+  await settle()
+  expect(catalogToast(overlaySeat)).toBeNull()
+
+  await click(seat)
+  await click(seat)
+  await settle()
+  expect(catalogToast(overlaySeat)).toBeNull()
+
+  await act(async () =>
+    store.set({
+      ...store.getSnapshot(),
+      failures: [{ ...catalogFailure, message: 'OpenAI request timed out' }],
+    }),
+  )
+  await settle()
+  expect(catalogToast(overlaySeat)?.textContent).toContain('OpenAI request timed out')
+})
 
 it('returns to the root menu if the current model stops offering reasoning', async () => {
   const { toolbar, overlaySeat, select, store } = await renderMenu()

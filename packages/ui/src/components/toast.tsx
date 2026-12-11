@@ -183,6 +183,9 @@ export function ToastViewport({ closeLabel, closeIcon, onDismiss, ...props }: To
                     )}
                   />
                   <Toast.Description className="dshx:mt-1 dshx:max-h-[min(28dvh,8rem)] dshx:overflow-auto dshx:text-xs dshx:leading-5 dshx:text-fg-secondary dshx:break-words dshx:whitespace-pre-line" />
+                  {toast.actionProps === undefined ? null : (
+                    <Toast.Action className="dshx:mt-2 dshx:inline-flex dshx:h-8 dshx:items-center dshx:rounded-control dshx:border dshx:border-border-strong dshx:bg-surface-2 dshx:px-2.5 dshx:text-xs dshx:font-medium dshx:text-fg dshx:hover:bg-brand/10 dshx:pointer-coarse:h-11" />
+                  )}
                 </div>
                 <Toast.Close
                   aria-label={closeLabel}

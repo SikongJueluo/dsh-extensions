@@ -22,6 +22,8 @@ import type { ModelDirectoryState, SnapshotStore } from './model-directory.js'
 import type { ModelSectionsRegistry } from './model-sections.js'
 import type { ModelKey } from './locales.js'
 
+const CATALOG_ERROR_TOAST_MS = 8_000
+
 interface ModelLabelOwner {
   readonly provider: Pick<ModelProviderGroup, 'id' | 'name'>
   readonly model: ModelCatalogModel
@@ -130,6 +132,7 @@ function ModelSelectSeat({
   const overlayRef = useRef<HTMLDivElement>(null)
   const menuId = useId()
   const { add, close, update } = useToastManager()
+  const dismissedCatalogError = useRef<string | null>(null)
   const open = available && container !== null && menuOpen
   const busy = state.pending !== null
   const catalogError = state.failures
@@ -140,15 +143,34 @@ function ModelSelectSeat({
   useEffect(() => {
     if (catalogError === '') {
       close('catalog-error')
+      dismissedCatalogError.current = null
       return
     }
-    const title = t('toast.catalogError')
-    if (open) {
-      add({ id: 'catalog-error', title, description: catalogError, type: 'error', timeout: 0 })
-    } else {
-      update('catalog-error', { title, description: catalogError })
+    if (!open) {
+      update('catalog-error', { title: t('toast.catalogError'), description: catalogError })
+      return
     }
-  }, [add, close, update, catalogError, open, t])
+    if (dismissedCatalogError.current === catalogError) return
+    dismissedCatalogError.current = null
+    const signature = catalogError
+    add({
+      id: 'catalog-error',
+      title: t('toast.catalogError'),
+      description: signature,
+      type: 'error',
+      timeout: CATALOG_ERROR_TOAST_MS,
+      actionProps: {
+        children: t('toast.retry'),
+        onClick: () => {
+          close('catalog-error')
+          load()
+        },
+      },
+      onClose: () => {
+        dismissedCatalogError.current = signature
+      },
+    })
+  }, [add, catalogError, close, load, open, t, update])
 
   useEffect(() => {
     if (!available || actionError === null) return

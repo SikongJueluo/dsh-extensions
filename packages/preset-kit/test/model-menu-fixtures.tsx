@@ -354,6 +354,7 @@ export interface RenderOptions {
   directory?: MemoryStore<ModelDirectoryState>
   modelSections?: ModelSectionsRegistry
   sessionId?: string
+  load?: () => void
 }
 
 export function sectionsRegistry(): ModelSectionsRegistry {
@@ -381,7 +382,7 @@ export async function renderSelect(options: RenderOptions = {}) {
     directory: store,
     sessionId: options.sessionId ?? 'session-1',
     modelSections: options.modelSections ?? sectionsRegistry(),
-    load: () => {},
+    load: options.load ?? (() => {}),
     select,
     resolveText: String,
     renderSlot: slots.renderSlot,
