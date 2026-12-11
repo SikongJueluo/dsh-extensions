@@ -38,6 +38,9 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-client-connection"
+      ],
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   },

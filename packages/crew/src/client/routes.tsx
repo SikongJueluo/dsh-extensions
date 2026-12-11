@@ -33,7 +33,9 @@ import {
   Spinner,
   Textarea,
   cn,
+  type InputProps,
 } from '@dsh-extensions/ui'
+import { Menu } from '@dsh-extensions/ui/host'
 import { acpPresetFor, type AcpStatusOutcome, type LoadOutcome, type SaveOutcome } from './api.js'
 import { moveCandidate } from './reorder.js'
 import {
@@ -106,6 +108,8 @@ interface DragAnnouncementEvent {
   canceled?: boolean
 }
 
+const ROUTE_ID = /^[a-z][a-z0-9_-]*$/u
+
 let candidateKeySeed = 0
 
 function nextCandidateKey(): string {
@@ -160,10 +164,6 @@ function patchCandidate(
 
 function modelsOf(catalog: CatalogState | undefined): readonly CrewModelView[] {
   return catalog?.status === 'ready' ? catalog.models : []
-}
-
-function shortRevision(revision: string): string {
-  return revision.slice(0, 12)
 }
 
 async function readConfig(
@@ -244,15 +244,15 @@ export function RoutesPage({
   initialRouteId,
 }: RoutesPageProps) {
   const [revision, setRevision] = useState(view.revision)
-  const [synced, setSynced] = useState(() =>
-    view.policy === undefined ? '' : JSON.stringify(view.policy),
-  )
   const [draft, setDraft] = useState<Draft>(() => toDraft(view.policy))
   const [activeId, setActiveId] = useState<string | undefined>(initialRouteId)
   const [saveState, setSaveState] = useState<SaveState>(initialSaveState ?? { status: 'idle' })
   const [providers, setProviders] = useState<ProviderListState>({ status: 'loading' })
   const [catalogs, setCatalogs] = useState<Record<string, CatalogState>>({})
   const [newRoute, setNewRoute] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [renaming, setRenaming] = useState<{ id: string; value: string } | undefined>(undefined)
+  const [routeMenu, setRouteMenu] = useState<string | undefined>(undefined)
   const [routeError, setRouteError] = useState<string | undefined>(undefined)
   const aliveRef = useRef(true)
   const requestedRef = useRef(new Set<string>())
@@ -342,7 +342,6 @@ export function RoutesPage({
     setSaveState((current) => resetSaveStateOnEdit(current))
   }, [])
 
-  const dirty = JSON.stringify(toPolicy(draft)) !== synced
   const draftIssue = draftIssueOf(draft, t)
   const acpNeedsStatus = acpCandidatesNeedStatus(
     draft.flatMap((route) => route.candidates.map((candidate) => candidate.target)),
@@ -418,10 +417,16 @@ export function RoutesPage({
     [activeRoute, editDraft],
   )
 
+  function closeCreate() {
+    setCreating(false)
+    setNewRoute('')
+    setRouteError(undefined)
+  }
+
   function addRoute() {
     const id = newRoute.trim()
-    if (id === '') {
-      setRouteError(t('routeIdEmpty'))
+    if (!ROUTE_ID.test(id)) {
+      setRouteError(t('routeIdInvalid'))
       return
     }
     if (draft.some((route) => route.id === id)) {
@@ -430,7 +435,26 @@ export function RoutesPage({
     }
     editDraft((current) => [...current, { id, desc: '', candidates: [] }])
     setActiveId(id)
-    setNewRoute('')
+    closeCreate()
+  }
+
+  function commitRename() {
+    if (renaming === undefined) return
+    const id = renaming.value.trim()
+    if (!ROUTE_ID.test(id)) {
+      setRouteError(t('routeIdInvalid'))
+      return
+    }
+    if (id !== renaming.id && draft.some((route) => route.id === id)) {
+      setRouteError(t('routeIdTaken', { id }))
+      return
+    }
+    const previous = renaming.id
+    editDraft((current) =>
+      current.map((route) => (route.id === previous ? { ...route, id } : route)),
+    )
+    if (activeId === previous) setActiveId(id)
+    setRenaming(undefined)
     setRouteError(undefined)
   }
 
@@ -531,7 +555,6 @@ export function RoutesPage({
           JSON.stringify(toPolicy(current)) === JSON.stringify(toPolicy(sent)) ? sent : current,
         )
         setRevision(outcome.view.revision)
-        setSynced(JSON.stringify(outcome.view.policy))
         setSaveState({ status: 'saved' })
         return
       }
@@ -569,19 +592,9 @@ export function RoutesPage({
   return (
     <>
       <header className="dshx:flex dshx:flex-col dshx:gap-2">
-        <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-between dshx:gap-2">
-          <h2 className="dshx:text-base dshx:font-semibold dshx:leading-[22px] dshx:text-fg">
-            {t('title')}
-          </h2>
-          <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:gap-2">
-            {revision === undefined ? null : (
-              <Badge variant="outline">
-                {t('revision', { revision: shortRevision(revision) })}
-              </Badge>
-            )}
-            <Badge variant={dirty ? 'warn' : 'success'}>{dirty ? t('unsaved') : t('inSync')}</Badge>
-          </div>
-        </div>
+        <h2 className="dshx:text-base dshx:font-semibold dshx:leading-[22px] dshx:text-fg">
+          {t('title')}
+        </h2>
         <p className="dshx:text-sm dshx:leading-[20px] dshx:text-fg-muted">{t('intro')}</p>
         <p className="dshx:break-all dshx:text-2xs dshx:text-fg-muted">
           {t('fileLabel')}: <code className="dshx:font-mono">{view.file}</code>
@@ -648,27 +661,74 @@ export function RoutesPage({
             {draft.length === 0 ? (
               <p className="dshx:text-xs dshx:text-fg-muted">{t('noRoutes')}</p>
             ) : (
-              <ol aria-label={t('routesTitle')} className="dshx:flex dshx:flex-col dshx:gap-1">
+              <ul
+                aria-label={t('routesTitle')}
+                className="dshx:flex dshx:list-none dshx:flex-col dshx:gap-1 dshx:p-0"
+              >
                 {draft.map((route) => {
                   const active = route.id === activeRoute?.id
                   return (
-                    <li key={route.id}>
-                      <Button
-                        variant={active ? 'secondary' : 'ghost'}
-                        aria-pressed={active}
-                        className="dshx:flex dshx:w-full dshx:items-center dshx:justify-between dshx:gap-2"
-                        onClick={() => setActiveId(route.id)}
-                      >
-                        <span className="dshx:truncate">{route.id}</span>
-                        <Badge variant="neutral">{route.candidates.length}</Badge>
-                      </Button>
+                    <li key={route.id} className="dshx:flex dshx:items-center dshx:gap-1">
+                      {renaming?.id === route.id ? (
+                        <InlineNameInput
+                          className="dshx:min-w-0 dshx:flex-1"
+                          aria-label={t('renameRoute')}
+                          value={renaming.value}
+                          onChange={(event) =>
+                            setRenaming({ id: route.id, value: event.target.value })
+                          }
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') commitRename()
+                            else if (event.key === 'Escape') setRenaming(undefined)
+                          }}
+                          onBlur={() => setRenaming(undefined)}
+                        />
+                      ) : (
+                        <Button
+                          variant={active ? 'secondary' : 'ghost'}
+                          aria-pressed={active}
+                          className="dshx:flex dshx:min-w-0 dshx:flex-1 dshx:items-center dshx:justify-between dshx:gap-2"
+                          onClick={() => setActiveId(route.id)}
+                        >
+                          <span className="dshx:truncate">{route.id}</span>
+                          <Badge variant="neutral">{route.candidates.length}</Badge>
+                        </Button>
+                      )}
+                      <Menu
+                        open={routeMenu === route.id}
+                        align="end"
+                        items={[
+                          { id: 'rename', label: t('renameRoute') },
+                          { id: 'delete', label: t('deleteRouteLabel'), danger: true },
+                        ]}
+                        onClose={() => setRouteMenu(undefined)}
+                        onSelect={(id) => {
+                          setRouteMenu(undefined)
+                          if (id === 'rename') setRenaming({ id: route.id, value: route.id })
+                          else removeRoute(route.id)
+                        }}
+                        anchor={
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            aria-label={t('routeActions', { id: route.id })}
+                            aria-haspopup="menu"
+                            aria-expanded={routeMenu === route.id}
+                            onClick={() =>
+                              setRouteMenu(routeMenu === route.id ? undefined : route.id)
+                            }
+                          >
+                            <MoreIcon />
+                          </Button>
+                        }
+                      />
                     </li>
                   )
                 })}
-              </ol>
+              </ul>
             )}
-            <div className="dshx:flex dshx:items-center dshx:gap-1">
-              <Input
+            {creating ? (
+              <InlineNameInput
                 aria-label={t('newRouteLabel')}
                 placeholder={t('newRoutePlaceholder')}
                 value={newRoute}
@@ -676,11 +736,24 @@ export function RoutesPage({
                   setNewRoute(event.target.value)
                   setRouteError(undefined)
                 }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') addRoute()
+                  else if (event.key === 'Escape') closeCreate()
+                }}
+                onBlur={closeCreate}
               />
-              <Button size="sm" variant="secondary" onClick={addRoute}>
-                {t('addRoute')}
+            ) : (
+              <Button
+                variant="ghost"
+                className="dshx:justify-start"
+                onClick={() => {
+                  setCreating(true)
+                  setRouteError(undefined)
+                }}
+              >
+                ＋ {t('addRoute')}
               </Button>
-            </div>
+            )}
             {routeError === undefined ? null : (
               <p role="alert" className="dshx:text-2xs dshx:text-danger">
                 {routeError}
@@ -692,12 +765,7 @@ export function RoutesPage({
               <p className="dshx:text-xs dshx:text-fg-muted">{t('selectRouteHint')}</p>
             ) : (
               <>
-                <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-between dshx:gap-2">
-                  <h3 className="dshx:text-sm dshx:font-semibold dshx:text-fg">{activeRoute.id}</h3>
-                  <Button size="sm" variant="danger" onClick={() => removeRoute(activeRoute.id)}>
-                    {t('deleteRoute', { id: activeRoute.id })}
-                  </Button>
-                </div>
+                <h3 className="dshx:text-sm dshx:font-semibold dshx:text-fg">{activeRoute.id}</h3>
                 <Field
                   label={t('descLabel')}
                   hint={t('descHint')}
@@ -723,23 +791,14 @@ export function RoutesPage({
                   aria-label={t('candidatesLabel')}
                   className="dshx:flex dshx:flex-col dshx:gap-2"
                 >
-                  <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-between dshx:gap-2">
-                    <h4 className="dshx:text-xs dshx:font-semibold dshx:text-fg">
-                      {t('candidatesLabel')}
-                    </h4>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => addCandidate(activeRoute.id)}
-                    >
-                      {t('addCandidate')}
-                    </Button>
-                  </div>
+                  <h4 className="dshx:text-xs dshx:font-semibold dshx:text-fg">
+                    {t('candidatesLabel')}
+                  </h4>
                   {activeRoute.candidates.length === 0 ? (
                     <p className="dshx:text-xs dshx:text-fg-muted">{t('candidatesEmpty')}</p>
                   ) : (
                     <DragDropProvider sensors={sensors} plugins={plugins} onDragEnd={handleDragEnd}>
-                      <ol className="dshx:flex dshx:flex-col dshx:gap-2">
+                      <ol className="dshx:m-0 dshx:flex dshx:list-none dshx:flex-col dshx:gap-2 dshx:p-0">
                         {activeRoute.candidates.map((candidate, index) => (
                           <CandidateRow
                             key={candidate.key}
@@ -775,6 +834,13 @@ export function RoutesPage({
                       </ol>
                     </DragDropProvider>
                   )}
+                  <Button
+                    variant="ghost"
+                    className="dshx:w-full dshx:justify-center dshx:border dshx:border-dashed dshx:border-border"
+                    onClick={() => addCandidate(activeRoute.id)}
+                  >
+                    ＋ {t('addCandidate')}
+                  </Button>
                 </section>
               </>
             )}
@@ -931,6 +997,8 @@ function CandidateRow({
     }
   }, [sortable])
 
+  const [menuOpen, setMenuOpen] = useState(false)
+
   return (
     <li
       ref={rowRef}
@@ -945,15 +1013,15 @@ function CandidateRow({
           type="button"
           aria-label={t('moveHandle', { name })}
           className={cn(
-            'dshx:inline-flex dshx:size-8 dshx:shrink-0 dshx:cursor-grab dshx:items-center',
+            'dshx:mt-0.5 dshx:inline-flex dshx:size-8 dshx:shrink-0 dshx:cursor-grab dshx:items-center',
             'dshx:justify-center dshx:rounded-control dshx:text-fg-muted dshx:hover:bg-surface-2',
             'dshx:active:cursor-grabbing dshx:pointer-coarse:size-11',
           )}
         >
           <GripIcon />
         </button>
-        <div className="dshx:grid dshx:min-w-0 dshx:flex-1 dshx:grid-cols-1 dshx:items-end dshx:gap-2 dshx:md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,140px)]">
-          <Field label={t('providerLabel')}>
+        <div className="dshx:flex dshx:min-w-0 dshx:flex-1 dshx:flex-col dshx:gap-2">
+          <LabeledRow label={t('providerLabel')}>
             <Select
               value={provider}
               onValueChange={onProviderChange}
@@ -961,8 +1029,8 @@ function CandidateRow({
               placeholder={t('providerPlaceholder')}
               aria-label={t('providerLabel')}
             />
-          </Field>
-          <Field label={t('modelLabel')}>
+          </LabeledRow>
+          <LabeledRow label={t('modelLabel')}>
             <Select
               value={candidate.target.model}
               onValueChange={onModelChange}
@@ -971,25 +1039,41 @@ function CandidateRow({
               disabled={provider === '' || catalog?.status !== 'ready'}
               aria-label={t('modelLabel')}
             />
-          </Field>
-          <Field label={t('effortLabel')}>
+          </LabeledRow>
+          <LabeledRow label={t('effortLabel')}>
             <Select
               value={candidate.target.reasoningEffort ?? ''}
               onValueChange={onEffortChange}
               options={effortOptions}
+              placeholder={t('effortDefault')}
               disabled={model === undefined}
               aria-label={t('effortLabel')}
             />
-          </Field>
+          </LabeledRow>
         </div>
-        <Button
-          size="icon"
-          variant="ghost"
-          onClick={onRemove}
-          aria-label={t('removeCandidate', { name })}
-        >
-          <RemoveIcon />
-        </Button>
+        <Menu
+          open={menuOpen}
+          align="end"
+          items={[{ id: 'remove', label: t('deleteCandidateLabel'), danger: true }]}
+          onClose={() => setMenuOpen(false)}
+          onSelect={() => {
+            setMenuOpen(false)
+            onRemove()
+          }}
+          anchor={
+            <Button
+              size="icon"
+              variant="ghost"
+              className="dshx:mt-0.5"
+              aria-label={t('candidateActions', { name })}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((current) => !current)}
+            >
+              <MoreIcon />
+            </Button>
+          }
+        />
       </div>
       {catalog?.status === 'loading' ? (
         <p className="dshx:flex dshx:items-center dshx:gap-1.5 dshx:text-2xs dshx:text-fg-muted">
@@ -1011,6 +1095,26 @@ function CandidateRow({
   )
 }
 
+/** A single-line name editor that takes focus as soon as it appears. */
+function InlineNameInput(props: InputProps) {
+  const ref = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    ref.current?.focus()
+  }, [])
+  return <Input ref={ref} {...props} />
+}
+
+function LabeledRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="dshx:flex dshx:flex-col dshx:gap-1 dshx:sm:flex-row dshx:sm:items-center dshx:sm:gap-3">
+      <span className="dshx:text-left dshx:text-xs dshx:text-fg-muted dshx:sm:w-20 dshx:sm:shrink-0">
+        {label}
+      </span>
+      <div className="dshx:min-w-0 dshx:flex-1">{children}</div>
+    </div>
+  )
+}
+
 function candidateName(target: RouteTarget, t: Translate): string {
   if (target.provider === '' && target.model === '') return t('candidateUnnamed')
   return t('candidateName', { provider: target.provider, model: target.model })
@@ -1029,18 +1133,12 @@ function GripIcon(): ReactNode {
   )
 }
 
-function RemoveIcon(): ReactNode {
+function MoreIcon(): ReactNode {
   return (
-    <svg
-      viewBox="0 0 16 16"
-      aria-hidden="true"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      className="dshx:size-3.5"
-    >
-      <path d="M4 4l8 8M12 4l-8 8" />
+    <svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor" className="dshx:size-4">
+      <circle cx="3.5" cy="8" r="1.3" />
+      <circle cx="8" cy="8" r="1.3" />
+      <circle cx="12.5" cy="8" r="1.3" />
     </svg>
   )
 }
