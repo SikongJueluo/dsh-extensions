@@ -13,12 +13,19 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { registerRosterListeners } from './roster-context.js'
 import {
-  ConfigError,
   registerConfig,
   registerConfigStatusRoute,
   type ConfigState,
   type ConfigStore,
 } from '@dsh-extensions/config'
+import type { CrewPolicy, RouteTarget } from './protocol.js'
+import { parseCrewPolicy } from './policy.js'
+import { registerCrewRoutes } from './config-route.js'
+import { registerCatalogRoutes } from './catalog-route.js'
+
+export { parseCrewPolicy }
+
+export type { CrewPolicy, DelegationRoute, RouteTarget } from './protocol.js'
 
 export const name = 'dsh-crew'
 export const inject = [
@@ -47,110 +54,6 @@ export const Config = Schema.object({
     'Delegation policy path; empty uses $DSH_HOME/crew.yaml.',
   ),
 })
-
-export interface RouteTarget {
-  provider: string
-
-  model: string
-
-  reasoningEffort?: string
-}
-
-export interface DelegationRoute {
-  desc: string
-
-  candidates: readonly RouteTarget[]
-}
-
-export interface CrewPolicy {
-  routes: Record<string, DelegationRoute>
-}
-
-const ROOT_KEYS = new Set(['routes'])
-const ROUTE_KEYS = new Set(['desc', 'candidates'])
-const CANDIDATE_KEYS = new Set(['provider', 'model', 'reasoningEffort'])
-const ROUTE_ID = /^[a-z][a-z0-9_-]*$/u
-const MAX_ROUTE_ID_LENGTH = 40
-const FORBIDDEN_ROUTE_IDS = new Set(['__proto__', 'constructor', 'prototype'])
-
-function fail(path: string, message: string): never {
-  throw new ConfigError(`${path}: ${message}`)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function asRecord(value: unknown, path: string): Record<string, unknown> {
-  if (!isRecord(value)) return fail(path, 'expected an object')
-  return value
-}
-
-function rejectUnknown(raw: Record<string, unknown>, allowed: Set<string>, path: string): void {
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) fail(path, `unknown key "${key}"`)
-  }
-}
-
-function requiredString(raw: Record<string, unknown>, key: string, path: string): string {
-  const value = raw[key]
-  if (typeof value !== 'string' || value.trim() === '') {
-    return fail(`${path}.${key}`, 'expected a non-empty string')
-  }
-  return value.trim()
-}
-
-function optionalString(
-  raw: Record<string, unknown>,
-  key: string,
-  path: string,
-): string | undefined {
-  const value = raw[key]
-  if (value === undefined || value === null) return undefined
-  if (typeof value !== 'string' || value.trim() === '') {
-    return fail(`${path}.${key}`, 'expected a non-empty string')
-  }
-  return value.trim()
-}
-
-export function parseCrewPolicy(document: unknown): CrewPolicy {
-  const root = asRecord(document, 'config')
-  rejectUnknown(root, ROOT_KEYS, 'config')
-  const rawRoutes = asRecord(root.routes, 'config.routes')
-  const entries = Object.entries(rawRoutes)
-  if (entries.length === 0) fail('config.routes', 'needs at least one route')
-  const routes: Record<string, DelegationRoute> = {}
-  for (const [id, routeValue] of entries) {
-    const path = `config.routes.${id}`
-    if (!ROUTE_ID.test(id) || id.length > MAX_ROUTE_ID_LENGTH) {
-      fail(
-        'config.routes',
-        `route id "${id}" must start with a lowercase letter and contain only lowercase letters, digits, "_" or "-" (at most ${MAX_ROUTE_ID_LENGTH} characters)`,
-      )
-    }
-    if (FORBIDDEN_ROUTE_IDS.has(id)) fail(path, `"${id}" is not a usable route id`)
-    const raw = asRecord(routeValue, path)
-    rejectUnknown(raw, ROUTE_KEYS, path)
-    const desc = requiredString(raw, 'desc', path)
-    const rawCandidates = raw.candidates
-    if (!Array.isArray(rawCandidates) || rawCandidates.length === 0) {
-      fail(`${path}.candidates`, 'needs at least one candidate')
-    }
-    const candidates = rawCandidates.map((candidate, index) => {
-      const candidatePath = `${path}.candidates[${index}]`
-      const record = asRecord(candidate, candidatePath)
-      rejectUnknown(record, CANDIDATE_KEYS, candidatePath)
-      const provider = requiredString(record, 'provider', candidatePath)
-      const model = requiredString(record, 'model', candidatePath)
-      const reasoningEffort = optionalString(record, 'reasoningEffort', candidatePath)
-      const target: RouteTarget = { provider, model }
-      if (reasoningEffort !== undefined) target.reasoningEffort = reasoningEffort
-      return target
-    })
-    routes[id] = { desc, candidates }
-  }
-  return { routes }
-}
 
 function failureDetail(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
@@ -283,6 +186,10 @@ export async function selectRoute(
   }
   const skipped: SkippedCandidate[] = []
   for (const target of route.candidates) {
+    if (target.provider.startsWith('acp-') && target.preset === undefined) {
+      skipped.push({ target, reason: 'acp preset missing' })
+      continue
+    }
     let config: LlmCallConfig
     try {
       config = await ctx.llm.resolveCallConfig(callConfigOf(target), signal)
@@ -455,6 +362,7 @@ async function startChild(
     prompt: [{ type: 'text' as const, text: spec.promptText }],
     parent,
     agentOptions,
+    ...(selection.target.preset === undefined ? {} : { agentPreset: selection.target.preset }),
     ...(maxDepth !== undefined ? { maxDepth } : {}),
     ...(spec.cwd === undefined ? {} : { cwd: spec.cwd }),
   }
@@ -595,6 +503,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     recovery: 'auto',
     store,
   })
+  registerCrewRoutes(ctx, { store })
+  registerCatalogRoutes(ctx)
 
   let lastValid: boolean | undefined
   store.subscribe((state) => {

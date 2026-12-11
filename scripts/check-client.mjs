@@ -1,5 +1,9 @@
 #!/usr/bin/env node
-/** @module scripts/check-client */
+/**
+ * Materialize each client bundle in a browser-like sandbox.
+ * Besides the DOM stubs, the sandbox supplies the browser globals a bundle may read at import time (`AbortController`).
+ * @module scripts/check-client
+ */
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -299,6 +303,7 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
         setInterval: () => 0,
         clearInterval: () => {},
         queueMicrotask: () => {},
+        AbortController,
         fetch: () => Promise.resolve({ ok: true, json: async () => ({}) }),
       }
       vm.runInNewContext(code, context, { filename: file })

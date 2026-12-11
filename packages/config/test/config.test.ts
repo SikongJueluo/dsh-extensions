@@ -434,3 +434,43 @@ describe('status route across plugin instances', () => {
     await root.fiber.dispose()
   })
 })
+
+describe('config reload', () => {
+  it('reads a changed file without a watcher', async () => {
+    const directory = await tempDirectory()
+    const file = join(directory, 'test.yaml')
+    await writeFile(file, 'name: first\n')
+    const store = await watchedStore(file, false)
+    const initial = await store.ready
+    expect(initial.value).toEqual({ name: 'first' })
+
+    await writeFile(file, 'name: second\n')
+    const state = await store.reload()
+    expect(state.value).toEqual({ name: 'second' })
+    expect(state.revision).toBe(initial.revision + 1)
+    expect(store.state()).toBe(state)
+
+    const unchanged = await store.reload()
+    expect(unchanged.value).toEqual({ name: 'second' })
+    expect(unchanged.revision).toBe(state.revision)
+  })
+
+  it('serializes concurrent reloads and never reports a lower revision', async () => {
+    const directory = await tempDirectory()
+    const file = join(directory, 'test.yaml')
+    await writeFile(file, 'name: first\n')
+    const store = await watchedStore(file, false)
+    await store.ready
+
+    await writeFile(file, 'name: second\n')
+    const first = store.reload()
+    await writeFile(file, 'name: third\n')
+    const second = store.reload()
+    const [firstState, secondState] = await Promise.all([first, second])
+
+    expect(firstState.value?.name).toMatch(/^(second|third)$/u)
+    expect(secondState.value).toEqual({ name: 'third' })
+    expect(secondState.revision).toBeGreaterThanOrEqual(firstState.revision)
+    expect(store.state()).toBe(secondState)
+  })
+})

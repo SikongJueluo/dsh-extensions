@@ -8,6 +8,7 @@
 @source "../packages/jj-workspace/src/**/*.tsx";
 @source "../packages/more-providers/src/**/*.tsx";
 @source "../packages/handoff/src/client/**/*.tsx";
+@source "../packages/crew/src/client/**/*.tsx";
 
 .storybook-canvas[data-theme='light'] {
   --dsw-alias-bg-base: #ffffff;

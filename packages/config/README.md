@@ -20,6 +20,7 @@ await store.ready                 // ConfigState<T>; never rejects
 store.get()                       // T | undefined (fail-closed when invalid)
 store.state()                     // { file, loaded, revision, value, error, reason? }
 store.subscribe((state) => {})    // published changes only
+store.reload()                    // force one read; resolves with the published state
 ```
 
 `registerConfigStatusRoute(ctx, { prefix, title, recovery, store })` serves

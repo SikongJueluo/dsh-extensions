@@ -1,0 +1,19 @@
+{
+  "name": "@dsh-extensions/i18n",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Typed zh/en message catalogs layered on the DSH client locale service",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "^3.2.4"
+  }
+}

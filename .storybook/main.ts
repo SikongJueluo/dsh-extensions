@@ -8,6 +8,7 @@ const config: StorybookConfig = {
     '../packages/jj-workspace/src/client/**/*.stories.@(ts|tsx)',
     '../packages/more-providers/src/client/**/*.stories.@(ts|tsx)',
     '../packages/handoff/src/client/**/*.stories.@(ts|tsx)',
+    '../packages/crew/src/client/**/*.stories.@(ts|tsx)',
   ],
   addons: [],
   framework: {

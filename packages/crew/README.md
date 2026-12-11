@@ -24,6 +24,8 @@ pnpm -C packages/crew build
 cp packages/crew/example.yaml ~/.dsh/crew.yaml   # 按需改路由/模型
 ```
 
+也可以在 Web 设置页「委派路由」里改：路由与候选增删、拖动排序，按 provider 选模型与思考档位，保存时整份校验后写回同一个文件，外部改动过的文件拒绝覆盖。文件必须是普通可写文件——插件不会把软链替换成普通文件；用 Nix 部署时改成 activation 里 seed-if-absent 的播种文件。
+
 然后按 [部署](#部署) 挂上插件。YAML 缺失或无效时插件**拒绝一切新委派**
 （工具仍可见，执行时报错），修好后自动恢复，无需重启。
 
@@ -59,6 +61,7 @@ routes:
 | `candidates` | 必填、非空数组；按顺序尝试 |
 | `candidate.provider` / `.model` | 必填的非空字符串 |
 | `candidate.reasoningEffort` | 可选；省略即用模型默认（不会继承父模型 effort），空字符串视为无效 |
+| `candidate.preset` | 可选；目标 provider 是 `acp-<id>` 时承载子 agent 必须绑定的 preset，设置页自动填。ACP 候选缺它会在选路阶段被跳过 |
 | 其它键 | 根、路由、候选三层都拒绝未知字段 |
 
 整份文件严格校验、整体切换；任何一处错误都让整份策略失效，没有部分生效。
@@ -67,9 +70,10 @@ YAML 不展开环境变量、不写密钥；密钥仍在原有凭据机制里。
 ## 行为
 
 - **选路**：委派前按 `candidates` 顺序检查。`ctx.llm.resolveCallConfig` 失败
-  （provider 未注册、模型改名、effort 不支持）或 `planUsage` 明确报告套餐窗口
-  用尽，就跳过该候选并试下一个。配额缺失、查询失败或超时一律按**未知**处理，
-  不据此判不可用；所有候选的配额读取共享 2s 预算，同一 provider 只读一次。
+  （provider 未注册、模型改名、effort 不支持）、ACP 候选缺 `preset`，或
+  `planUsage` 明确报告套餐窗口用尽，就跳过该候选并试下一个。配额缺失、查询失败
+  或超时一律按**未知**处理，不据此判不可用；所有候选的配额读取共享 2s 预算，
+  同一 provider 只读一次。
 - **effort**：候选省略 `reasoningEffort` 时，用 `resolveCallConfig` 解析出的
   模型默认值；若解析器合法地没有物化默认值（模型未声明 `defaultEffort`），
   则在 `agent/created` 阶段用子 agent 自己的 `model.select({provider, model})`

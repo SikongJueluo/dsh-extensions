@@ -53,6 +53,8 @@ export interface ConfigStore<T> {
   readonly ready: Promise<ConfigState<T>>
   state(): ConfigState<T>
 
+  reload(): Promise<ConfigState<T>>
+
   get(): T | undefined
 
   subscribe(listener: (state: ConfigState<T>) => void): () => void
@@ -133,7 +135,7 @@ export function registerConfig<T>(ctx: Context, options: ConfigOptions<T>): Conf
     error: undefined,
   }
   let fingerprint: string | undefined
-  let generation = 0
+  let queue: Promise<void> = Promise.resolve()
   let disposed = false
   let watcher: FSWatcher | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -158,8 +160,7 @@ export function registerConfig<T>(ctx: Context, options: ConfigOptions<T>): Conf
     for (const listener of listeners) listener(current)
   }
 
-  const reload = async (): Promise<ConfigState<T>> => {
-    const mine = ++generation
+  const readOnce = async (): Promise<ConfigState<T>> => {
     let value: T | undefined
     let error: string | undefined
     let reason: ConfigFailure | undefined
@@ -169,8 +170,17 @@ export function registerConfig<T>(ctx: Context, options: ConfigOptions<T>): Conf
       error = reasonOf(failure)
       reason = failure instanceof ConfigReadError ? failure.failure : 'invalid'
     }
-    if (!disposed && mine === generation) publish(value, error, reason)
+    if (!disposed) publish(value, error, reason)
     return current
+  }
+
+  const reload = (): Promise<ConfigState<T>> => {
+    const run = queue.then(readOnce)
+    queue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   const scheduleReload = (): void => {
@@ -230,6 +240,7 @@ export function registerConfig<T>(ctx: Context, options: ConfigOptions<T>): Conf
     file,
     ready,
     state: () => current,
+    reload,
     get: () => current.value,
     subscribe(listener) {
       listeners.add(listener)
@@ -242,7 +253,6 @@ export function registerConfig<T>(ctx: Context, options: ConfigOptions<T>): Conf
     },
     async dispose() {
       disposed = true
-      generation += 1
       if (timer !== undefined) {
         clearTimeout(timer)
         timer = undefined
