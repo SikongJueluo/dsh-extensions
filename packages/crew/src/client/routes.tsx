@@ -290,19 +290,22 @@ export function RoutesPage({
     [operations],
   )
 
-  const readAcpStatus = useCallback(async (): Promise<AcpStatusOutcome | undefined> => {
-    if (acpLoadedRef.current) return acpRef.current
-    let outcome: AcpStatusOutcome
-    try {
-      outcome = await operations.loadAcpStatus()
-    } catch (error) {
-      outcome = { kind: 'failed', message: describeError(error) }
-    }
-    acpLoadedRef.current = true
-    acpRef.current = outcome
-    if (aliveRef.current) setAcpOutcomeState(outcome)
-    return outcome
-  }, [operations])
+  const readAcpStatus = useCallback(
+    async (force = false): Promise<AcpStatusOutcome | undefined> => {
+      if (!force && acpLoadedRef.current) return acpRef.current
+      let outcome: AcpStatusOutcome
+      try {
+        outcome = await operations.loadAcpStatus()
+      } catch (error) {
+        outcome = { kind: 'failed', message: describeError(error) }
+      }
+      acpLoadedRef.current = true
+      acpRef.current = outcome
+      if (aliveRef.current) setAcpOutcomeState(outcome)
+      return outcome
+    },
+    [operations],
+  )
 
   useEffect(() => {
     aliveRef.current = true
@@ -346,15 +349,6 @@ export function RoutesPage({
   const acpNeedsStatus = acpCandidatesNeedStatus(
     draft.flatMap((route) => route.candidates.map((candidate) => candidate.target)),
   )
-  const acpStatusFailed = acpOutcome?.kind === 'failed'
-  const canSave =
-    editable &&
-    revision !== undefined &&
-    draft.length > 0 &&
-    draftIssue === undefined &&
-    saveState.status !== 'saving' &&
-    saveState.status !== 'blocked' &&
-    !(acpNeedsStatus && acpStatusFailed)
 
   const announcements = useMemo(
     () => ({
@@ -529,15 +523,27 @@ export function RoutesPage({
     )
   }
 
-  async function save() {
-    if (revision === undefined || draftIssue !== undefined) return
-    const base = toPolicy(draft)
-    const needsAcp = policyHasAcp(base)
+  const latestRef = useRef({ draft, revision, editable, draftIssue, saveState })
+  const savedRef = useRef(view.policy === undefined ? '' : JSON.stringify(view.policy))
+  const savingRef = useRef(false)
+
+  const persist = useCallback(async () => {
+    const current = latestRef.current
+    if (!current.editable || current.revision === undefined) return
+    if (current.saveState.status === 'conflict' || current.saveState.status === 'blocked') return
+    if (savingRef.current) return
+    if (current.draftIssue !== undefined || current.draft.length === 0) return
+    const fingerprint = JSON.stringify(toPolicy(current.draft))
+    if (fingerprint === savedRef.current) return
+    savingRef.current = true
     setSaveState({ status: 'saving' })
     try {
-      const statusOutcome = needsAcp ? await readAcpStatus() : acpRef.current
+      const needsAcp = policyHasAcp(toPolicy(current.draft))
+      const statusOutcome = needsAcp
+        ? await readAcpStatus(acpRef.current?.kind === 'failed')
+        : acpRef.current
       if (!aliveRef.current) return
-      const sent = needsAcp ? draftWithPresets(draft, statusOutcome) : draft
+      const sent = needsAcp ? draftWithPresets(current.draft, statusOutcome) : current.draft
       const sentTargets = sent.flatMap((route) =>
         route.candidates.map((candidate) => candidate.target),
       )
@@ -545,14 +551,16 @@ export function RoutesPage({
         setSaveState({ status: 'idle' })
         return
       }
+      const sentFingerprint = JSON.stringify(toPolicy(sent))
       const outcome = await operations.saveConfig({
-        revision,
+        revision: current.revision,
         policy: toPolicy(sent),
       })
       if (!aliveRef.current) return
       if (outcome.kind === 'ok') {
-        setDraft((current) =>
-          JSON.stringify(toPolicy(current)) === JSON.stringify(toPolicy(sent)) ? sent : current,
+        savedRef.current = sentFingerprint
+        setDraft((existing) =>
+          JSON.stringify(toPolicy(existing)) === JSON.stringify(toPolicy(sent)) ? sent : existing,
         )
         setRevision(outcome.view.revision)
         setSaveState({ status: 'saved' })
@@ -571,8 +579,54 @@ export function RoutesPage({
       if (aliveRef.current) {
         setSaveState({ status: 'error', code: 0, message: describeError(error) })
       }
+    } finally {
+      savingRef.current = false
     }
-  }
+  }, [operations, readAcpStatus])
+
+  const persistRef = useRef(persist)
+
+  useEffect(() => {
+    latestRef.current = { draft, revision, editable, draftIssue, saveState }
+  }, [draft, revision, editable, draftIssue, saveState])
+
+  useEffect(() => {
+    persistRef.current = persist
+  }, [persist])
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const paused =
+      !editable ||
+      draft.length === 0 ||
+      draftIssue !== undefined ||
+      saveState.status === 'conflict' ||
+      saveState.status === 'blocked'
+    if (!paused && JSON.stringify(toPolicy(draft)) !== savedRef.current) {
+      timer = setTimeout(() => {
+        void persistRef.current()
+      }, 600)
+    }
+    return () => {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }, [draft, editable, draftIssue, saveState.status])
+
+  useEffect(() => {
+    const flush = () => {
+      void persistRef.current()
+    }
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') flush()
+    }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', onHidden)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', onHidden)
+      flush()
+    }
+  }, [])
 
   const saveIssue =
     saveState.status === 'error' && saveState.code === 400
@@ -584,6 +638,16 @@ export function RoutesPage({
     saveIssue.candidateIndex === undefined
       ? saveIssue.detail
       : undefined
+  const footerVisible =
+    editable &&
+    (draft.length === 0 ||
+      (acpNeedsStatus && acpOutcome?.kind === 'failed') ||
+      draftIssue !== undefined ||
+      saveState.status === 'conflict' ||
+      saveState.status === 'blocked' ||
+      saveState.status === 'error' ||
+      saveState.status === 'saving' ||
+      saveState.status === 'saved')
   const providerOptions =
     providers.status === 'ready'
       ? providers.providers.map((provider) => ({ value: provider.id, label: provider.name }))
@@ -847,14 +911,13 @@ export function RoutesPage({
           </div>
         </div>
       ) : null}
-      {editable ? (
+      {footerVisible ? (
         <footer className="dshx:flex dshx:flex-col dshx:gap-2 dshx:border-t dshx:border-border dshx:pt-3">
           {draft.length === 0 ? <Alert variant="warn">{t('saveNeedsRoute')}</Alert> : null}
           {acpNeedsStatus && acpOutcome?.kind === 'failed' ? (
             <Alert variant="warn">{t('acpStatusFailed', { detail: acpOutcome.message })}</Alert>
           ) : null}
           {draftIssue === undefined ? null : <Alert variant="warn">{draftIssue}</Alert>}
-          {saveState.status === 'saved' ? <Alert variant="success">{t('saved')}</Alert> : null}
           {saveState.status === 'conflict' ? (
             <Alert variant="warn">
               <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-between dshx:gap-2">
@@ -867,21 +930,30 @@ export function RoutesPage({
           ) : null}
           {saveState.status === 'blocked' ? (
             <Alert variant="error">
-              {saveState.code === 404 ? t('saveMissing') : t('saveReadOnly')}{' '}
-              {t('blockedReloadHint')}
+              <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-between dshx:gap-2">
+                <span>
+                  {saveState.code === 404 ? t('saveMissing') : t('saveReadOnly')}{' '}
+                  {t('blockedReloadHint')}
+                </span>
+                <Button size="sm" variant="secondary" onClick={onReload}>
+                  {t('reload')}
+                </Button>
+              </div>
             </Alert>
           ) : null}
           {saveState.status === 'error' ? (
             <Alert variant="error">{saveErrorText(saveState.code, saveState.message, t)}</Alert>
           ) : null}
-          <div className="dshx:flex dshx:flex-wrap dshx:items-center dshx:justify-end dshx:gap-2">
-            <Button variant="secondary" onClick={onReload} disabled={saveState.status === 'saving'}>
-              {t('reload')}
-            </Button>
-            <Button onClick={() => void save()} disabled={!canSave}>
-              {saveState.status === 'saving' ? t('saving') : t('save')}
-            </Button>
-          </div>
+          <p className="dshx:flex dshx:items-center dshx:justify-end dshx:gap-1.5 dshx:text-2xs dshx:text-fg-muted">
+            {saveState.status === 'saving' ? (
+              <>
+                <Spinner label={t('saving')} />
+                {t('saving')}
+              </>
+            ) : saveState.status === 'saved' ? (
+              t('saved')
+            ) : null}
+          </p>
         </footer>
       ) : null}
     </>
@@ -997,8 +1069,6 @@ function CandidateRow({
     }
   }, [sortable])
 
-  const [menuOpen, setMenuOpen] = useState(false)
-
   return (
     <li
       ref={rowRef}
@@ -1051,29 +1121,15 @@ function CandidateRow({
             />
           </LabeledRow>
         </div>
-        <Menu
-          open={menuOpen}
-          align="end"
-          items={[{ id: 'remove', label: t('deleteCandidateLabel'), danger: true }]}
-          onClose={() => setMenuOpen(false)}
-          onSelect={() => {
-            setMenuOpen(false)
-            onRemove()
-          }}
-          anchor={
-            <Button
-              size="icon"
-              variant="ghost"
-              className="dshx:mt-0.5"
-              aria-label={t('candidateActions', { name })}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((current) => !current)}
-            >
-              <MoreIcon />
-            </Button>
-          }
-        />
+        <Button
+          size="icon"
+          variant="ghost"
+          className="dshx:mt-0.5"
+          aria-label={t('removeCandidate', { name })}
+          onClick={onRemove}
+        >
+          <RemoveIcon />
+        </Button>
       </div>
       {catalog?.status === 'loading' ? (
         <p className="dshx:flex dshx:items-center dshx:gap-1.5 dshx:text-2xs dshx:text-fg-muted">
@@ -1129,6 +1185,22 @@ function GripIcon(): ReactNode {
       <circle cx="10" cy="8" r="1.2" />
       <circle cx="6" cy="12" r="1.2" />
       <circle cx="10" cy="12" r="1.2" />
+    </svg>
+  )
+}
+
+function RemoveIcon(): ReactNode {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      className="dshx:size-3.5"
+    >
+      <path d="M4 4l8 8M12 4l-8 8" />
     </svg>
   )
 }

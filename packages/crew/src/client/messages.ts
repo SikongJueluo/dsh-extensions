@@ -82,18 +82,12 @@ export const messages = defineMessages({
     en: 'The provider catalog is unavailable: {detail}',
   },
   removeCandidate: { zh: '删除候选 {name}', en: 'Delete candidate {name}' },
-  candidateActions: { zh: '候选 {name} 的操作', en: 'Actions for candidate {name}' },
-  deleteCandidateLabel: { zh: '删除候选', en: 'Delete candidate' },
   moveHandle: { zh: '拖动排序候选 {name}', en: 'Reorder candidate {name}' },
   candidateName: { zh: '{provider} / {model}', en: '{provider} / {model}' },
   candidateUnnamed: { zh: '未完成的候选', en: 'Incomplete candidate' },
-  save: { zh: '保存', en: 'Save' },
   saving: { zh: '正在保存…', en: 'Saving…' },
-  saved: {
-    zh: '已保存，新委派立即使用这份策略。',
-    en: 'Saved; new delegations use this policy immediately.',
-  },
-  reload: { zh: '重新读取', en: 'Reload' },
+  saved: { zh: '已自动保存', en: 'Saved automatically' },
+  reload: { zh: '重新加载', en: 'Reload' },
   conflict: {
     zh: '文件在读取后被外部修改，未写入。草稿已保留。',
     en: 'The file changed after it was read, so nothing was written. The draft is kept.',
@@ -113,8 +107,8 @@ export const messages = defineMessages({
   },
   saveFailed: { zh: '保存失败：{detail}', en: 'The save failed: {detail}' },
   acpStatusFailed: {
-    zh: '{detail} — 有 ACP 候选还没拿到 preset，暂时不能保存。用「重新读取」重试 ACP 状态。',
-    en: '{detail} — ACP candidates have no preset yet, so saving is disabled. Use Reload to retry the ACP status.',
+    zh: '{detail} — 有 ACP 候选还没拿到 preset，暂时无法自动保存；继续编辑会重试 ACP 状态。',
+    en: '{detail} — ACP candidates have no preset yet, so autosave is paused; further edits retry the ACP status.',
   },
   blockedReloadHint: {
     zh: '重新读取可恢复编辑。',
