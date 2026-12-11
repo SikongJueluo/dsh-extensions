@@ -1,6 +1,6 @@
 /* oxlint-disable jsx-a11y/no-autofocus, react/set-state-in-effect -- autoFocus is a desktop-only enhancement (off under pointer: coarse);
    the effect mirrors external data into local UI state and deriving it would change render timing */
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { isRecord } from '../choice.js'
 import {
   Alert,
@@ -11,6 +11,7 @@ import {
   Root,
   Switch,
   cn,
+  useNavStack,
   type DshClientContext,
 } from '@dsh-extensions/ui'
 import './styles.css'
@@ -330,7 +331,10 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [sections, setSections] = useState<Section[]>([])
+  const nav = useNavStack<Section>()
+  const popSection = useCallback(() => {
+    nav.pop()
+  }, [nav])
   const [choice, setChoice] = useState<ModelChoice | null>(null)
   const [presetPick, setPresetPick] = useState<PresetChoice | null>(null)
   const [wsPick, setWsPick] = useState<string | null>(null)
@@ -344,7 +348,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     team: request.agencyOn?.team === true,
     goal: request.agencyOn?.goal === true,
   })
-  const section = sections.at(-1) ?? null
+  const section = nav.current
   const reviewOffer = request.review ?? null
   const reviewFixed = reviewOffer?.fixed === true
   const [review, setReview] = useState({
@@ -364,33 +368,18 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     }
   const effectiveChoice = choice ?? presetDefaultChoice(effectivePreset)
 
-  /** Push one nested view; the back control returns to the view it came from. */
-  function pushSection(name: Section) {
-    setSections((current) => [...current, name])
-  }
-
-  /** Step one level out of a nested view. */
-  function backSection() {
-    setSections((current) => current.slice(0, -1))
-  }
-
-  /** Leave every nested view for the summary. */
-  function closeSections() {
-    setSections([])
-  }
-
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
       if (event.key !== 'Escape' || section === null) return
       event.preventDefault()
       event.stopPropagation()
-      setSections((current) => current.slice(0, -1))
+      popSection()
     }
     window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener('keydown', onKey, true)
     }
-  }, [section])
+  }, [section, popSection])
 
   useEffect(() => {
     setQuery('')
@@ -428,7 +417,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** Expand one field's selector with a fresh search, so a query typed for another field never filters the next one. */
   function openSection(name: Section) {
     setQuery('')
-    setSections([name])
+    nav.reset()
+    nav.push(name)
   }
 
   /** The ONE effective workspace verdict, shared by the summary row AND the submit payload: this pick -> the retry's previous pick (when it is still in the roster) -> origin. Display and payload must never disagree - a card that shows "Other" must not submit "origin". */
@@ -568,7 +558,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function pickEffort(effortId: string) {
     const route = effortRoute()
     if (!route) {
-      closeSections()
+      nav.reset()
       return
     }
     setChoice({
@@ -577,7 +567,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       model: route.model,
       reasoningEffort: effortId,
     })
-    closeSections()
+    nav.reset()
   }
 
   const modelIssue =
@@ -870,7 +860,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                 busy={busy}
                 onPick={() => {
                   setSessionPick(session.id)
-                  closeSections()
+                  nav.reset()
                 }}
               />
             )
@@ -981,7 +971,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'inherit' })
-              closeSections()
+              nav.reset()
             }}
           />
         ) : null}
@@ -993,7 +983,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'default' })
-              closeSections()
+              nav.reset()
             }}
           />
         ) : null}
@@ -1005,7 +995,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'preset' })
-              closeSections()
+              nav.reset()
             }}
           />
         ) : null}
@@ -1048,8 +1038,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                       busy={busy}
                       onPick={() => {
                         setChoice({ kind: 'model', provider: group.id, model: model.id })
-                        if ((model.reasoning?.efforts?.length ?? 0) > 0) pushSection('effort')
-                        else closeSections()
+                        if ((model.reasoning?.efforts?.length ?? 0) > 0) nav.push('effort')
+                        else nav.reset()
                       }}
                     />
                   )
@@ -1095,7 +1085,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             busy={busy}
             onPick={() => {
               setChoice({ kind: 'model', provider: routeNow.provider, model: routeNow.model })
-              closeSections()
+              nav.reset()
             }}
           />
         )}
@@ -1150,7 +1140,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             selectPreset({ kind: 'inherit' })
-            closeSections()
+            nav.reset()
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1178,7 +1168,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
               onPick={() => {
                 if (option.broken === undefined) {
                   selectPreset({ kind: 'preset', id: option.id })
-                  closeSections()
+                  nav.reset()
                 }
               }}
             />
@@ -1237,7 +1227,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             setCreatePick(null)
-            closeSections()
+            nav.reset()
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1286,7 +1276,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                   ...(createName.trim().length === 0 ? {} : { name: createName.trim() }),
                   ...(baseline?.from === undefined ? {} : { from: baseline.from }),
                 })
-                closeSections()
+                nav.reset()
               }}
             />
           </div>
@@ -1318,8 +1308,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             setWsPick('origin')
             setCreatePick(null)
             setDraftOpen(false)
-            if (createFor('origin', request.origin?.path) === undefined) closeSections()
-            else pushSection('workspace-form')
+            if (createFor('origin', request.origin?.path) === undefined) nav.reset()
+            else nav.push('workspace-form')
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1344,8 +1334,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                     setWsPick(w.id)
                     setCreatePick(null)
                     setDraftOpen(false)
-                    if (createFor(w.id, w.path) === undefined) closeSections()
-                    else pushSection('workspace-form')
+                    if (createFor(w.id, w.path) === undefined) nav.reset()
+                    else nav.push('workspace-form')
                   }
                 }}
               />
@@ -1386,7 +1376,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** The dialog can dismiss itself (outside press, Escape): a nested view only steps back, and only the root view cancels the handoff. */
   function handleDialogClose(): void {
     if (section !== null) {
-      backSection()
+      nav.pop()
       return
     }
     void cancel()
@@ -1428,7 +1418,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       title={sectionTitle}
       description={request.task}
       className="dshx:w-[min(560px,92vw)] dshx:max-h-[72vh]"
-      {...(section === null ? {} : { onBack: () => backSection(), backLabel: '返回' })}
+      {...(section === null ? {} : { onBack: () => nav.pop(), backLabel: '返回' })}
       {...(section === null && modeToggle !== undefined ? { headerActions: modeToggle } : {})}
       {...(footer === undefined ? {} : { footer })}
     >

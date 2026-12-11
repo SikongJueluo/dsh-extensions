@@ -1,4 +1,5 @@
 export { cn } from './lib/cn'
+export { useNavStack, type NavStack } from './lib/nav-stack'
 export { Root } from './components/root'
 export { Button, buttonVariants, type ButtonProps } from './components/button'
 export { Input, Textarea, type InputProps, type TextareaProps } from './components/input'
