@@ -36,7 +36,9 @@ async function quotaView(
             ? 'no signed-in ChatGPT token, or the usage fetch failed (see host logs)'
             : sourceId === 'bailian-token-plan'
               ? 'Bailian console session rejected — run `bl usage token-plan` to refresh it'
-              : 'quota fetch failed (see host logs)',
+              : sourceId === 'kimi-coding'
+                ? 'Kimi usage fetch failed — the key may not be a Kimi Code subscription key (see host logs)'
+                : 'quota fetch failed (see host logs)',
       }
     }),
   )

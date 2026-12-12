@@ -16,6 +16,7 @@ export { QuotaMonitor, parseQuotaBody, resolveMonitor, monitoredProviders } from
 export { OpenAiUsageSource, parseCodexUsage } from './sources/openai.js'
 export { MiniMaxSource, parseMiniMaxRemains, consumedFromRemaining } from './sources/minimax.js'
 export { OpenCodeGoSource, parseOpenCodeGoUsage } from './sources/opencode.js'
+export { KimiCodingSource, parseKimiUsage } from './sources/kimi.js'
 export {
   BailianTokenPlanSource,
   consoleConfigPath,
@@ -32,6 +33,7 @@ export {
   COMMAND_CODE_API_BASE,
 } from './sources/commandcode.js'
 export type { OpenCodeGoWindows, OpenCodeGoError } from './sources/opencode.js'
+export type { KimiCodingSourceOptions, KimiError, KimiWindows } from './sources/kimi.js'
 export type {
   BailianError,
   BailianGateway,

@@ -6,6 +6,7 @@ import {
   BailianTokenPlanSource,
   CommandCodeSource,
   Config,
+  KimiCodingSource,
   MiniMaxSource,
   OpenAiUsageSource,
   OpenCodeGoSource,
@@ -21,6 +22,7 @@ import {
   hasWindows,
   parseBailianUsage,
   parseCommandCodeCredits,
+  parseKimiUsage,
   parseMiniMaxRemains,
   parseOpenCodeGoUsage,
   parseQuotaBody,
@@ -490,6 +492,145 @@ const keyedSnapshot = await keyedSource.get('opencode-go')
 check(
   'opencode: providerKeys key is used',
   keyedSnapshot !== undefined && keyedCalls[0]?.auth === 'Bearer service-key',
+)
+
+const kimiLive = {
+  usage: {
+    limit: '100',
+    used: '34',
+    remaining: '66',
+    resetTime: '2026-12-16T07:10:37.474006Z',
+  },
+  limits: [
+    {
+      window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+      detail: {
+        limit: '100',
+        remaining: '100',
+        resetTime: '2026-12-12T17:10:37.474006Z',
+      },
+    },
+  ],
+  usages: {
+    limit_5h: { used_ratio: 0, reset_time: '2026-12-12T17:10:36Z' },
+    limit_7d: { used_ratio: 0.3375, reset_time: '2026-12-16T07:10:36Z' },
+  },
+}
+const kimi = parseKimiUsage(kimiLive)
+check(
+  'kimi: limit_5h maps to a 5h window with an epoch-ms reset',
+  kimi.fiveHour?.percent === 0 &&
+    kimi.fiveHour?.windowMinutes === 300 &&
+    kimi.fiveHour?.resetAt === Date.parse('2026-12-12T17:10:36Z'),
+)
+check(
+  'kimi: limit_7d maps to the weekly window',
+  kimi.weekly?.percent === 34 &&
+    kimi.weekly?.windowMinutes === 10080 &&
+    kimi.weekly?.resetAt === Date.parse('2026-12-16T07:10:36Z'),
+)
+check('kimi: a payload without a monthly key reports no monthly window', kimi.monthly === undefined)
+const kimiCounters = parseKimiUsage({ usage: kimiLive.usage, limits: kimiLive.limits })
+check(
+  'kimi: the counter shape is used when the ratio map is absent',
+  kimiCounters.fiveHour?.percent === 0 &&
+    kimiCounters.weekly?.percent === 34 &&
+    kimiCounters.weekly?.windowMinutes === 10080,
+)
+check(
+  'kimi: out-of-range used_ratio is an error, never 0%',
+  'error' in parseKimiUsage({ usages: { limit_5h: { used_ratio: 1.4 } } }),
+)
+check(
+  'kimi: an empty body carries no windows',
+  (() => {
+    const parsed = parseKimiUsage({})
+    return !('error' in parsed) && Object.keys(parsed).length === 0
+  })(),
+)
+check('kimi: a non-object body degrades to an error', 'error' in parseKimiUsage('nope'))
+check(
+  'kimi: bogus reset dropped, ratio kept',
+  (() => {
+    const parsed = parseKimiUsage({
+      usages: { limit_5h: { used_ratio: 0.2, reset_time: 'not-a-date' } },
+    })
+    return (
+      !('error' in parsed) &&
+      parsed.fiveHour?.percent === 20 &&
+      parsed.fiveHour?.resetAt === undefined
+    )
+  })(),
+)
+
+const kimiCalls = []
+const kimiFetch = async (url, init) => {
+  kimiCalls.push({ url: String(url), auth: init?.headers?.authorization })
+  return new Response(JSON.stringify(kimiLive), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+const kimiUnkeyed = new KimiCodingSource({
+  env: {},
+  fetchImpl: kimiFetch,
+  logger: { warn() {} },
+})
+check(
+  'kimi: no key → not ready, undefined, no fetch',
+  kimiUnkeyed.ready('kimi-coding') === false &&
+    (await kimiUnkeyed.get('kimi-coding')) === undefined &&
+    kimiCalls.length === 0,
+)
+const kimiSource = new KimiCodingSource({
+  env: { KIMI_API_KEY: 'sk-kimi-test' },
+  fetchImpl: kimiFetch,
+  logger: { warn() {} },
+})
+check(
+  'kimi: env key → ready, unknown route never',
+  kimiSource.ready('kimi-coding') === true && kimiSource.ready('kimi') === false,
+)
+const kimiSnapshot = await kimiSource.get('kimi-coding')
+check(
+  'kimi: 200 maps into a snapshot',
+  kimiSnapshot?.provider === 'kimi-coding' &&
+    kimiSnapshot?.source === 'kimi-coding:usages' &&
+    kimiSnapshot?.fiveHour?.percent === 0 &&
+    kimiSnapshot?.weekly?.percent === 34,
+)
+check(
+  'kimi: bearer key + coding/usages endpoint',
+  kimiCalls[0]?.auth === 'Bearer sk-kimi-test' &&
+    kimiCalls[0]?.url === 'https://api.kimi.com/coding/v1/usages',
+)
+const kimiForbidden = new KimiCodingSource({
+  env: { KIMI_API_KEY: 'sk-kimi-test' },
+  fetchImpl: async () => new Response('{"error":"forbidden"}', { status: 403 }),
+  logger: { warn() {} },
+})
+check(
+  'kimi: 403 (not a subscription key) resolves undefined',
+  (await kimiForbidden.get('kimi-coding')) === undefined,
+)
+const kimiKeyedCalls = []
+const kimiKeyed = new KimiCodingSource({
+  env: {},
+  getKey: (route) => (route === 'kimi-coding' ? 'service-key' : undefined),
+  fetchImpl: async (url, init) => {
+    kimiKeyedCalls.push({ url: String(url), auth: init?.headers?.authorization })
+    return new Response(JSON.stringify(kimiLive), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  },
+  logger: { warn() {} },
+})
+check('kimi: providerKeys makes a keyless env ready', kimiKeyed.ready('kimi-coding') === true)
+const kimiKeyedSnapshot = await kimiKeyed.get('kimi-coding')
+check(
+  'kimi: providerKeys key is used',
+  kimiKeyedSnapshot !== undefined && kimiKeyedCalls[0]?.auth === 'Bearer service-key',
 )
 
 const commandCodeCredits = {
@@ -1116,6 +1257,7 @@ check(
     unfiltered.includes('chatgpt') &&
     unfiltered.includes('minimax-cn') &&
     unfiltered.includes('opencode-go') &&
+    unfiltered.includes('kimi-coding') &&
     unfiltered.includes('command-code') &&
     unfiltered.includes('qwen-token-plan-cn') &&
     unfiltered.includes('qwen-token-plan-individual'),

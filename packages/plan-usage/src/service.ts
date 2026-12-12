@@ -13,6 +13,7 @@ import { BailianTokenPlanSource } from './sources/bailian.js'
 import type { BailianMonitorSettings } from './sources/bailian.js'
 import { CommandCodeSource } from './sources/commandcode.js'
 import type { CommandCodeMonitorSettings } from './sources/commandcode.js'
+import { KimiCodingSource } from './sources/kimi.js'
 import { MiniMaxSource } from './sources/minimax.js'
 import { OpenAiUsageSource } from './sources/openai.js'
 import { OpenCodeGoSource } from './sources/opencode.js'
@@ -101,6 +102,10 @@ export class PlanUsageService extends Service {
         logger: { warn: (m, ...a) => ctx.logger.warn(m, ...a) },
       }),
       new OpenCodeGoSource({
+        getKey,
+        logger: { warn: (m, ...a) => ctx.logger.warn(m, ...a) },
+      }),
+      new KimiCodingSource({
         getKey,
         logger: { warn: (m, ...a) => ctx.logger.warn(m, ...a) },
       }),
