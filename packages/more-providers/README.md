@@ -221,10 +221,12 @@ pi-ai 除按量计费的厂商目录外，还内置订阅套餐端点，`kind: b
 | `qwen-token-plan-cn` | `token-plan.cn-beijing.maas.aliyuncs.com` | 阿里云百炼 Token Plan 国内版 |
 | `qwen-token-plan` | `token-plan.ap-southeast-1.maas.aliyuncs.com` | 国际版 |
 | `qwen-token-plan-individual` | 同上 | 国际个人版子集（9 个模型） |
+| `kimi-coding` | `api.kimi.com/coding/v1` | Kimi For Coding 订阅（6 个模型，`sk-kimi-` key） |
 
-这三条只是换了端点与模型目录（Qwen / DeepSeek / GLM / Kimi / MiniMax 的订阅目录），计费在
-订阅里，模型 `cost` 报 0 属预期。key 要用 Token Plan 专属的 `sk-sp-` key，按量付费 key 打不通
-这个端点。配额进度条不在本包，见 [dsh-plan-usage](../plan-usage/)。
+这些 catalog 只是换了端点与模型目录（Qwen / DeepSeek / GLM / Kimi / MiniMax 的订阅目录），计费在
+订阅里，模型 `cost` 报 0 属预期。key 必须是对应订阅的专属 key：Token Plan 用 `sk-sp-`，Kimi
+Code 用 `sk-kimi-`；按量付费 key 打不通这些端点。配额进度条不在本包，见
+[dsh-plan-usage](../plan-usage/)。
 
 所有 provider 都接受 `enabled`（默认 `true`）与 `routeId`（默认 = YAML 键名，不能占用保留名
 `chatgpt`）。`enabled: false` 的 provider 仍会被完整校验、仍出现在设置页状态里（标「未启用」），

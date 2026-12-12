@@ -28,6 +28,11 @@ providers:
     displayName: 百炼 Token 套餐
     secretName: qwen-token-plan-cn-api-key
 
+  kimi-coding:
+    kind: builtin
+    displayName: Kimi For Coding
+    secretName: kimi-coding-api-key
+
   command-code:
     kind: command-code
     displayName: Command Code
