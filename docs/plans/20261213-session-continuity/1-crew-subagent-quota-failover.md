@@ -80,7 +80,7 @@ interface CrewFailover {
       - 子会话日志里存在一条 `turn/end` reason `error`，且其后一条请求的 header 是 `fake-b`，该 turn 判 `completed`。
       - 会话日志里 `subagent` 工具的 result 不是 error。
       - 该子会话没有 `llm/retry` 事件。
-    - 实测（实现完成后回填）：`pnpm check:quality` 步数与新增用例数；e2e 单次耗时。
+    - 实测（2026-12-13 回填，本机 dsh 0.2.2-rc.5）：`pnpm check:quality` 14 步全绿；新增用例 crew 13 例（该包合计 155 例）、auto-continue 11 例；e2e 单次耗时 2.5–2.6 s，远低于 `check-smoke` 的 180 s 上限，因此保留为门禁内 smoke，不需要降级为手动脚本。`dead-code` 步为让端到端 fixture 与 `dsh` CLI 如实入图，按批准新增 3 条 Fallow 入口建模，记在 quality-gates.md §4.6。
 - Default behaviour: 同时装上 crew 与 auto-continue 后立即生效，无需配置；子 agent 撞配额且同路由还有可用候选时自动换道并续跑，界面上该子会话会看到一条失败、一条续跑。crew 未安装或未启用时，auto-continue 行为与今天完全一致（等待 reset 后 retry）。候选表全部不可用时回到等待，不会擅自跨路由选模型。子 agent 中断、插件就绪等待尚不存在，相关竞态仍按今天的表现。
 - Manual: 无。这一圈全部可自动断言；界面上那一条失败 turn 是接受的行为，不需要人工确认。
 
