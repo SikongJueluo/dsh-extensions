@@ -22,6 +22,22 @@ const USERINFO = /\/\/[^/@\s]*@/gu
 
 class AcceptanceError extends Error {}
 
+export function parseEndpoint(endpoint) {
+  let url
+  try {
+    url = new URL(endpoint)
+  } catch {
+    throw new AcceptanceError('the endpoint must be an absolute http(s) URL')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new AcceptanceError('the endpoint must be an absolute http(s) URL')
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new AcceptanceError('the endpoint must not carry credentials')
+  }
+  return endpoint
+}
+
 export function parseArgs(argv) {
   const options = {
     endpoint: DEFAULT_ENDPOINT,
@@ -32,16 +48,25 @@ export function parseArgs(argv) {
   }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
-    if (arg === '--skip-llm') options.skipLlm = true
-    else if (arg === '--skip-composition') options.skipComposition = true
-    else if (arg === '--endpoint') options.endpoint = argv[(index += 1)]
-    else if (arg === '--declaration') options.declaration = argv[(index += 1)]
-    else if (arg === '--launcher') options.launcher = argv[(index += 1)]
-    else throw new AcceptanceError(`unknown argument: ${String(arg)}`)
+    const at = arg.startsWith('--') ? arg.indexOf('=') : -1
+    const name = at === -1 ? arg : arg.slice(0, at)
+    const inline = at === -1 ? undefined : arg.slice(at + 1)
+    const value = () => {
+      const found = inline ?? argv[(index += 1)]
+      if (found === undefined) throw new AcceptanceError(`${name} requires a value`)
+      return found
+    }
+    if (name === '--skip-llm' && inline === undefined) options.skipLlm = true
+    else if (name === '--skip-composition' && inline === undefined) options.skipComposition = true
+    else if (name === '--endpoint') options.endpoint = value()
+    else if (name === '--declaration') options.declaration = value()
+    else if (name === '--launcher') options.launcher = value()
+    else
+      throw new AcceptanceError(
+        'unknown argument (supported: --endpoint, --declaration, --launcher, --skip-llm, --skip-composition)',
+      )
   }
-  if (USERINFO.test(options.endpoint)) {
-    throw new AcceptanceError('the endpoint must not carry credentials')
-  }
+  parseEndpoint(options.endpoint)
   return options
 }
 
