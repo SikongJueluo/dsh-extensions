@@ -96,6 +96,18 @@ async function post(endpoint, job, body, timeoutMs = 30_000) {
   return JSON.parse(await response.text())
 }
 
+async function waitForRecall(endpoint, token, deadlineMs = 30_000) {
+  const until = Date.now() + deadlineMs
+  let response = await post(endpoint, 'search', { query: token, limit: 3 })
+  while (!String(response.answer).includes(token) && Date.now() < until) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1000)
+    })
+    response = await post(endpoint, 'search', { query: token, limit: 3 })
+  }
+  return response
+}
+
 async function removeProbe(endpoint, path) {
   const deleted = await post(endpoint, 'delete', { path }).catch(() => undefined)
   return deleted?.success === true
@@ -234,10 +246,8 @@ async function main() {
     })
     check(written.success === true, `write stored ${path}`)
 
-    console.log('[3/6] index and recall it')
-    const reindexed = await post(options.endpoint, 'reindex', {}, 120_000)
-    check(reindexed.success === true, 'reindex rebuilt the store')
-    const search = await post(options.endpoint, 'search', { query: token, limit: 3 })
+    console.log('[3/6] wait for the watcher to index it')
+    const search = await waitForRecall(options.endpoint, token)
     check(search.success === true, 'search reports success')
     check(String(search.answer).includes(token), 'search returns the seeded token')
 
