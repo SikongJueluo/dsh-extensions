@@ -1,0 +1,51 @@
+# dsh-reme
+
+DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe 服务检索一次工作区记忆，把命中的 Markdown 片段作为一条**非 `user` 源**的合成消息注入本轮 step。一条 Cordis 插件行（`id: reme`）。
+
+记忆本体不在这个包里，而是在 ReMe 工作区（默认 `~/.reme`）的 Markdown 文件里：可以人工编辑、`grep`、`git diff`，插件只负责读和注入。
+
+## 依赖与默认值
+
+- 需要 ReMe 服务在 `endpoint` 上提供 `POST /search`；本仓库的部署用 nix 包 + `systemd --user` 单元常驻 `127.0.0.1:2333`，工作区 `~/.reme`。
+- 检索不需要任何 LLM key；服务没起来时插件静默降级（见下）。
+- 换机器只改 `endpoint`：
+
+```yaml
+- insert:
+    - id: reme
+      name: dsh-reme
+      config:
+        endpoint: http://192.168.1.10:2333
+```
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `endpoint` | `http://127.0.0.1:2333` | 服务基地址；跨机器时只改这一项 |
+| `enabled` | `true` | 关闭后完全不注册 pre-step 监听 |
+| `limit` | `5` | 每次向服务要几条命中 |
+| `minScore` | `0` | 低于该分数的命中丢弃 |
+| `timeoutMs` | `1500` | 单次召回硬上限，超时按「无记忆」处理 |
+| `maxHits` | `8` | 单轮最多注入几条 |
+| `maxItemChars` | `640` | 单条命中最多保留多少字符 |
+| `maxTotalChars` | `4000` | 整块注入的上限 |
+| `minPromptChars` | `7` | 用户消息短于此不检索（按码点计；避免「继续」「ok」这类短句触发噪声召回） |
+
+## 行为
+
+1. `agent/pre-step` 瀑布里先 `await next()` 取得本轮 step 的默认 decision；只处理 `kind === 'enter'`，并且沿用宿主的空 decision 规则（首步为空或被上游清空的 step 不注入，避免把「不发请求」重新变成一次模型调用）。
+2. 只取 `source.kind === 'user'` 的消息文本：合成通知、以及本插件早前注入的 `reme-memory` 消息都不算用户发言。文本短于 `minPromptChars`（按 Unicode 码点计）直接放行。
+3. `POST /search {query, limit, min_score}`，整轮 1.5 s 上限；失败/超时/空命中都放行。
+4. 命中按 `path:start_line-end_line` 去重、按预算截断（按码点切，不切断 emoji），拼成一块带出处的文本；放不下的命中跳过，后面的短命中仍可入选。
+5. 以 `source.kind = "reme-memory"`、`source.form = "recall"` 的合成消息追加到 decision 末尾。
+
+注入消息的 source 不是 `user`，所以它既不会被当成真实用户发言，将来接写回时也能按 `kind` 过滤掉，避免把注入内容 再记成记忆。
+
+## 降级
+
+服务不可达、超时、返回 `success:false`、载荷不合法（`results` 缺失或每条都缺正文/路径/行号）、命中为空，都只写一行 debug 日志并放行本轮 step；用户不会看到任何报错，DSH 行为与没有该插件时一致。
+
+## 部署侧默认值
+
+本仓库的 nix 部署（`~/.config/nixos/home/ai/reme.nix`）把服务日志全关、并清空 `dream_cron` 与 `resource_watch_loop` 的 steps：上游在 INFO 级会记录完整检索 query（即用户原话），而这两个 job 是默认开启的自动写回。`index_update_loop` 保留，负责把新写入的 Markdown 建成索引。
+
+`no_proxy` 里带方括号的 `[::1]` 会让 httpx 客户端直接崩（`InvalidURL: Invalid port: ':1]'`），部署 ReMe 服务时把 `NO_PROXY` 写成 `localhost,127.0.0.1,::1`。

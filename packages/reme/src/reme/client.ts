@@ -1,0 +1,152 @@
+/** @module reme/client */
+
+/** One recalled memory chunk with its workspace-relative path and line span. */
+export interface ReMeHit {
+  readonly text: string
+  readonly path: string
+  readonly startLine: number
+  readonly endLine: number
+  readonly score: number
+}
+
+/** One search result: the service's rendered answer plus the structured hits. */
+export interface ReMeSearch {
+  readonly answer: string
+  readonly hits: readonly ReMeHit[]
+}
+
+/** Outcome of one service call; transport failures are returned, never thrown. */
+export type ReMeOutcome<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: string }
+
+/** Per-call cancellation and latency budget. */
+export interface ReMeCallOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs: number
+}
+
+/** The subset of the `POST /{job}` envelope this client reads. */
+interface Envelope {
+  readonly answer: string
+  readonly metadata: unknown
+}
+
+const USERINFO = /\/\/[^/@\s]*@/gu
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readString(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function readLine(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined
+}
+
+function sanitize(text: string): string {
+  return text.replaceAll(USERINFO, '//')
+}
+
+function describe(error: unknown): string {
+  return sanitize(error instanceof Error ? error.message : String(error))
+}
+
+async function errorDetail(response: Response): Promise<string> {
+  const raw: unknown = await response.json().catch(() => undefined)
+  const detail = isRecord(raw) ? readString(raw.error) : ''
+  return detail === '' ? `HTTP ${String(response.status)}` : sanitize(detail)
+}
+
+function readHit(entry: unknown): ReMeHit | undefined {
+  if (!isRecord(entry)) return undefined
+  const text = readString(entry.text).trim()
+  const path = readString(entry.path).trim()
+  const startLine = readLine(entry.start_line)
+  const endLine = readLine(entry.end_line)
+  if (text === '' || path === '' || startLine === undefined || endLine === undefined)
+    return undefined
+  if (endLine < startLine) return undefined
+  const scores = isRecord(entry.scores) ? entry.scores : {}
+  const score = typeof scores.score === 'number' && Number.isFinite(scores.score) ? scores.score : 0
+  return { text, path, startLine, endLine, score }
+}
+
+function readHits(metadata: unknown): readonly ReMeHit[] | undefined {
+  if (!isRecord(metadata) || !Array.isArray(metadata.results)) return undefined
+  const hits: ReMeHit[] = []
+  for (const entry of metadata.results) {
+    const hit = readHit(entry)
+    if (hit !== undefined) hits.push(hit)
+  }
+  if (metadata.results.length > 0 && hits.length === 0) return undefined
+  return hits
+}
+
+/** Thin HTTP client for one ReMe service, shaped after its official DSH adapter. */
+export class ReMeClient {
+  readonly #endpoint: string
+
+  /** @param endpoint - service base URL such as `http://127.0.0.1:2333`. */
+  constructor(endpoint: string) {
+    this.#endpoint = endpoint.replace(/\/+$/u, '')
+  }
+
+  /** @param options - cancellation and per-call budget. */
+  async healthCheck(options: ReMeCallOptions): Promise<ReMeOutcome<string>> {
+    const outcome = await this.#call('health_check', {}, options)
+    return outcome.ok ? { ok: true, value: outcome.value.answer } : outcome
+  }
+
+  /**
+   * Hybrid keyword/vector recall over the workspace.
+   * @param limit - maximum hits the service may return.
+   * @param minScore - drop hits the service scored below this value.
+   * @param options - cancellation and per-call budget.
+   */
+  async search(
+    query: string,
+    limit: number,
+    minScore: number,
+    options: ReMeCallOptions,
+  ): Promise<ReMeOutcome<ReMeSearch>> {
+    const outcome = await this.#call('search', { query, limit, min_score: minScore }, options)
+    if (!outcome.ok) return outcome
+    const hits = readHits(outcome.value.metadata)
+    if (hits === undefined) return { ok: false, error: 'malformed search payload' }
+    return { ok: true, value: { answer: outcome.value.answer, hits } }
+  }
+
+  async #call(
+    job: string,
+    payload: Record<string, unknown>,
+    options: ReMeCallOptions,
+  ): Promise<ReMeOutcome<Envelope>> {
+    const timeout = AbortSignal.timeout(options.timeoutMs)
+    const signal =
+      options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    try {
+      const response = await fetch(`${this.#endpoint}/${job}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      })
+      if (!response.ok) return { ok: false, error: await errorDetail(response) }
+      const raw: unknown = await response.json().catch(() => undefined)
+      if (!isRecord(raw)) return { ok: false, error: 'invalid JSON response' }
+      if (raw.success === false) {
+        const detail = readString(raw.error)
+        return {
+          ok: false,
+          error: detail === '' ? 'service refused the request' : sanitize(detail),
+        }
+      }
+      return { ok: true, value: { answer: readString(raw.answer), metadata: raw.metadata } }
+    } catch (error) {
+      return { ok: false, error: describe(error) }
+    }
+  }
+}

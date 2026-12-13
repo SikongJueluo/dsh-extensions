@@ -15,6 +15,7 @@ const STEPS = [
   { name: 'format', script: 'format:check', why: 'layout drift, no build needed' },
   { name: 'comments', script: 'check:comments', why: 'source comment placement and budgets' },
   { name: 'comment-tests', script: 'test:comments', why: 'comment parser and policy regressions' },
+  { name: 'script-tests', script: 'test:scripts', why: 'acceptance script guards' },
   { name: 'lint', script: 'lint', why: 'single-file rules + typed rules' },
   {
     name: 'suppressions',

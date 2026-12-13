@@ -1,0 +1,167 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ReMeClient } from '../src/reme/client.js'
+
+interface Call {
+  readonly url: string
+  readonly body: unknown
+  readonly signal: AbortSignal | null
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+function stubFetch(reply: (call: Call) => Promise<Response>): Call[] {
+  const calls: Call[] = []
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const call: Call = {
+      url: input,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      signal: init?.signal ?? null,
+    }
+    calls.push(call)
+    return reply(call)
+  })
+  return calls
+}
+
+function options(timeoutMs = 500): { timeoutMs: number } {
+  return { timeoutMs }
+}
+
+function searchBody(results: unknown): unknown {
+  return { success: true, answer: 'rendered', metadata: { results } }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('ReMeClient.search', () => {
+  it('posts the job and maps structured hits', async () => {
+    const calls = stubFetch(async () =>
+      jsonResponse(
+        searchBody([
+          {
+            text: 'body text',
+            path: 'digest/wiki/note.md',
+            start_line: 5,
+            end_line: 7,
+            scores: { keyword: 0.9, score: 0.87 },
+          },
+        ]),
+      ),
+    )
+    const outcome = await new ReMeClient('http://127.0.0.1:2333/').search(
+      'query',
+      3,
+      0.25,
+      options(),
+    )
+    expect(outcome).toEqual({
+      ok: true,
+      value: {
+        answer: 'rendered',
+        hits: [
+          { text: 'body text', path: 'digest/wiki/note.md', startLine: 5, endLine: 7, score: 0.87 },
+        ],
+      },
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.url).toBe('http://127.0.0.1:2333/search')
+    expect(calls[0]?.body).toEqual({ query: 'query', limit: 3, min_score: 0.25 })
+  })
+
+  it('accepts a genuinely empty result set', async () => {
+    stubFetch(async () => jsonResponse(searchBody([])))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: true, value: { answer: 'rendered', hits: [] } })
+  })
+
+  it('keeps valid hits and drops broken ones', async () => {
+    stubFetch(async () =>
+      jsonResponse(
+        searchBody([
+          { text: 'good', path: 'a.md', start_line: 1, end_line: 2, scores: { score: 0.4 } },
+          { text: '', path: 'b.md', start_line: 1, end_line: 2 },
+          { text: 'no lines', path: 'c.md' },
+          'nope',
+        ]),
+      ),
+    )
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome.ok ? outcome.value.hits.map((hit) => hit.path) : []).toEqual(['a.md'])
+  })
+
+  it('rejects line numbers that are not 1-based or not ordered', async () => {
+    stubFetch(async () =>
+      jsonResponse(
+        searchBody([
+          { text: 'zero', path: 'a.md', start_line: 0, end_line: 3 },
+          { text: 'negative', path: 'b.md', start_line: -1, end_line: 3 },
+          { text: 'float', path: 'c.md', start_line: 1.5, end_line: 3 },
+          { text: 'reversed', path: 'd.md', start_line: 4, end_line: 2 },
+          { text: 'blank path', path: '   ', start_line: 1, end_line: 2 },
+        ]),
+      ),
+    )
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+  })
+
+  it('reports a payload where every hit is broken', async () => {
+    stubFetch(async () => jsonResponse(searchBody([{ text: 'x', path: 'a.md' }, 'nope'])))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+  })
+
+  it('reports a payload without the results array', async () => {
+    stubFetch(async () => jsonResponse({ success: true, answer: 'rendered', metadata: {} }))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+  })
+
+  it('reports a refused envelope', async () => {
+    stubFetch(async () => jsonResponse({ success: false, error: 'workspace missing' }))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: false, error: 'workspace missing' })
+  })
+
+  it('reports a transport status when the body is not JSON', async () => {
+    stubFetch(async () => new Response('bad gateway', { status: 502 }))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome).toEqual({ ok: false, error: 'HTTP 502' })
+  })
+
+  it('strips credentials out of error text', async () => {
+    stubFetch(async () =>
+      jsonResponse({ success: false, error: 'connect http://user:secret@host:2333' }),
+    )
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    expect(outcome.ok ? '' : outcome.error).not.toContain('secret')
+  })
+
+  it('gives up at the latency budget', async () => {
+    stubFetch(
+      (call) =>
+        new Promise<Response>((_resolve, reject) => {
+          call.signal?.addEventListener('abort', () => {
+            reject(new Error('aborted by timeout'))
+          })
+        }),
+    )
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options(20))
+    expect(outcome).toEqual({ ok: false, error: 'aborted by timeout' })
+  })
+})
+
+describe('ReMeClient.healthCheck', () => {
+  it('returns the service answer', async () => {
+    stubFetch(async () => jsonResponse({ success: true, answer: 'healthy' }))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').healthCheck(options())
+    expect(outcome).toEqual({ ok: true, value: 'healthy' })
+  })
+})

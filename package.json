@@ -26,11 +26,13 @@
     "check:comments": "node scripts/check-comments.mjs",
     "check:patch-config": "node scripts/check-patch-config.mjs",
     "test:comments": "node --test scripts/check-comments.test.mjs",
+    "test:scripts": "node --test scripts/reme-accept.test.mjs",
     "check": "pnpm run typecheck && pnpm run build && pnpm run check:client",
     "storybook": "storybook dev -p 6006",
     "build:storybook": "storybook build",
     "clean": "pnpm -r run clean",
     "check:pack": "node scripts/check-pack.mjs",
+    "accept:reme": "node scripts/reme-accept.mjs",
     "session-log": "node scripts/session-log.mjs",
     "shot": "node scripts/story-shot.mjs"
   },
