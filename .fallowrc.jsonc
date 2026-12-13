@@ -1,13 +1,15 @@
 {
   "$schema": "./node_modules/fallow/schema.json",
   "ignorePatterns": ["repo/**"],
-  "ignoreBinaries": ["jj"],
+  "ignoreBinaries": ["jj", "dsh"],
 
   "supportEntry": [
     "packages/*/smoke.mjs",
     "packages/*/scripts/smoke-*.mjs",
     "packages/*/live-check.mjs",
   ],
+
+  "dynamicallyLoaded": ["packages/*/test/fixtures/*.mjs"],
   "usedClassMembers": [
     { "extends": "Service", "members": ["*"] },
     { "extends": "SandboxPolicyService", "members": ["*"] },

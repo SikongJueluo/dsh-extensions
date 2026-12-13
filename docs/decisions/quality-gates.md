@@ -28,7 +28,7 @@ oxfmt 0.78.0           fallow 3.43.1
 - 四个工具都在根 `devDependencies` 经 `catalog:` 精确钉版（无 `^`/`latest`）。升级是独立提交，须按第 8 节审查新增规则。
 - 开发与完整 CI 用 **Node 24 LTS**（根 `package.json` `engines.node >= 24`），pnpm 12.3.4。Node 24 以外的 Node 20 只用于**产物兼容性验证**，不跑开发工具。
 - 本机 Node 24.21.0 已实测：oxlint/oxfmt/fallow 三个原生二进制在 NixOS 上都能启动，`fallow --version` 自检签名通过；未新增系统依赖。
-- 自动检查需要的外部程序：`jj`、`git`、`fish`、`mkfifo`、`tar`、`python3`（Python 注释与文档字符串的语法分析）。Fallow 把 `jj` 记为外部提供（`.fallowrc.jsonc` 的 `ignoreBinaries`），其余是常规 POSIX/工具链。
+- 自动检查需要的外部程序：`jj`、`dsh`、`git`、`fish`、`mkfifo`、`tar`、`python3`（Python 注释与文档字符串的语法分析）。Fallow 把 `jj` 与 `dsh` 记为外部提供（`.fallowrc.jsonc` 的 `ignoreBinaries`）：两者都由 Nix 装进 PATH、不在 `node_modules` 里，其中 `dsh` 是 auto-continue 的配额换道端到端 smoke 真实 boot 的宿主 CLI。其余是常规 POSIX/工具链。
 - 网络由 mihomo 管理，本次未改任何网络配置。
 
 ## 3. Oxlint
@@ -278,7 +278,9 @@ TS/TSX 没有一个落空。分布（`OXC_LOG=debug` 的分配日志）：
 
 ### 4.3 扫描结果（`fallow dead-code`）
 
-**3 条 error 级、35 条 warn 级。** error 级构成：
+2026-12-13 实测（`pnpm fallow`，退出码 0）：**0 条 error 级、36 条 warn 级**（29 条 unused dev/optional dependencies、7 条 duplicate export aliases），另有 3 条已批准的内联抑制。下列 2026-11 的历史计数保留作接入记录。
+
+**接入时：3 条 error 级、35 条 warn 级。** error 级构成：
 
 | 类别 | 数量 | 性质 |
 | --- | --- | --- |
@@ -309,6 +311,16 @@ warn 级：`duplicate-export-aliases` 5（`export class X` + `export default X` 
 `fallow-type-aware`（3.43.1）试装过并卸载：`unused-class-members` 38→36（仅 2 条），
 同时把 17 处“导出的签名引用了宿主包导入的类型”（`Context`、`ShellExecSpec` 等）误报为
 `private-type-leaks`。收益不抵多一个原生依赖，最终未加入。
+
+### 4.6 运行时加载的入口建模（2026-12-13）
+
+三个入口不进静态图，按 Fallow 自己的字段如实声明，不靠内联抑制：
+
+- `dynamicallyLoaded: ["packages/*/test/fixtures/*.mjs"]`：端到端 smoke 的假 provider 插件由 patch 文件按绝对路径在运行时加载，静态图看不到消费者；它的 `name`/`inject`/`apply` 是 Cordis 插件契约，不是死导出。
+- 根 `scripts/` 下手工验收脚本不需要新增条目：它们由根 `package.json` 的 `scripts` 引用，Fallow 已按 package.json 入口识别（如 `accept:reme` → `scripts/reme-accept.mjs`）。
+- `ignoreBinaries` 增加 `dsh`：见第 2 节。
+
+验证：`pnpm fallow` 退出码 0，报告只剩 warn 级（见 4.3 的最新计数）。
 
 ## 5. Oxfmt
 
