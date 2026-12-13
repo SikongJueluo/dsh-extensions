@@ -6,6 +6,7 @@ import Schema from '@deepseek-ai/schemastery'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { buildIngestPayload, isRootAgent, TurnBuffer, type IngestPayload } from './ingest.js'
 import { ReMeClient } from './reme/client.js'
 import {
   buildRecallMessage,
@@ -30,6 +31,25 @@ export {
   type RecallBlock,
   type RecallLimits,
 } from './recall.js'
+export {
+  buildIngestPayload,
+  isRootAgent,
+  TurnBuffer,
+  type IngestLimits,
+  type IngestMessage,
+  type IngestPayload,
+  type TurnEvent,
+} from './ingest.js'
+
+/** Turn-delivery settings with every field resolved; the payload shape they feed is a forward contract with the ReMe side. */
+export interface IngestConfig {
+  readonly enabled: boolean
+  readonly path: string
+  readonly timeoutMs: number
+  readonly rootOnly: boolean
+  readonly maxItemChars: number
+  readonly maxTotalChars: number
+}
 
 /** Plugin-row configuration; `endpoint` is the only value a second machine changes. */
 export interface Config {
@@ -42,6 +62,34 @@ export interface Config {
   readonly maxItemChars: number
   readonly maxTotalChars: number
   readonly minPromptChars: number
+  readonly ingest?: Partial<IngestConfig>
+}
+
+const INGEST_DEFAULTS: IngestConfig = {
+  enabled: true,
+  path: '/ingest_turn',
+  timeoutMs: 1000,
+  rootOnly: true,
+  maxItemChars: 8000,
+  maxTotalChars: 32_000,
+}
+
+/**
+ * Resolve the ingest row one field at a time.
+ * schemastery does not fill defaults inside a present nested object, so a row
+ * that only overrides `path` would otherwise leave `enabled` undefined.
+ * @param given - the raw `ingest` mapping from the composition row.
+ */
+export function resolveIngest(given: Partial<IngestConfig> | undefined): IngestConfig {
+  if (given === undefined) return INGEST_DEFAULTS
+  return {
+    enabled: given.enabled ?? INGEST_DEFAULTS.enabled,
+    path: given.path ?? INGEST_DEFAULTS.path,
+    timeoutMs: given.timeoutMs ?? INGEST_DEFAULTS.timeoutMs,
+    rootOnly: given.rootOnly ?? INGEST_DEFAULTS.rootOnly,
+    maxItemChars: given.maxItemChars ?? INGEST_DEFAULTS.maxItemChars,
+    maxTotalChars: given.maxTotalChars ?? INGEST_DEFAULTS.maxTotalChars,
+  }
 }
 
 export const Config = Schema.object({
@@ -66,11 +114,32 @@ export const Config = Schema.object({
     .min(1)
     .default(7)
     .description('Skip recall for shorter user messages.'),
+  ingest: Schema.object({
+    enabled: Schema.boolean()
+      .default(true)
+      .description('Deliver each finished turn to the ReMe side.'),
+    path: Schema.string().default('/ingest_turn').description('Job path appended to `endpoint`.'),
+    timeoutMs: Schema.natural()
+      .min(50)
+      .max(30_000)
+      .default(1000)
+      .description('Per-delivery latency budget.'),
+    rootOnly: Schema.boolean().default(true).description('Deliver root-agent turns only.'),
+    maxItemChars: Schema.natural()
+      .min(256)
+      .default(8000)
+      .description('Characters kept per message.'),
+    maxTotalChars: Schema.natural()
+      .min(512)
+      .default(32_000)
+      .description('Characters kept for the whole payload.'),
+  }),
 })
 
-/** The subset of the client one recall needs. */
+/** The subset of the client the plugin calls. */
 export interface RecallClient {
   search: ReMeClient['search']
+  dispatch: ReMeClient['dispatch']
 }
 
 /** Everything one step's recall decision reads. */
@@ -145,6 +214,44 @@ export function apply(ctx: Context, config: Config, deps: ApplyDeps = {}): void 
   if (!config.enabled) return
   const logger = ctx.logger
   const client = deps.client ?? new ReMeClient(config.endpoint)
+  const ingest = resolveIngest(config.ingest)
+
+  const deliver = async (payload: IngestPayload): Promise<void> => {
+    const outcome = await client.dispatch(ingest.path, payload, { timeoutMs: ingest.timeoutMs })
+    if (!outcome.ok) logger.debug('dsh-reme: ingest failed: %s', outcome.error)
+  }
+
+  if (ingest.enabled) {
+    const buffers = new WeakMap<object, TurnBuffer>()
+    const bufferOf = (session: object): TurnBuffer => {
+      const existing = buffers.get(session)
+      if (existing !== undefined) return existing
+      const created = new TurnBuffer()
+      buffers.set(session, created)
+      return created
+    }
+
+    ctx.on('session/event', (session, event) => {
+      bufferOf(session).observe(event)
+    })
+
+    ctx.on('agent/turn-stopping', ({ agent, turn }) => {
+      if (ingest.rootOnly && !isRootAgent(ctx.get('subagents'), agent)) return
+      const session = agent.session
+      if (session === undefined) return
+      const payload = buildIngestPayload({
+        messages: bufferOf(session).take(turn),
+        turn,
+        sessionId: session.id,
+        cwd: session.header.cwd,
+        limits: { maxItemChars: ingest.maxItemChars, maxTotalChars: ingest.maxTotalChars },
+      })
+      if (payload === undefined) return
+      deliver(payload).catch((error: unknown) => {
+        logger.debug('dsh-reme: ingest failed: %s', String(error))
+      })
+    })
+  }
 
   ctx.on('agent/pre-step', async ({ messages, step, signal }, next) => {
     const decision = await next()

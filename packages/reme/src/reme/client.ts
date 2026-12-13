@@ -119,6 +119,35 @@ export class ReMeClient {
     return { ok: true, value: { answer: outcome.value.answer, hits } }
   }
 
+  /**
+   * POST one job payload and read only the transport status.
+   * @param path - job path such as `/ingest_turn`.
+   * @param body - JSON body to send as-is.
+   * @param options - cancellation and per-call budget.
+   */
+  async dispatch(
+    path: string,
+    body: unknown,
+    options: ReMeCallOptions,
+  ): Promise<ReMeOutcome<void>> {
+    const timeout = AbortSignal.timeout(options.timeoutMs)
+    const signal =
+      options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    const suffix = path.startsWith('/') ? path : `/${path}`
+    try {
+      const response = await fetch(`${this.#endpoint}${suffix}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      })
+      if (!response.ok) return { ok: false, error: `HTTP ${String(response.status)}` }
+      return { ok: true, value: undefined }
+    } catch (error) {
+      return { ok: false, error: describe(error) }
+    }
+  }
+
   async #call(
     job: string,
     payload: Record<string, unknown>,

@@ -3,12 +3,13 @@
 
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
+import { runHeadless, testHome } from './lib/reme-harness.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 const ENTRY = join(ROOT, 'packages/reme/lib/index.js')
@@ -16,7 +17,6 @@ const DEFAULT_ENDPOINT = 'http://127.0.0.1:2333'
 const DEAD_ENDPOINT = 'http://127.0.0.1:1'
 const DSH_WEB_UNIT = join(homedir(), '.config/systemd/user/dsh-web.service')
 const PROMPT = '你的长期记忆里有一个验收探针文件，里面的 verification token 是什么？只回答 token。'
-const SECRETS = `/run/user/${String(process.getuid?.() ?? 0)}/dsh-secrets/env`
 const LLM_TIMEOUT_MS = 300_000
 const USERINFO = /\/\/[^/@\s]*@/gu
 
@@ -99,51 +99,6 @@ async function post(endpoint, job, body, timeoutMs = 30_000) {
 async function removeProbe(endpoint, path) {
   const deleted = await post(endpoint, 'delete', { path }).catch(() => undefined)
   return deleted?.success === true
-}
-
-async function secretsEnv() {
-  const env = { ...process.env }
-  if (!existsSync(SECRETS)) return env
-  const lines = await readFile(SECRETS, 'utf8')
-  for (const line of lines.split('\n')) {
-    const at = line.indexOf('=')
-    if (at > 0) env[line.slice(0, at)] = line.slice(at + 1)
-  }
-  return env
-}
-
-async function testHome() {
-  const home = await mkdtemp(join(tmpdir(), 'reme-accept-'))
-  const shipped = join(homedir(), '.dsh', 'more-providers.yaml')
-  if (existsSync(shipped)) await copyFile(shipped, join(home, 'more-providers.yaml'))
-  return home
-}
-
-async function headless({ home, patch, prompt }) {
-  const proxyBypass = 'localhost,127.0.0.1,::1'
-  const env = {
-    ...(await secretsEnv()),
-    DSH_HOME: home,
-    no_proxy: proxyBypass,
-    NO_PROXY: proxyBypass,
-  }
-  const child = spawn('dsh', ['headless', '--patch', patch, prompt], {
-    env,
-    cwd: ROOT,
-    timeout: LLM_TIMEOUT_MS,
-  })
-  let stdout = ''
-  let stderr = ''
-  child.stdout.on('data', (chunk) => {
-    stdout += String(chunk)
-  })
-  child.stderr.on('data', (chunk) => {
-    stderr += String(chunk)
-  })
-  const code = await new Promise((resolve) => {
-    child.on('close', resolve)
-  })
-  return { code, stdout, stderr }
 }
 
 async function sessionFiles(home) {
@@ -290,7 +245,12 @@ async function main() {
       console.log('[4/6] headless recall (token never appears in the prompt)')
       const patched = await writePatch(home, options.endpoint)
       const before = await sessionFiles(home)
-      const recalled = await headless({ home, patch: patched, prompt: PROMPT })
+      const recalled = await runHeadless({
+        home,
+        patch: patched,
+        prompt: PROMPT,
+        timeoutMs: LLM_TIMEOUT_MS,
+      })
       check(recalled.code === 0, 'headless run exits cleanly with the plugin loaded')
       check(recalled.stdout.includes(token), 'the printed answer carries the token read from ReMe')
       const events = await newRecallEvents(home, before)
@@ -302,7 +262,12 @@ async function main() {
       console.log('[5/6] headless degradation with an unreachable endpoint')
       const dead = await writePatch(home, DEAD_ENDPOINT)
       const beforeDegraded = await sessionFiles(home)
-      const degraded = await headless({ home, patch: dead, prompt: PROMPT })
+      const degraded = await runHeadless({
+        home,
+        patch: dead,
+        prompt: PROMPT,
+        timeoutMs: LLM_TIMEOUT_MS,
+      })
       check(degraded.code === 0, 'headless run still exits cleanly when ReMe is unreachable')
       const degradedEvents = await newRecallEvents(home, beforeDegraded)
       check(degradedEvents.length === 0, 'the unreachable service injected nothing')

@@ -5,6 +5,7 @@ interface Call {
   readonly url: string
   readonly body: unknown
   readonly signal: AbortSignal | null
+  readonly headers: Record<string, string>
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -17,10 +18,15 @@ function jsonResponse(payload: unknown, status = 200): Response {
 function stubFetch(reply: (call: Call) => Promise<Response>): Call[] {
   const calls: Call[] = []
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    const headers: Record<string, string> = {}
+    for (const [key, value] of Object.entries(init?.headers ?? {})) {
+      if (typeof value === 'string') headers[key.toLowerCase()] = value
+    }
     const call: Call = {
       url: input,
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
       signal: init?.signal ?? null,
+      headers,
     }
     calls.push(call)
     return reply(call)
@@ -155,6 +161,51 @@ describe('ReMeClient.search', () => {
     )
     const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options(20))
     expect(outcome).toEqual({ ok: false, error: 'aborted by timeout' })
+  })
+})
+
+describe('ReMeClient.dispatch', () => {
+  it('posts the payload to the job path and stops at the transport status', async () => {
+    const calls = stubFetch(async () => jsonResponse({ accepted: true }))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333/').dispatch(
+      '/ingest_turn',
+      { v: 1 },
+      options(),
+    )
+    expect(outcome).toEqual({ ok: true, value: undefined })
+    expect(calls[0]?.url).toBe('http://127.0.0.1:2333/ingest_turn')
+    expect(calls[0]?.body).toEqual({ v: 1 })
+    expect(calls[0]?.headers['content-type']).toBe('application/json')
+  })
+
+  it('reports a missing job without throwing', async () => {
+    stubFetch(async () => jsonResponse({ detail: 'Not Found' }, 404))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').dispatch(
+      '/ingest_turn',
+      {},
+      options(),
+    )
+    expect(outcome).toEqual({ ok: false, error: 'HTTP 404' })
+  })
+
+  it('never repeats a server error body that may hold conversation text', async () => {
+    stubFetch(async () => jsonResponse({ error: '私密对话样本' }, 500))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').dispatch(
+      '/ingest_turn',
+      {},
+      options(),
+    )
+    expect(outcome).toEqual({ ok: false, error: 'HTTP 500' })
+  })
+
+  it('reports an unreachable service without throwing', async () => {
+    stubFetch(() => Promise.reject(new Error('connect ECONNREFUSED 127.0.0.1:1')))
+    const outcome = await new ReMeClient('http://127.0.0.1:1').dispatch(
+      '/ingest_turn',
+      {},
+      options(),
+    )
+    expect(outcome.ok).toBe(false)
   })
 })
 

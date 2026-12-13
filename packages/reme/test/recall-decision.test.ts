@@ -15,6 +15,14 @@ function config(overrides: Partial<Config> = {}): Config {
     maxItemChars: 640,
     maxTotalChars: 4000,
     minPromptChars: 7,
+    ingest: {
+      enabled: true,
+      path: '/ingest_turn',
+      timeoutMs: 1000,
+      rootOnly: true,
+      maxItemChars: 8000,
+      maxTotalChars: 32_000,
+    },
     ...overrides,
   }
 }
@@ -44,6 +52,7 @@ function sink(
       queries.push(query)
       return outcome
     },
+    dispatch: async () => ({ ok: true, value: undefined }),
   }
   const log = (line: string): void => {
     lines.push(line)
