@@ -343,27 +343,29 @@ async function main() {
       failure?.code === 'QUOTA',
       `reason: ${JSON.stringify(child.events[errorIndex].data.reason)}`,
     )
-    const failoverIndex = firstIndex(
+    const nextRequestIndex = firstIndex(
       child.events,
-      (event, index) =>
-        index > errorIndex && event.type === 'request/header' && headerProvider(event) === 'fake-b',
+      (event, index) => index > errorIndex && event.type === 'request/header',
     )
     assert(
-      'the request after the failed turn uses the fake-b header',
-      failoverIndex !== -1,
-      `no fake-b request follows the error turn\n  ${describeLog(child.events)}`,
+      'a model request follows the failed turn',
+      nextRequestIndex !== -1,
+      `no request follows the error turn\n  ${describeLog(child.events)}`,
+    )
+    const nextProvider = headerProvider(child.events[nextRequestIndex])
+    assert(
+      'the first request after the failed turn uses the fake-b header',
+      nextProvider === 'fake-b',
+      `the next request used ${String(nextProvider)}\n  ${describeLog(child.events)}`,
     )
     const completedIndex = firstIndex(
       child.events,
-      (event, index) =>
-        index > failoverIndex &&
-        event.type === 'turn/end' &&
-        event.data?.reason?.kind === 'completed',
+      (event, index) => index > nextRequestIndex && event.type === 'turn/end',
     )
     assert(
-      'the turn served by fake-b completes',
-      completedIndex !== -1,
-      `no completed turn follows the fake-b request\n  ${describeLog(child.events)}`,
+      'the turn served by that fake-b request completes',
+      completedIndex !== -1 && child.events[completedIndex].data?.reason?.kind === 'completed',
+      `the turn after the fake-b request did not complete\n  ${describeLog(child.events)}`,
     )
     const retry = child.events.find(
       (event) => event.type === 'llm/retry' || event.type === 'llm/retry-started',

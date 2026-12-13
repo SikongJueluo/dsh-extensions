@@ -51,6 +51,8 @@ interface CrewFailover {
 
 `agent/request-error` 里，在现有逻辑之前加一个前置分支，命中条件全部成立才换道：`failure.code` 属于现有 `QUOTA_CODES`；`crew.advance` 存在；`advance` 返回候选。命中则走上面三步，其余情况（瞬时故障、根会话、crew 缺席、`advance` 给 undefined、`advance` 抛错）一律落回**现有代码路径，不加任何判断**。现有 `plan`/spool/`cancellableSleep` 一行不改。
 
+监听器必须 **prepend**：宿主的 `dsh-llm-retry` 把下游返回的 `undefined` 当作「可以重试」的许可（`always` 策略下尤其如此），普通注册会被它抢先，于是重试的仍是已冻结的旧 selection。prepend 之后换道在所有已加载的重试插件之前接管配额失败。
+
 - 续跑消息沿用现有风格：`[auto-continue] The <provider> <code> limit ... ; continue the delegated task from where it stopped`，并把换道目标写进去，方便事后看会话日志的人知道发生了什么。
 - 可见代价（已确认接受）：子 agent 日志里多一条 `error` turn，界面上看得见一次失败。
 - 不新增配置项：装上 crew 与 auto-continue 即默认生效；想关掉就停用 auto-continue。
@@ -71,16 +73,18 @@ interface CrewFailover {
       - 配额命中 + `advance` 给候选 → `advance` 调一次、`agent.model.select` 收到该候选、本 step 返回 `undefined`（断言没有写 `llm/retry`、没有写 spool）。
       - 随后 `agent/status` 变 `idle` → `followup` 恰一次，文本含 `[auto-continue]` 与目标 provider/model；同一 session 再变 idle 不重复投递。
       - `advance` 给 `undefined` → 走现有等待：写一条 `llm/retry` + spool 有该 session，且没有 select、没有 followup。
-      - `advance` 抛错 → 同「给 undefined」，并多一条 warn。
-      - 根会话配额失败 → 与今天字节级一致（`llm/retry` + spool）。
+      - `advance` 抛错 → 同「给 undefined」，并多一条 warn；不 select、不投续跑消息。
+      - 换道成功时即使持久化开启也不写 spool、不写 `llm/retry`。
+      - 已有原生重试监听器先注册（模拟 `llm-retry` 的 `always` 策略，或把 `QUOTA`/`RATE_LIMIT` 列入 `retryableCodes` 的 normal 策略）时，换道仍先接管：原生监听器一次都不被调用，`select` 照常，本 step 仍返回 `undefined`。
+      - 根会话配额失败 → 与今天字节级一致（`llm/retry` + spool）；crew 已装但 `advance` 对根会话返回 `undefined` 时同样。
       - 瞬时故障（`SERVER`）、crew 服务缺席 → 与今天一致。
       - pending 清理：换成非 idle 状态、agent disposed 之后不再投递。
     - 端到端（`packages/auto-continue/scripts/smoke-failover-e2e.mjs`）：隔离 `DSH_HOME`（`mkdtemp` 于 `$DSH_SCRATCH`），overlay 加载 `packages/crew/dev.patch.yml` 的 preset-standard + crew、auto-continue、以及 fixture 插件 `packages/auto-continue/test/fixtures/fake-providers.mjs`（`registerAdapter(['fake-root','fake-a','fake-b'])`：`fake-a` 恒抛 `LlmError(...,'QUOTA')`；`fake-b` 返回固定文本；`fake-root` 首轮发 `subagent` 工具调用（`route: execute`），拿到工具结果后返回文本）；`agent-default-model` 覆盖为 `fake-root/fake-root`；`$DSH_HOME/crew.yaml` 的 `execute` 候选为 `fake-a` → `fake-b`。断言：
       - 退出码 0，stdout 最终文本等于 `fake-b` 的固定串。
-      - 子会话日志里存在一条 `turn/end` reason `error`，且其后一条请求的 header 是 `fake-b`，该 turn 判 `completed`。
+      - 子会话日志里存在一条 `turn/end` reason `error`；其后**第一条**请求的 header 是 `fake-b`；该请求之后的**第一条** `turn/end` 判 `completed`（不接受「后面某处出现过 fake-b」或「后面某处完成过」这种弱断言）。
       - 会话日志里 `subagent` 工具的 result 不是 error。
       - 该子会话没有 `llm/retry` 事件。
-    - 实测（2026-12-13 回填，本机 dsh 0.2.2-rc.5）：`pnpm check:quality` 14 步全绿；新增用例 crew 13 例（该包合计 155 例）、auto-continue 11 例；e2e 单次耗时 2.5–2.6 s，远低于 `check-smoke` 的 180 s 上限，因此保留为门禁内 smoke，不需要降级为手动脚本。`dead-code` 步为让端到端 fixture 与 `dsh` CLI 如实入图，按批准新增 3 条 Fallow 入口建模，记在 quality-gates.md §4.6。
+    - 实测（2026-12-13 回填，本机 dsh 0.2.2-rc.5）：`pnpm check:quality` 14 步全绿；新增用例 crew 13 例（该包合计 155 例）、auto-continue 16 例（独立评审后补了优先级、spool 与根会话用例）；e2e 单次耗时 2.5–2.6 s，远低于 `check-smoke` 的 180 s 上限，因此保留为门禁内 smoke，不需要降级为手动脚本。`dead-code` 步为让端到端 fixture 与 `dsh` CLI 如实入图，按批准新增 3 条 Fallow 入口建模，记在 quality-gates.md §4.6。
 - Default behaviour: 同时装上 crew 与 auto-continue 后立即生效，无需配置；子 agent 撞配额且同路由还有可用候选时自动换道并续跑，界面上该子会话会看到一条失败、一条续跑。crew 未安装或未启用时，auto-continue 行为与今天完全一致（等待 reset 后 retry）。候选表全部不可用时回到等待，不会擅自跨路由选模型。子 agent 中断、插件就绪等待尚不存在，相关竞态仍按今天的表现。
 - Manual: 无。这一圈全部可自动断言；界面上那一条失败 turn 是接受的行为，不需要人工确认。
 

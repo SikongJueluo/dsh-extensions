@@ -14,6 +14,7 @@ type FakeListener = (payload: unknown, next: () => Promise<unknown>) => unknown
 interface FakeCtx {
   ctx: Context
   emit(event: string, payload: unknown): Promise<unknown>
+  on(event: string, listener: FakeListener, options?: { prepend?: boolean }): void
   warnings: string[]
 }
 
@@ -49,6 +50,9 @@ function makeCtx(services: Record<string, unknown> = {}): FakeCtx {
     emit(event, payload) {
       const listener = listeners.get(event)
       return Promise.resolve(listener?.(payload, async () => undefined))
+    },
+    on: (event, listener, options) => {
+      ctx.on(event, listener, options)
     },
     warnings,
   }
@@ -98,7 +102,7 @@ function makeAgent(id: string): AgentFixture {
 function requestError(
   agent: FakeAgent,
   failure: LlmFailure,
-  options: { provider?: string; signal?: AbortSignal } = {},
+  options: { provider?: string; signal?: AbortSignal; retryPolicy?: unknown } = {},
 ): Record<string, unknown> {
   return {
     agent,
@@ -106,7 +110,7 @@ function requestError(
     step: 1,
     provider: options.provider ?? 'fake-a',
     failure,
-    retryPolicy: undefined,
+    retryPolicy: options.retryPolicy,
     signal: options.signal ?? new AbortController().signal,
   }
 }
@@ -183,6 +187,67 @@ describe('candidate switch', () => {
     )
 
     expect(selected).toEqual([{ provider: 'fake-b', model: 'model-b', reasoningEffort: 'high' }])
+  })
+
+  it('claims the quota failure before an earlier native retry listener', async () => {
+    const { agent, selected } = makeAgent('child-1')
+    const fake = makeCtx({
+      crew: { advance: async () => ({ provider: 'fake-b', model: 'model-b' }) },
+    })
+    const reached: unknown[] = []
+    fake.on('agent/request-error', (payload, next) => {
+      reached.push(payload)
+      return next()
+    })
+    registerFailover(fake.ctx)
+
+    const result = await fake.emit(
+      'agent/request-error',
+      requestError(
+        agent,
+        { code: 'QUOTA', message: 'quota exceeded' },
+        {
+          retryPolicy: { mode: 'always' },
+        },
+      ),
+    )
+
+    expect(reached).toEqual([])
+    expect(result).toBeUndefined()
+    expect(selected).toEqual([{ provider: 'fake-b', model: 'model-b' }])
+  })
+
+  it('claims a quota code that a normal retry policy would retry', async () => {
+    const { agent, selected } = makeAgent('child-1')
+    const fake = makeCtx({
+      crew: { advance: async () => ({ provider: 'fake-b', model: 'model-b' }) },
+    })
+    const reached: unknown[] = []
+    fake.on('agent/request-error', (payload, next) => {
+      reached.push(payload)
+      return next()
+    })
+    registerFailover(fake.ctx)
+
+    const result = await fake.emit(
+      'agent/request-error',
+      requestError(
+        agent,
+        { code: 'RATE_LIMIT', message: 'rate limited' },
+        {
+          retryPolicy: {
+            mode: 'normal',
+            retryableCodes: ['RATE_LIMIT'],
+            maxRetries: 3,
+            maxDelayMs: 1_000,
+          },
+        },
+      ),
+    )
+
+    expect(reached).toEqual([])
+    expect(result).toBeUndefined()
+    expect(selected).toEqual([{ provider: 'fake-b', model: 'model-b' }])
   })
 
   it('delivers the continuation once when the child becomes idle', async () => {
@@ -303,7 +368,7 @@ describe('fallback to the quota wait', () => {
   })
 
   it('warns and waits when the candidate lookup throws', async () => {
-    const { agent, appended } = makeAgent('child-1')
+    const { agent, appended, followed, selected } = makeAgent('child-1')
     const spool = new WaitSpool({ path: join(directory, 'throws.json') })
     const fake = recoveryFixture(
       {
@@ -331,6 +396,9 @@ describe('fallback to the quota wait', () => {
 
     expect(appended.map((event) => event.type)).toEqual(['llm/retry'])
     expect(fake.warnings.some((line) => line.includes('another candidate'))).toBe(true)
+    expect(selected).toEqual([])
+    await fake.emit('agent/status', { agent, status: 'idle' })
+    expect(followed).toEqual([])
 
     controller.abort()
     await delivery
@@ -340,6 +408,81 @@ describe('fallback to the quota wait', () => {
     const { agent, appended, followed, selected } = makeAgent('root-1')
     const spool = new WaitSpool({ path: join(directory, 'absent.json') })
     const fake = recoveryFixture({}, spool)
+    const controller = new AbortController()
+
+    const delivery = fake.emit(
+      'agent/request-error',
+      requestError(
+        agent,
+        { code: 'QUOTA', message: 'quota exceeded' },
+        {
+          signal: controller.signal,
+        },
+      ),
+    )
+    await until(() => spool.get('root-1') !== undefined)
+
+    expect(appended.map((event) => event.type)).toEqual(['llm/retry'])
+    expect(selected).toEqual([])
+    expect(followed).toEqual([])
+
+    controller.abort()
+    await delivery
+  })
+
+  it('leaves the spool untouched when the switch succeeds', async () => {
+    const { agent, appended, followed, selected } = makeAgent('child-1')
+    const spool = new WaitSpool({ path: join(directory, 'success.json') })
+    const fake = recoveryFixture(
+      { crew: { advance: async () => ({ provider: 'fake-b', model: 'model-b' }) } },
+      spool,
+    )
+
+    const result = await fake.emit(
+      'agent/request-error',
+      requestError(agent, { code: 'QUOTA', message: 'quota exceeded' }),
+    )
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20)
+    })
+
+    expect(result).toBeUndefined()
+    expect(selected).toEqual([{ provider: 'fake-b', model: 'model-b' }])
+    expect(appended).toEqual([])
+    expect(spool.get('child-1')).toBeUndefined()
+    await fake.emit('agent/status', { agent, status: 'idle' })
+    expect(followed).toHaveLength(1)
+  })
+
+  it('does not deliver a continuation after a failed switch', async () => {
+    const { agent, followed } = makeAgent('child-1')
+    const spool = new WaitSpool({ path: join(directory, 'failed-switch.json') })
+    const fake = recoveryFixture({ crew: { advance: async () => undefined } }, spool)
+    const controller = new AbortController()
+
+    const delivery = fake.emit(
+      'agent/request-error',
+      requestError(
+        agent,
+        { code: 'QUOTA', message: 'quota exceeded' },
+        {
+          signal: controller.signal,
+        },
+      ),
+    )
+    await until(() => spool.get('child-1') !== undefined)
+    await fake.emit('agent/status', { agent, status: 'idle' })
+
+    expect(followed).toEqual([])
+
+    controller.abort()
+    await delivery
+  })
+
+  it('waits for a root session even when crew is installed', async () => {
+    const { agent, appended, followed, selected } = makeAgent('root-1')
+    const spool = new WaitSpool({ path: join(directory, 'root-with-crew.json') })
+    const fake = recoveryFixture({ crew: { advance: async () => undefined } }, spool)
     const controller = new AbortController()
 
     const delivery = fake.emit(
