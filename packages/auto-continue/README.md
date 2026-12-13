@@ -21,6 +21,16 @@ QUOTA 失败 ──▶ planUsage 服务在？──▶ 查配额窗口 ──▶
 - 默认总预算 `maxWaitMs` 6 小时（覆盖 5h 滚动窗口 + 余量）。若配额显示绑定窗口的重置超出预算（如周限额还有几天），立即放弃，turn 照常失败——不空等。
 - **等待跨重启持久化**（默认开启，`persist: false` 关闭）：每次等待先原子写入 spool（`$DSH_HOME/storages/dsh-auto-continue/pending.json`）再入睡；进程重启/插件更新后，新实例在启动时认领记录，到点经 sessionController 冷启动会话（浏览器同款路径，含 preset 组装）并发送一条可见的续跑消息。护栏：超总预算的记录清理；用户在等待期间动过会话（`user/message` seq 更新）则放弃；agent 忙则稍后重试；续跑后若再限额则正常路径接管并重新持久化——可跨任意次重启持续工作。turn 中止（用户停止 / relay 对端拆 turn / 优雅停机的拆除顺序）**不**视为放弃：记录一律保留，由恢复时的 user-message 护栏与预算超时兜底；同进程内被中止的等待会立即重新武装到恢复定时器。
 
+## 子 agent 撞配额时换道
+
+crew 启动的子 agent 失败时，如果错误属于配额类（`QUOTA`、`RATE_LIMIT`），auto-continue 先问 `ctx.get('crew')` 要不要换人：
+
+1. `crew.advance(会话 id)` 在同一条路由的候选表里往后找下一个可用候选（跳过 preset 不同、`resolveCallConfig` 失败、窗口已耗尽的），返回 provider/model/effort；
+2. auto-continue 把新 selection 写进会话（`agent.model.select`），然后放掉当前 step。宿主一个 step 只冻结一份 selection，换道必须跨 turn，所以子会话日志里会多一条 `error` turn，界面上看得见一次失败；
+3. 子 agent 回到 `idle` 的那一刻同步投一条续跑消息，新 turn 用新 provider/model 把原任务做完，前台调用最终拿到成功结果。
+
+换不到候选、crew 未装、非 crew 启动的子 agent、瞬时故障、根会话，一律按原路径处理，行为与不带本功能时一致。记录只在内存，进程重启后回退为等待；只在同一路由的候选表内移动，不跨路由、不换 preset；不新增配置项，两个插件装齐即生效。
+
 ## 配置（cordis 行）
 
 ```yaml

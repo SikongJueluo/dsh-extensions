@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import { PLUGIN_NAME } from './identity.js'
+import { registerFailover } from './failover.js'
 import { registerRecovery } from './recovery.js'
 import { registerResume } from './resume.js'
 import { registerCommands } from './command.js'
@@ -11,6 +12,8 @@ import { DEFAULT_MAX_WAIT_MS, DEFAULT_RESET_MARGIN_MS } from './schedule.js'
 export { PACKAGE_NAME, PLUGIN_NAME } from './identity.js'
 export { planResetWait, planProbeWait } from './schedule.js'
 export { cancellableSleep, registerRecovery } from './recovery.js'
+export { failoverMessage, registerFailover } from './failover.js'
+export type { FailoverPlan } from './failover.js'
 export { WaitSpool, defaultSpoolPath } from './spool.js'
 export type { PendingWait } from './spool.js'
 export { registerResume, resumeMessage, RETRY_LATER_MS } from './resume.js'
@@ -74,6 +77,7 @@ export function apply(ctx: Context, config: Config): void {
   const cancelled = new Set<string>()
   const adopter =
     spool === undefined ? undefined : registerResume(ctx, { maxWaitMs: config.maxWaitMs }, spool)
+  registerFailover(ctx)
   registerRecovery(ctx, {
     maxWaitMs: config.maxWaitMs,
     resetMarginMs: config.resetMarginMs,

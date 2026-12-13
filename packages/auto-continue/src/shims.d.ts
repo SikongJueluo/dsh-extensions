@@ -47,9 +47,17 @@ export interface SessionControllerShim {
   resolveAgent(sessionId: SessionId): Promise<{ agent: Agent } | { error: { code: string } }>
 }
 
+export interface CrewFailoverServiceShim {
+  advance(
+    childId: string,
+  ): Promise<{ provider: string; model: string; reasoningEffort?: string } | undefined>
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     planUsage?: PlanUsageServiceShim
+
+    crew?: CrewFailoverServiceShim
 
     sessionController?: SessionControllerShim
 
