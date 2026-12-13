@@ -60,3 +60,43 @@ DSH 的长期记忆完全落在 ReMe 上，记忆是 `~/.reme` 里可读可改�
    - 清理：删除 `~/Projects/formem/.reme` 里早期误写的探针记忆（工作区定在 `~/.reme`），顺手删掉前几轮 memhub 残留的 `~/.one-memory`。
 2. Independent review：实现与自动化验收通过后，起一个未参与实现的独立子代理，对照本契约评审代码与测试；有阻塞问题就修到过为止，最多 3 轮。评审前记录被判的 change id（nixos 与 dsh-extensions 两个 jj 仓库各一），评审期间冻结该层，不在飞行中重写。3 轮不收敛就停下来报告，不硬改。
 3. Hand off to the loop review：独立评审通过后主动提示进入 `loop-iterate`。
+
+## Review
+
+### Reviewed revision
+- R1：`mzuvxqxrwmvl` 初版；结论 rework（8 条）
+- R2：`mzuvxqxrwmvl` 第一轮返工后；结论 rework（3 条：凭据回显、`minPromptChars: 0`、单参数静默回退）
+- R3：`mzuvxqxrwmvl` 第二轮返工后；结论 rework（1 条：`--endpoint=` 形式回显凭据）
+- R4：`mzuvxqxrwmvl` + `vltrmryrwklt`；结论 rework（1 条：缺值参数吞掉 `--skip-llm`，可能触发收费调用）
+- R4 之后的修复 `usnszrrxuoow` 未再送审，经用户确认按「3 行 + 单元/CLI 两层测试」接受
+- 服务层 `kllrwtszmoqv`：R1 后补单元加固并 squash 进同一层，R4 复核与 R3 一致，未在评审飞行中被改写
+- 两次 `jj split` / `squash` 是把并发会话混入同一工作副本的改动分离出去，均发生在评审轮次之间
+
+### Against expectations
+- Met：
+  - 服务：systemd 用户单元常驻 `127.0.0.1:2333`、工作区 `%h/.reme`；线上 `ExecStart` 带 `log_to_console=false log_to_file=false jobs.dream_cron.steps=[] jobs.resource_watch_loop.steps=[]`；`/health_check` 绿。
+  - 读侧闭环：`/write` → `reindex` → `/search` 命中，headless 单轮答出只存在于 ReMe 的随机 token；会话日志中存在 `source.kind=reme-memory` 的 `user/message` 事件；真实 web 会话中出现过注入块。
+  - 降级：endpoint 指死端口时会话正常、零注入。
+  - 装载：默认从 `dsh-web.service` 解析 launcher/declaration，`composedIds` 含 `reme`、`warnings` 为空。
+  - 包：`nix build .#reme` → `/nix/store/i9jvybj9yap8h0w5ymgn7h3nmky34qai-reme-env`，`reme-ai` 0.4.1.1；只有 `jieba` 需 `pyprojectOverrides`。
+  - 日志：探针端口用带 marker 的 `/search` 实测 stdout 中 marker 计数为 0；切换后 `~/logs` 未再生成新文件。
+  - 门禁：插件 31 个测试、脚本 17 个测试、check-quality 13 步（含新增 `script-tests`）、`check:comments`、`pnpm typecheck` 全绿。
+- Not met：
+  - 评审 4 轮未收敛：产品在 R1 后就位，R2–R4 全部是验收脚本自身的卫生问题（错误出口回显、参数解析语义），说明这一刀把「验具」塞进了业务闭环而没有自己的合同。
+  - 真实语料校准未做：工作区当前为空，640/4000 与 7 码点阈值只在合成探针上量过。
+- Carried：
+  - 写回闭环（本轮 Boundary 明确不做）；
+  - 管理面板 / 删除 UI / 多 workspace 分区 / 跨机 endpoint；
+  - 真实语料下的阈值校准；
+  - `pnpm fallow` 在其它包上的既有红（7 处 duplicate export、29 个未用 devDeps），候选独立清理循环。
+
+### Environment and harness
+- 已删除旧单元遗留的 `~/logs/2026-12-13_18-44-30.log`（88K、40 条 `query=`，含会话原文）：给 `/home/sikongjueluo/logs` 加写权限后执行；新单元不再产生该文件。
+- 合同 Principle 在 R2 期间修订一处：注入监听由「agent 作用域注册」改为「root 注册 + 只取 `source.kind==='user'` 的文本」，理由写入 Principle；此处记录为对初版合同的更正，不回改正文。
+- 并发 DSH 会话共享同一 jj 工作副本，本轮两次需要用 split/squash 分离：规范记为「并发会话应各自 `jj workspace add`」，本轮不改 AGENTS、不动仓。
+- sandbox 无 sudo / 无 user systemd bus：两次单元变更各需一次人工 `nh os switch`；`~/.reme` 在 sandbox 内只读，验收因此统一走服务端 `/write` 而不是直接写工作区文件。
+- ReMe 的 `reme --help` 不是 help（会作为 client action 去连 server），探测能力要走 `parse_args`/`resolve_app_config`。
+
+### Input to the next loop
+- Big circle：不变 —— 记忆是 `~/.reme` 里可读可改的 Markdown，可查可删、按 workspace 分区、换机器只改 endpoint，写回与整理由 ReMe 自己的 job 完成。
+- New starting point：读侧闭环已在真实服务上验证并通过；服务已关日志、关自动写回 job。下一刀从「写回最小闭环」切入：turn 结束时把该 turn 的真实 user/assistant 文本送 `auto_memory` 落成 daily note，下一轮能召回；验收 = 两轮对话，第二轮引用第一轮，且注入消息不被再捕获。
