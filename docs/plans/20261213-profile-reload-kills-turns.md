@@ -27,7 +27,7 @@
 
 ## 本仓补丁（已实施）
 
-1. `auto-continue`：restart mirror 记录 `{version:2, pid, boot_id}`；同进程重挂不再当作重启（不续跑），旧格式按 entry 时间与进程启动时间区分。挂载/拆卸各打一条 info 日志，journal 里可直接看到 `same process: true`。
+1. `auto-continue`：restart mirror 记录 `{version:2, pid, boot_id}`，日志里区分「本进程重挂」与「上一进程」。重挂后仍会续跑被真正打断的 turn（`canResume` 要求 agent 已 idle 且回合以 interrupted/disposed 结束），但文案不再谎称进程重启。挂载/拆卸/续跑各打一条 warn 日志。
 2. `auto-continue`：`RESTART_RESUME_MESSAGE` 改为「重启、崩溃或配置重载中断了本 turn」，不再宣称 harness restarted。
 3. `preset-kit`：`resetConnected()` 保留最后一次选中的模型，连接换代时菜单不再瞬间清空。
 
@@ -43,3 +43,9 @@
 
 - journal 出现 `auto-continue: restart mirror loaded (..., same process: true)` 且没有跟随 resume。
 - 新建会话并触发一次设置写入后，其他打开会话不再出现成批 `session/end-seed`。
+
+## 控制实验（2026-12-13）
+
+[`repro.mjs`](20261213-profile-reload-kills-turns/repro.mjs) 在隔离 `DSH_HOME` 里启动 `dsh headless`，用假 provider 把首个请求挂住，在 turn 在途时从进程内调用 `configEditor.edit()` 改动一个 volatile 行，再放行请求。
+
+结果：**turn 正常完成**，探针插件只 apply 一次（没有被重挂）。可见「宿主侧写配置 + recompose」本身不足以打断 turn；剩余变量在 web 客户端/连接层。上游反馈文本见 [`issue.md`](20261213-profile-reload-kills-turns/issue.md)。

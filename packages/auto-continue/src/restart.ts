@@ -108,34 +108,25 @@ export function registerRestartResume(
   const { signal } = lifetime
   const running = new Map<string, RunningEntry>()
   const identity: MirrorIdentity = { pid: process.pid, boot: bootIdentity() }
-  const startedAt = Date.now() - process.uptime() * 1_000
 
-  const load = async (): Promise<{ entries: RunningEntry[]; resumable: RunningEntry[] }> => {
+  const load = async (): Promise<RunningEntry[]> => {
     try {
       const document: unknown = JSON.parse(await readFile(path, 'utf8'))
       const stored = isRecord(document) ? document.entries : undefined
       const entries = Array.isArray(stored) ? stored.filter((entry) => isEntry(entry)) : []
-      const sameProcess = mirrorIsFromProcess(document, identity)
-      const versioned = isRecord(document) && document.version === MIRROR_VERSION
-      const resumable = sameProcess
-        ? []
-        : versioned
-          ? entries
-          : entries.filter((entry) => entry.at < startedAt)
       for (const entry of entries) running.set(entry.sessionId, entry)
-      ctx.logger.info(
-        'auto-continue: restart mirror loaded (pid %d, entries %d, resumable %d, same process: %s)',
+      ctx.logger.warn(
+        'auto-continue: restart mirror loaded (pid %d, entries %d, same process: %s)',
         identity.pid,
         entries.length,
-        resumable.length,
-        String(sameProcess),
+        String(mirrorIsFromProcess(document, identity)),
       )
-      return { entries, resumable }
+      return entries
     } catch (error) {
       if (!isRecord(error) || error.code !== 'ENOENT') {
         ctx.logger.warn('auto-continue: cannot read restart mirror: %o', error)
       }
-      return { entries: [], resumable: [] }
+      return []
     }
   }
   const loaded = load()
@@ -211,16 +202,16 @@ export function registerRestartResume(
         source: { kind: 'user' },
       }),
     )
-    ctx.logger.info('auto-continue: resumed "%s" after restart', id)
+    ctx.logger.warn('auto-continue: resumed "%s" after interruption', id)
     return true
   }
 
   const adopt = async (): Promise<void> => {
-    const { resumable } = await loaded
-    if (resumable.length === 0) return
+    const entries = await loaded
+    if (entries.length === 0) return
     await options.spool?.load()
     if (!(await cancellableSleep(options.settleMs ?? BOOT_SETTLE_MS, signal))) return
-    for (const entry of resumable) {
+    for (const entry of entries) {
       if (signal.aborted) return
       if (running.get(entry.sessionId) !== entry) continue
       try {
@@ -239,7 +230,7 @@ export function registerRestartResume(
   const adoption = adopt()
   ctx.effect(
     () => async () => {
-      ctx.logger.info('auto-continue: restart mirror detached (pid %d)', identity.pid)
+      ctx.logger.warn('auto-continue: restart mirror detached (pid %d)', identity.pid)
       lifetime.abort()
       await adoption
       await writes
