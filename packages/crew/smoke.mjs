@@ -429,6 +429,7 @@ function makeApplyCtx({
   const routes = statusRoutes
   const createdSelections = []
   const listeners = new Map()
+  const services = new Map()
   let section
   const provider = {
     name: 'spawn',
@@ -459,6 +460,10 @@ function makeApplyCtx({
     effect: (callback) => {
       const dispose = callback()
       if (typeof dispose === 'function') effects.push(dispose)
+    },
+    provide: (serviceName, value) => {
+      services.set(serviceName, value)
+      return () => services.delete(serviceName)
     },
     inject: (_dependencies, callback) => {
       callback({
@@ -550,6 +555,7 @@ function makeApplyCtx({
     effects,
     routes,
     listeners,
+    services,
     roster,
     emitWaterfall: (event, args, next) => {
       const chain = [...(listeners.get(event) ?? [])]

@@ -61,6 +61,7 @@ async function makeFixture(configFile: string): Promise<Fixture> {
     effect(run: () => unknown) {
       run()
     },
+    provide: () => () => {},
     inject(_dependencies: string[], onReady: (scoped: unknown) => void) {
       onReady({
         effect: (run: () => unknown) => run(),

@@ -3,7 +3,6 @@ import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { ReasoningEffortId, type LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import type {
   SubagentActivation,
   SubagentProvider,
@@ -18,14 +17,25 @@ import {
   type ConfigState,
   type ConfigStore,
 } from '@dsh-extensions/config'
-import type { CrewPolicy, RouteTarget } from './protocol.js'
+import type { CrewPolicy } from './protocol.js'
 import { parseCrewPolicy } from './policy.js'
 import { registerCrewRoutes } from './config-route.js'
 import { registerCatalogRoutes } from './catalog-route.js'
+import { createRouteFailover, type RouteFailover } from './failover.js'
+import { routeName, selectRoute, type RouteSelection } from './selection.js'
 
 export { parseCrewPolicy }
 
 export type { CrewPolicy, DelegationRoute, RouteTarget } from './protocol.js'
+
+export { anyWindowExhausted, callConfigOf, routeName, selectRoute } from './selection.js'
+
+export type {
+  RouteSelection,
+  RouteSelectionContext,
+  RouteSelectOptions,
+  SkippedCandidate,
+} from './selection.js'
 
 export const name = 'dsh-crew'
 export const inject = [
@@ -54,161 +64,6 @@ export const Config = Schema.object({
     'Delegation policy path; empty uses $DSH_HOME/crew.yaml.',
   ),
 })
-
-function failureDetail(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  const single = message.replaceAll(/\s+/gu, ' ').trim()
-  return single.length > 200 ? `${single.slice(0, 197)}…` : single
-}
-
-export function routeName(target: RouteTarget): string {
-  return `${target.provider}/${target.model}`
-}
-
-export function callConfigOf(target: RouteTarget): LlmCallConfig {
-  return {
-    provider: target.provider,
-    model: target.model,
-    ...(target.reasoningEffort === undefined || target.reasoningEffort === ''
-      ? {}
-      : { reasoningEffort: ReasoningEffortId(target.reasoningEffort) }),
-  }
-}
-
-interface PlanUsageWindowShim {
-  percent?: number
-  resetAt?: number
-}
-
-interface PlanUsageSnapshotShim {
-  fiveHour?: PlanUsageWindowShim
-  weekly?: PlanUsageWindowShim
-  monthly?: PlanUsageWindowShim
-  monthlyMcp?: PlanUsageWindowShim
-}
-
-interface PlanUsageServiceShim {
-  get(
-    provider: string,
-    options?: { maxAgeMs?: number; force?: boolean },
-  ): Promise<PlanUsageSnapshotShim | undefined>
-}
-
-export interface RouteSelectionContext {
-  llm: { resolveCallConfig(config: LlmCallConfig, signal?: AbortSignal): Promise<LlmCallConfig> }
-  logger: { warn(message: string, ...args: unknown[]): void }
-  get(name: string): unknown
-}
-
-export function anyWindowExhausted(
-  snapshot: PlanUsageSnapshotShim | undefined,
-  now: number,
-): boolean {
-  if (snapshot === undefined) return false
-  return [snapshot.fiveHour, snapshot.weekly, snapshot.monthly, snapshot.monthlyMcp].some(
-    (window) => {
-      if (window === undefined || typeof window.percent !== 'number' || window.percent < 100)
-        return false
-      return window.resetAt === undefined || window.resetAt > now
-    },
-  )
-}
-
-const PLAN_SNAPSHOT_MAX_AGE_MS = 60_000
-
-const PLAN_READ_BUDGET_MS = 2_000
-
-function isPlanUsageService(value: unknown): value is PlanUsageServiceShim {
-  return (
-    typeof value === 'object' && value !== null && 'get' in value && typeof value.get === 'function'
-  )
-}
-
-async function providerExhausted(
-  ctx: RouteSelectionContext,
-  provider: string,
-  deadline: number,
-): Promise<boolean> {
-  const planUsage = ctx.get('planUsage')
-  if (!isPlanUsageService(planUsage)) return false
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) return false
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const budget = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), remaining)
-    })
-    const snapshot = await Promise.race([
-      planUsage.get(provider, { maxAgeMs: PLAN_SNAPSHOT_MAX_AGE_MS }),
-      budget,
-    ])
-    return anyWindowExhausted(snapshot, Date.now())
-  } catch {
-    return false
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-export interface SkippedCandidate {
-  target: RouteTarget
-  reason: string
-}
-
-export interface RouteSelection {
-  target: RouteTarget
-
-  config: LlmCallConfig
-  skipped: readonly SkippedCandidate[]
-}
-
-export async function selectRoute(
-  ctx: RouteSelectionContext,
-  policy: CrewPolicy,
-  routeId: string,
-  signal: AbortSignal,
-): Promise<RouteSelection> {
-  const route = Object.hasOwn(policy.routes, routeId) ? policy.routes[routeId] : undefined
-  if (route === undefined) {
-    const available = Object.keys(policy.routes).join(', ')
-    throw new Error(
-      `crew: unknown delegation route "${routeId}"${available === '' ? '' : `; available routes: ${available}`}`,
-    )
-  }
-  const deadline = Date.now() + PLAN_READ_BUDGET_MS
-  const quota = new Map<string, Promise<boolean>>()
-  const exhausted = (provider: string): Promise<boolean> => {
-    const cached = quota.get(provider)
-    if (cached !== undefined) return cached
-    const read = providerExhausted(ctx, provider, deadline)
-    quota.set(provider, read)
-    return read
-  }
-  const skipped: SkippedCandidate[] = []
-  for (const target of route.candidates) {
-    if (target.provider.startsWith('acp-') && target.preset === undefined) {
-      skipped.push({ target, reason: 'acp preset missing' })
-      continue
-    }
-    let config: LlmCallConfig
-    try {
-      config = await ctx.llm.resolveCallConfig(callConfigOf(target), signal)
-    } catch (error) {
-      if (signal.aborted) throw error
-      skipped.push({ target, reason: `route unavailable (${failureDetail(error)})` })
-      continue
-    }
-    if (await exhausted(target.provider)) {
-      skipped.push({ target, reason: 'coding-plan window exhausted' })
-      continue
-    }
-    return { target, config, skipped }
-  }
-  const detail = skipped.map((skip) => `${routeName(skip.target)} (${skip.reason})`).join(', ')
-  throw new Error(
-    `crew: no approved candidate for route "${routeId}" can serve this delegation: ${detail}`,
-  )
-}
 
 function selectionNotice(routeId: string, selection: RouteSelection): string | undefined {
   if (selection.skipped.length === 0) return undefined
@@ -332,6 +187,7 @@ async function startChild(
   subagentProvider: SubagentProvider,
   store: ConfigStore<CrewPolicy>,
   log: { warn(message: string, ...args: unknown[]): void },
+  failover: RouteFailover,
   spec: {
     route: string
     label: string
@@ -393,6 +249,7 @@ async function startChild(
   } finally {
     stopCreated?.()
   }
+  failover.record(activation.childId, spec.route, selection)
   if (!spec.runInForeground) {
     return { background: true, childId: activation.childId, selection }
   }
@@ -525,6 +382,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   await store.ready
 
+  const failover = createRouteFailover({
+    ctx,
+    policy: () => store.get(),
+    warn: (message, ...args) => log.warn(message, ...args),
+  })
+  ctx.provide('crew', { advance: (childId: string) => failover.advance(childId) })
+
   registerRosterListeners(ctx, log)
 
   let mounted: (() => void)[] | undefined
@@ -582,6 +446,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           subagentProvider,
           store,
           log,
+          failover,
           {
             route: args.route,
             label: args.description,
@@ -654,6 +519,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           subagentProvider,
           store,
           log,
+          failover,
           {
             route: args.route,
             label: args.description,

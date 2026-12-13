@@ -81,6 +81,14 @@ YAML 不展开环境变量、不写密钥；密钥仍在原有凭据机制里。
   两种情况都不硬编码 effort。
 - **全部候选不可用**：工具调用明确报错，列出每个候选的原因；不跨路由、不采用
   未批准模型、不回退到已耗尽的候选。
+- **换道服务**：委派成功后把 `childId → 路由 + 候选下标 + preset` 记在内存里
+  （上限 256 条，先进先出），并 `ctx.provide('crew', { advance })` 供
+  auto-continue 在子 agent 撞配额时调用。`advance(childId)` 从当前下标往后按
+  同一套判定继续试，并额外要求候选 `preset` 与原候选完全相同（子 agent 的
+  preset 在启动时已绑定，mid-session 换 preset 不支持）；成功则前移下标并返回
+  `provider`/`model`/`effort`，未知 child、无记录、候选用尽或选路抛错一律返回
+  `undefined` 且不动下标。记录不持久化，进程重启即失效并回退为等待；父 agent
+  的 disposal 不清空（子 agent 可能比父的工具调用活得久）。
 - **结果**：返回 `route`、实际 `provider`/`model`（有 effort 时一并返回）与
   agent id；发生跳过时附 `notice` 原因并写 warn 日志。降级是批准范围内的正常
   行为，不弹错误 toast。

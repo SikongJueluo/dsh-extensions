@@ -70,6 +70,7 @@ async function makeFixture(configFile: string): Promise<Fixture> {
     get: () => undefined,
     on: () => () => {},
     effect,
+    provide: () => () => {},
     inject(_dependencies: string[], ready: (scoped: unknown) => void) {
       ready({ effect, webServer: { register: () => () => {} } })
     },
