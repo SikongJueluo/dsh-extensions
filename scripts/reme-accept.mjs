@@ -53,7 +53,9 @@ export function parseArgs(argv) {
     const inline = at === -1 ? undefined : arg.slice(at + 1)
     const value = () => {
       const found = inline ?? argv[(index += 1)]
-      if (found === undefined) throw new AcceptanceError(`${name} requires a value`)
+      if (found === undefined || (inline === undefined && found.startsWith('--'))) {
+        throw new AcceptanceError(`${name} requires a value`)
+      }
       return found
     }
     if (name === '--skip-llm' && inline === undefined) options.skipLlm = true

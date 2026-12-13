@@ -91,6 +91,13 @@ describe('parseArgs', () => {
     }
   })
 
+  it('refuses to swallow a following option as a value', () => {
+    for (const flag of ['--endpoint', '--declaration', '--launcher']) {
+      assert.throws(() => parseArgs([flag, '--skip-llm']), /requires a value/u)
+    }
+    assert.throws(() => parseArgs(['--launcher', '--skip-composition']), /requires a value/u)
+  })
+
   it('does not echo an unknown argument', () => {
     const leaked = (() => {
       try {
@@ -132,6 +139,13 @@ describe('compositionTarget', () => {
 })
 
 describe('cli error output', () => {
+  it('never starts a paid run when a value flag is malformed', () => {
+    const result = runCli(['--launcher', '--skip-llm'])
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, /--launcher requires a value/u)
+    assert.doesNotMatch(result.stdout, /headless|service at/u)
+  })
+
   it('never echoes endpoint credentials', () => {
     const result = runCli(['--endpoint=http://tester:FAKE-CLI-SECRET@127.0.0.1:1'])
     assert.notEqual(result.status, 0)
