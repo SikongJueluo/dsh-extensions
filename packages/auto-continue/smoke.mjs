@@ -971,6 +971,11 @@ const stopped = (kind) => ({ kind: 'aborted', reason: { kind } })
     'mirror excludes explicit cancellation and subagents',
     !saved.some((e) => ['manual', 'child'].includes(e.sessionId)),
   )
+  const previous = JSON.parse(await readFile(mirrorPath, 'utf8'))
+  await writeFile(
+    mirrorPath,
+    `${JSON.stringify({ ...previous, pid: process.pid + 1, boot: 'previous-boot' })}\n`,
+  )
 
   const sp = new WaitSpool({ path: join(mirrorPath, '..', 'pending.json') })
   await sp.load()

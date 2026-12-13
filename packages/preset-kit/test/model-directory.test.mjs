@@ -451,3 +451,19 @@ it('does not wait for a diagnostic report that never settles', async () => {
   await assert.rejects(directory.load(), (error) => error.code === 'gateway/service-unavailable')
   await plugin.dispose()
 })
+
+it('keeps the last selected model across a connection reset', async () => {
+  const directory = new ModelDirectory(
+    { remote: { session: { selectModel: vi.fn() } } },
+    makeBinding('reset-session', 'standard'),
+    async () => catalog,
+    async () => snapshot,
+  )
+  const loaded = await directory.load()
+  assert.deepEqual(loaded.current, catalog.default)
+  directory.resetConnected()
+  const state = directory.store.getSnapshot()
+  assert.deepEqual(state.current, catalog.default)
+  assert.equal(state.status, 'idle')
+  directory.dispose()
+})

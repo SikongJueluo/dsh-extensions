@@ -4,6 +4,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, type TurnEndReason } from '@deepseek-ai/dsh-session'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import type { SessionControllerShim } from './shims.js'
 import type { WaitSpool } from './spool.js'
@@ -11,12 +12,38 @@ import { cancellableSleep } from './recovery.js'
 import { isRecord } from './guards.js'
 
 export const RESTART_RESUME_MESSAGE =
-  '[auto-continue] The harness restarted while this session was working and the running turn was interrupted. Continue from its recorded progress. Verify the outcome of any tool call marked unknown before repeating it.'
+  "[auto-continue] The harness stopped this session's running turn: a restart, crash, or configuration reload interrupted it. Continue from the recorded progress. Verify the outcome of any tool call marked unknown before repeating it."
 
 interface RunningEntry {
   sessionId: string
   at: number
   turn?: number
+}
+
+const MIRROR_VERSION = 2
+
+/** Identity of the process that wrote a restart mirror. */
+export interface MirrorIdentity {
+  pid: number
+  boot: string
+}
+
+/** Whether a mirror document belongs to a process that is still running, so nothing restarted. */
+export function mirrorIsFromProcess(document: unknown, identity: MirrorIdentity): boolean {
+  return (
+    isRecord(document) &&
+    document.version === MIRROR_VERSION &&
+    document.pid === identity.pid &&
+    document.boot === identity.boot
+  )
+}
+
+function bootIdentity(): string {
+  try {
+    return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+  } catch {
+    return ''
+  }
 }
 
 export function defaultMirrorPath(): string {
@@ -80,19 +107,35 @@ export function registerRestartResume(
   const lifetime = new AbortController()
   const { signal } = lifetime
   const running = new Map<string, RunningEntry>()
+  const identity: MirrorIdentity = { pid: process.pid, boot: bootIdentity() }
+  const startedAt = Date.now() - process.uptime() * 1_000
 
-  const load = async (): Promise<RunningEntry[]> => {
+  const load = async (): Promise<{ entries: RunningEntry[]; resumable: RunningEntry[] }> => {
     try {
-      const parsed: unknown = JSON.parse(await readFile(path, 'utf8'))
-      const stored = isRecord(parsed) ? parsed.entries : undefined
+      const document: unknown = JSON.parse(await readFile(path, 'utf8'))
+      const stored = isRecord(document) ? document.entries : undefined
       const entries = Array.isArray(stored) ? stored.filter((entry) => isEntry(entry)) : []
+      const sameProcess = mirrorIsFromProcess(document, identity)
+      const versioned = isRecord(document) && document.version === MIRROR_VERSION
+      const resumable = sameProcess
+        ? []
+        : versioned
+          ? entries
+          : entries.filter((entry) => entry.at < startedAt)
       for (const entry of entries) running.set(entry.sessionId, entry)
-      return [...running.values()]
+      ctx.logger.info(
+        'auto-continue: restart mirror loaded (pid %d, entries %d, resumable %d, same process: %s)',
+        identity.pid,
+        entries.length,
+        resumable.length,
+        String(sameProcess),
+      )
+      return { entries, resumable }
     } catch (error) {
       if (!isRecord(error) || error.code !== 'ENOENT') {
         ctx.logger.warn('auto-continue: cannot read restart mirror: %o', error)
       }
-      return []
+      return { entries: [], resumable: [] }
     }
   }
   const loaded = load()
@@ -103,7 +146,13 @@ export function registerRestartResume(
         if (!mutate()) return undefined
         await mkdir(dirname(path), { recursive: true })
         const tmp = `${path}.tmp`
-        await writeFile(tmp, `${JSON.stringify({ version: 1, entries: [...running.values()] })}\n`)
+        const document = {
+          version: MIRROR_VERSION,
+          pid: identity.pid,
+          boot: identity.boot,
+          entries: [...running.values()],
+        }
+        await writeFile(tmp, `${JSON.stringify(document)}\n`)
         return rename(tmp, path)
       })
       .catch((error: unknown) =>
@@ -167,11 +216,11 @@ export function registerRestartResume(
   }
 
   const adopt = async (): Promise<void> => {
-    const entries = await loaded
-    if (entries.length === 0) return
+    const { resumable } = await loaded
+    if (resumable.length === 0) return
     await options.spool?.load()
     if (!(await cancellableSleep(options.settleMs ?? BOOT_SETTLE_MS, signal))) return
-    for (const entry of entries) {
+    for (const entry of resumable) {
       if (signal.aborted) return
       if (running.get(entry.sessionId) !== entry) continue
       try {
@@ -190,6 +239,7 @@ export function registerRestartResume(
   const adoption = adopt()
   ctx.effect(
     () => async () => {
+      ctx.logger.info('auto-continue: restart mirror detached (pid %d)', identity.pid)
       lifetime.abort()
       await adoption
       await writes

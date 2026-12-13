@@ -407,9 +407,7 @@ export class ModelDirectory {
       status: 'idle',
       pending: null,
       error: null,
-      current: null,
     })
-    this.syncSelection()
   }
 
   dispose(): void {
