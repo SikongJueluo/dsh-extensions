@@ -1,5 +1,4 @@
-/* oxlint-disable jsx-a11y/no-autofocus, react/set-state-in-effect -- autoFocus is a desktop-only enhancement (off under pointer: coarse);
-   the effect mirrors external data into local UI state and deriving it would change render timing */
+/* oxlint-disable jsx-a11y/no-autofocus -- autoFocus is a desktop-only enhancement (off under pointer: coarse) */
 import { useCallback, useEffect, useState } from 'react'
 import { isRecord } from '../choice.js'
 import {
@@ -135,17 +134,16 @@ interface ChoiceRequestWire {
   defaultChoiceIssue?: string
   preset?: PresetRequestWire
   origin?: WorkspaceWire
-  workspaces?: WorkspaceWire[]
-  pickWorkspace?: boolean
+  switchWorkspace?: boolean
+  createWorkspace?: boolean
+  deliveryAvailable?: boolean
   modelFixed?: boolean
   fixedModel?: RouteWire
   fixedWorkspace?: WorkspaceWire
-  previous?: { workspaceId?: string }
+  previous?: { workspaceId?: string; workspace?: WorkspaceWire }
   review?: { defaultRounds: number; enabled?: boolean; fixed?: boolean }
   agency?: { team?: boolean; goal?: boolean }
   agencyOn?: { team?: boolean; goal?: boolean }
-  delivery?: { sessions: SessionWire[] }
-  workspaceCreate?: { origin?: TargetCreateWire; byPath?: Record<string, TargetCreateWire> }
 }
 
 interface RpcResult {
@@ -157,17 +155,49 @@ interface PendingResult {
   requests?: ChoiceRequestWire[]
 }
 
-interface CatalogEnvelope {
-  ok: boolean
-  value?: Catalog
-  error?: { message?: string }
+/** One option's on-demand answer: unasked until the operator opens that option, then loading, then the host's data or the failure shown inside it. */
+type Option<T> =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'ready'; value: T }
+  | { kind: 'failed'; message: string }
+
+const UNASKED: Option<never> = { kind: 'idle' }
+
+interface WorkspacesResult {
+  ok?: boolean
+  message?: string
+  workspaces?: WorkspaceWire[]
+}
+
+interface CreateResult {
+  ok?: boolean
+  message?: string
+  create?: TargetCreateWire
+}
+
+interface SessionsResult {
+  ok?: boolean
+  message?: string
+  sessions?: SessionWire[]
+}
+
+interface ModelsResult {
+  ok?: boolean
+  message?: string
+  issue?: string
+  groups?: CatalogGroup[]
+  failures?: CatalogFailure[]
 }
 
 interface Operations {
   pending(): Promise<PendingResult | RpcFailure>
   choose(requestId: string, choice: Record<string, unknown>): Promise<RpcResult | RpcFailure>
   cancel(requestId: string): Promise<RpcResult | RpcFailure>
-  modelCatalog(): Promise<unknown>
+  workspaces(requestId: string): Promise<WorkspacesResult | RpcFailure>
+  createWorkspace(requestId: string, path: string): Promise<CreateResult | RpcFailure>
+  sessions(requestId: string): Promise<SessionsResult | RpcFailure>
+  models(requestId: string): Promise<ModelsResult | RpcFailure>
 }
 
 let rpcSeq = 0
@@ -205,11 +235,6 @@ function errorMessage(err: unknown): string {
     if (typeof message === 'string' && message.length > 0) return message
   }
   return String(err)
-}
-
-/** The `{ok, value} | {ok, error}` envelope the client remote answers with. */
-function isCatalogEnvelope(value: unknown): value is CatalogEnvelope {
-  return isRecord(value) && typeof value.ok === 'boolean'
 }
 
 const GROUP_TITLE_CLASS =
@@ -327,7 +352,11 @@ interface PickerProps {
 }
 
 function Picker({ request, operations, onSettled }: PickerProps) {
-  const [catalog, setCatalog] = useState<Catalog | null>(null)
+  const [catalog, setCatalog] = useState<Option<Catalog>>(UNASKED)
+  const [catalogIssue, setCatalogIssue] = useState<string | null>(null)
+  const [workspaceRows, setWorkspaceRows] = useState<Option<WorkspaceWire[]>>(UNASKED)
+  const [sessionRows, setSessionRows] = useState<Option<SessionWire[]>>(UNASKED)
+  const [creates, setCreates] = useState<Record<string, Option<TargetCreateWire | undefined>>>({})
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -381,62 +410,92 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     }
   }, [section, popSection])
 
-  useEffect(() => {
-    setQuery('')
-    setError(null)
-    let alive = true
-    operations
-      .modelCatalog()
-      .then((result: unknown) => {
-        if (!alive) return undefined
-        if (isCatalogEnvelope(result) && result.ok) {
-          setCatalog(result.value ?? null)
-          return undefined
-        }
-        const failure = isCatalogEnvelope(result) && result.error ? result.error : null
-        setError(
-          failure !== null && failure.message !== undefined && failure.message !== ''
-            ? failure.message
-            : '模型目录加载失败',
-        )
-        return undefined
-      })
-      .catch((err: unknown) => {
-        if (alive) setError(errorMessage(err))
-      })
-    return () => {
-      alive = false
-    }
-  }, [operations])
+  const catalogView = catalog.kind === 'ready' ? catalog.value : null
+  const workspaceList = workspaceRows.kind === 'ready' ? workspaceRows.value : null
+  const sessionList = sessionRows.kind === 'ready' ? sessionRows.value : null
 
-  function needsWorkspace(): boolean {
-    if (request.workspaceCreate !== undefined) return true
-    return request.pickWorkspace === true && (request.workspaces?.length ?? 0) > 0
+  /** The model catalog: the model and effort options share one answer, fetched the first time either opens. */
+  function loadModels(): void {
+    if (catalog.kind === 'loading' || catalog.kind === 'ready') return
+    setCatalog({ kind: 'loading' })
+    void operations.models(request.id).then((result) => {
+      if (result.ok !== true) {
+        setCatalog({ kind: 'failed', message: result.message ?? '模型目录加载失败' })
+        return undefined
+      }
+      setCatalog({
+        kind: 'ready',
+        value: { groups: result.groups ?? [], failures: result.failures ?? [] },
+      })
+      if (result.issue !== undefined) setCatalogIssue(result.issue)
+      return undefined
+    })
   }
 
-  /** Expand one field's selector with a fresh search, so a query typed for another field never filters the next one. */
+  /** The other registered workspaces, read when the picker opens. */
+  function loadWorkspaces(): void {
+    if (workspaceRows.kind === 'loading' || workspaceRows.kind === 'ready') return
+    setWorkspaceRows({ kind: 'loading' })
+    void operations.workspaces(request.id).then((result) => {
+      if (result.ok !== true) {
+        setWorkspaceRows({ kind: 'failed', message: result.message ?? '读取工作区失败' })
+        return undefined
+      }
+      setWorkspaceRows({ kind: 'ready', value: result.workspaces ?? [] })
+      return undefined
+    })
+  }
+
+  /** The delivery roster, read when delivery mode is entered. */
+  function loadSessions(): void {
+    if (sessionRows.kind === 'loading' || sessionRows.kind === 'ready') return
+    setSessionRows({ kind: 'loading' })
+    void operations.sessions(request.id).then((result) => {
+      if (result.ok !== true) {
+        setSessionRows({ kind: 'failed', message: result.message ?? '读取会话列表失败' })
+        return undefined
+      }
+      setSessionRows({ kind: 'ready', value: result.sessions ?? [] })
+      return undefined
+    })
+  }
+
+  /** One target directory's creation support, probed when the operator picks that target. */
+  function loadCreate(path: string): void {
+    const held = creates[path]
+    if (held !== undefined && held.kind !== 'failed') return
+    setCreates((prev) => ({ ...prev, [path]: { kind: 'loading' } }))
+    void operations.createWorkspace(request.id, path).then((result) => {
+      setCreates((prev) => ({
+        ...prev,
+        [path]:
+          result.ok === true
+            ? { kind: 'ready', value: result.create }
+            : { kind: 'failed', message: result.message ?? '探测该仓库失败' },
+      }))
+      return undefined
+    })
+  }
+
+  /** Expand one field's selector with a fresh search, so a query typed for another field never filters the next one; the option's own data is fetched now, not before the card was usable. */
   function openSection(name: Section) {
     setQuery('')
+    if (name === 'model' || name === 'effort') loadModels()
+    else if (name === 'workspace') loadWorkspaces()
+    else if (name === 'session') loadSessions()
     nav.reset()
     nav.push(name)
   }
 
-  /** The ONE effective workspace verdict, shared by the summary row AND the submit payload: this pick -> the retry's previous pick (when it is still in the roster) -> origin. Display and payload must never disagree - a card that shows "Other" must not submit "origin". */
+  /** The ONE effective workspace verdict, shared by the summary row AND the submit payload: this pick -> the retry's previous pick -> origin. Display and payload must never disagree - a card that shows "Other" must not submit "origin". The host resolves the id when the operator confirms. */
   function effectiveWorkspace(): string {
     if (wsPick !== null) return wsPick
-    if (
-      previousWorkspace !== undefined &&
-      (previousWorkspace === 'origin' ||
-        (request.workspaces ?? []).some((w) => w.id === previousWorkspace))
-    ) {
-      return previousWorkspace
-    }
-    return 'origin'
+    return previousWorkspace ?? 'origin'
   }
 
   /** The catalog's entry for one route, when it advertises it. */
   function catalogModel(provider: string, model: string): ModelEntry | null {
-    for (const group of catalog?.groups ?? []) {
+    for (const group of catalogView?.groups ?? []) {
       if (group.id !== provider) continue
       for (const entry of group.models) {
         if (entry.id === model) return entry
@@ -526,7 +585,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       return { kind: 'model', ...declared }
     }
     if (presetRestricted(preset)) return { kind: 'preset' }
-    const catalogRoute = (catalog?.groups ?? [])
+    const catalogRoute = (catalogView?.groups ?? [])
       .filter((group) => modelProviderAllowed(group.id, preset))
       .flatMap((group) => group.models.map((model) => ({ provider: group.id, model: model.id })))[0]
     return catalogRoute === undefined ? wanted : { kind: 'model', ...catalogRoute }
@@ -570,8 +629,13 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     nav.reset()
   }
 
-  const modelIssue =
-    !modelFixed && choice === null && request.defaultChoiceIssue ? request.defaultChoiceIssue : null
+  /** The host's verdict on the default route, held only while the operator keeps that default. */
+  function defaultRouteIssue(): string | null {
+    if (modelFixed || choice !== null) return null
+    return request.defaultChoiceIssue ?? catalogIssue
+  }
+
+  const modelIssue = defaultRouteIssue()
   const targetModelIssue =
     !modelFixed && !choiceAllowed(effectiveChoice) ? '所选模型不适用于目标预设，请重新选择' : null
   const selectedPresetRow =
@@ -616,7 +680,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     const payload: Record<string, unknown> = modelFixed
       ? { kind: 'inherit' }
       : { ...effectiveChoice }
-    if (needsWorkspace()) payload.workspace = effectiveWorkspace()
+    if (request.switchWorkspace === true || request.createWorkspace === true)
+      payload.workspace = effectiveWorkspace()
     if (createPick !== null) {
       payload.createWorkspace = {
         ...(createName.trim().length === 0 ? {} : { name: createName.trim() }),
@@ -676,9 +741,10 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const effortEntryCard = effortRouteCard
     ? catalogModel(effortRouteCard.provider, effortRouteCard.model)
     : null
-  const hasEfforts = !!(
-    effortEntryCard?.reasoning?.efforts && effortEntryCard.reasoning.efforts.length > 0
-  )
+  const hasEfforts =
+    catalogView === null
+      ? effortRouteCard?.reasoningEffort !== undefined
+      : (effortEntryCard?.reasoning?.efforts?.length ?? 0) > 0
   const effortValue =
     effortRouteCard && effortRouteCard.reasoningEffort
       ? `强度 ${effortText(
@@ -704,6 +770,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     }
   }
 
+  const workspaceOffered =
+    fixedWorkspace !== null || request.switchWorkspace === true || request.createWorkspace === true
   let wsValue: string
   let wsChangeable: boolean
   if (fixedWorkspace) {
@@ -712,19 +780,22 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   } else if (createPick !== null) {
     wsValue = createValue()
     wsChangeable = true
-  } else if (needsWorkspace()) {
+  } else if (workspaceOffered) {
     const effectiveCard = effectiveWorkspace()
-    const pickedCard = (request.workspaces ?? []).find((w) => w.id === effectiveCard)
+    const pickedCard =
+      (workspaceList ?? []).find((w) => w.id === effectiveCard) ??
+      (request.previous?.workspace?.id === effectiveCard ? request.previous.workspace : undefined)
     wsValue = pickedCard
       ? `${pickedCard.title}（${pickedCard.path}）`
-      : `原工作区（${request.origin ? request.origin.path : ''}）`
+      : effectiveCard === 'origin'
+        ? `原工作区（${request.origin ? request.origin.path : ''}）`
+        : effectiveCard
     wsChangeable = true
   } else {
     wsValue = `原工作区（${request.origin ? request.origin.path : ''}）`
     wsChangeable = false
   }
-  const showWorkspace =
-    fixedWorkspace !== null || needsWorkspace() || request.workspaceCreate !== undefined
+  const showWorkspace = workspaceOffered
 
   const reviewRow =
     reviewOffer === null ? null : (
@@ -780,7 +851,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   }
 
   const modeToggle =
-    request.delivery === undefined ? undefined : (
+    request.deliveryAvailable !== true ? undefined : (
       <button
         type="button"
         aria-label="目标：新建或投递"
@@ -790,7 +861,9 @@ function Picker({ request, operations, onSettled }: PickerProps) {
         }
         disabled={busy}
         onClick={() => {
-          setMode(mode === 'new' ? 'session' : 'new')
+          const next = mode === 'new' ? 'session' : 'new'
+          setMode(next)
+          if (next === 'session') loadSessions()
         }}
         className={cn(
           'dshx:mr-1 dshx:inline-flex dshx:h-7 dshx:shrink-0 dshx:cursor-pointer dshx:items-center',
@@ -819,14 +892,20 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   /** The picked delivery target, named for the summary row. */
   function sessionValue(): string {
-    const sessions = request.delivery?.sessions ?? []
-    const picked = sessions.find((session) => session.id === sessionPick)
-    if (picked === undefined) return '未选择'
+    const picked = (sessionList ?? []).find((session) => session.id === sessionPick)
+    if (picked === undefined) return sessionRows.kind === 'loading' ? '正在读取会话列表…' : '未选择'
     return `${picked.title ?? '(无标题会话)'}（${picked.id}）`
   }
 
   function sessionBody() {
-    const sessions = request.delivery?.sessions ?? []
+    const sessions = sessionList
+    if (sessions === null) {
+      return (
+        <div className={EMPTY_CLASS}>
+          {sessionRows.kind === 'failed' ? sessionRows.message : '正在读取会话列表…'}
+        </div>
+      )
+    }
     const needle = query.trim().toLowerCase()
     const filtered = sessions.filter((session) => {
       if (needle.length === 0) return true
@@ -945,7 +1024,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function modelBody() {
     const needle = query.trim().toLowerCase()
     const groups: CatalogGroup[] = []
-    for (const group of catalog?.groups ?? []) {
+    for (const group of catalogView?.groups ?? []) {
       if (!modelProviderAllowed(group.id)) continue
       const kept = group.models.filter((model) => {
         const haystack =
@@ -954,7 +1033,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
       })
       if (kept.length > 0) groups.push({ id: group.id, name: group.name, models: kept })
     }
-    const failures = (catalog?.failures ?? []).filter((failure) => {
+    const failures = (catalogView?.failures ?? []).filter((failure) => {
       if (!modelProviderAllowed(failure.id)) return false
       if (needle.length === 0) return true
       return `${failure.name} ${failure.id} ${failure.message}`.toLowerCase().includes(needle)
@@ -1000,8 +1079,10 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           />
         ) : null}
         <div className={DIVIDER_CLASS} />
-        {catalog === null && error === null ? (
-          <div className={EMPTY_CLASS}>正在加载模型目录…</div>
+        {catalogView === null ? (
+          <div className={EMPTY_CLASS}>
+            {catalog.kind === 'failed' ? catalog.message : '正在加载模型目录…'}
+          </div>
         ) : groups.length === 0 && failures.length === 0 ? (
           <div className={EMPTY_CLASS}>
             {needle.length > 0 ? '没有匹配的模型' : '没有可用的模型'}
@@ -1089,6 +1170,13 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             }}
           />
         )}
+        {catalogView === null ? (
+          <div className={EMPTY_CLASS}>
+            {catalog.kind === 'failed' ? catalog.message : '正在加载思考强度…'}
+          </div>
+        ) : efforts.length === 0 ? (
+          <div className={EMPTY_CLASS}>该模型没有可选的思考强度</div>
+        ) : null}
         {efforts.length === 0 ? null : <div className={DIVIDER_CLASS} />}
         {efforts.map((effort) => {
           const marker =
@@ -1178,12 +1266,9 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     )
   }
 
-  /** What the picked target directory supports for a fresh workspace, when it supports any. */
-  function createFor(id: string, path: string | undefined): TargetCreateWire | undefined {
-    const block = request.workspaceCreate
-    if (block === undefined) return undefined
-    if (id === 'origin') return block.origin
-    return path === undefined ? undefined : block.byPath?.[path]
+  /** What the picked target directory supports for a fresh workspace, once its probe answered. */
+  function createFor(path: string | undefined): Option<TargetCreateWire | undefined> {
+    return path === undefined ? UNASKED : (creates[path] ?? UNASKED)
   }
 
   /** The target the workspace row currently names, as the chained form needs it. */
@@ -1196,7 +1281,9 @@ function Picker({ request, operations, onSettled }: PickerProps) {
         path: request.origin?.path,
       }
     }
-    const row = (request.workspaces ?? []).find((entry) => entry.id === ws)
+    const row =
+      (workspaceList ?? []).find((entry) => entry.id === ws) ??
+      (request.previous?.workspace?.id === ws ? request.previous.workspace : undefined)
     return {
       id: ws,
       title: row?.title ?? ws,
@@ -1208,7 +1295,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function createValue(): string {
     if (createPick === null) return '未选择'
     const target = pickedTarget()
-    const baselines = createFor(target.id, target.path)?.baselines ?? []
+    const probe = createFor(target.path)
+    const baselines = probe.kind === 'ready' ? (probe.value?.baselines ?? []) : []
     const baseline = baselines[baselineIndex] ?? baselines[0]
     const name = createName.trim().length === 0 ? '自动命名' : createName.trim()
     return `${name} · ${baseline?.label ?? '默认基线'}`
@@ -1216,7 +1304,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 
   function workspaceFormBody() {
     const target = pickedTarget()
-    const create = createFor(target.id, target.path)
+    const probe = createFor(target.path)
+    const create = probe.kind === 'ready' ? probe.value : undefined
     const baselines = create?.baselines ?? []
     return (
       <div className="dshx:flex dshx:flex-col">
@@ -1231,6 +1320,11 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           }}
         />
         <div className={DIVIDER_CLASS} />
+        {probe.kind !== 'ready' ? (
+          <div className={EMPTY_CLASS}>
+            {probe.kind === 'failed' ? probe.message : '正在探测该仓库…'}
+          </div>
+        ) : null}
         <Entry
           label="新建工作区"
           description={
@@ -1286,7 +1380,14 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   }
 
   function workspaceBody() {
-    const wsList = request.workspaces ?? []
+    const wsList = workspaceList
+    if (wsList === null) {
+      return (
+        <div className={EMPTY_CLASS}>
+          {workspaceRows.kind === 'failed' ? workspaceRows.message : '正在读取工作区…'}
+        </div>
+      )
+    }
     const wsNeedle = query.trim().toLowerCase()
     const wsFiltered = wsList.filter((w) => {
       return wsNeedle.length === 0 || `${w.title} ${w.path}`.toLowerCase().includes(wsNeedle)
@@ -1308,8 +1409,12 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             setWsPick('origin')
             setCreatePick(null)
             setDraftOpen(false)
-            if (createFor('origin', request.origin?.path) === undefined) nav.reset()
-            else nav.push('workspace-form')
+            if (request.createWorkspace === true && request.origin !== undefined) {
+              loadCreate(request.origin.path)
+              nav.push('workspace-form')
+            } else {
+              nav.reset()
+            }
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1334,8 +1439,12 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                     setWsPick(w.id)
                     setCreatePick(null)
                     setDraftOpen(false)
-                    if (createFor(w.id, w.path) === undefined) nav.reset()
-                    else nav.push('workspace-form')
+                    if (request.createWorkspace === true) {
+                      loadCreate(w.path)
+                      nav.push('workspace-form')
+                    } else {
+                      nav.reset()
+                    }
                   }
                 }}
               />
@@ -1477,11 +1586,17 @@ function apply(ctx: DshClientContext) {
     cancel(requestId) {
       return callRpc<RpcResult>('cancel', { requestId })
     },
-    modelCatalog() {
-      const session = ctx.remote.session
-      if (session === undefined || session.modelCatalog === undefined)
-        throw new Error('the host exposes no session remote')
-      return session.modelCatalog()
+    workspaces(requestId) {
+      return callRpc<WorkspacesResult>('workspaces', { requestId })
+    },
+    createWorkspace(requestId, path) {
+      return callRpc<CreateResult>('create', { requestId, path })
+    },
+    sessions(requestId) {
+      return callRpc<SessionsResult>('sessions', { requestId })
+    },
+    models(requestId) {
+      return callRpc<ModelsResult>('models', { requestId })
     },
   }
   ctx.slots.inject('shell.overlay', () => {
@@ -1498,6 +1613,6 @@ function apply(ctx: DshClientContext) {
 }
 
 export { apply }
-export const inject = ['slots', 'remote', 'remote.session']
+export const inject = ['slots']
 
-export const testHandles = { Picker }
+export const testHandles = { Picker, Overlay }

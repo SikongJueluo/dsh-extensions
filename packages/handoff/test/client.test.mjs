@@ -45,18 +45,26 @@ function request(overrides = {}) {
     },
     review: { defaultRounds: 5 },
     origin: { id: 'origin', title: 'origin', path: '/repo' },
-    workspaces: [],
-    pickWorkspace: false,
+    switchWorkspace: false,
+    createWorkspace: false,
+    deliveryAvailable: false,
     ...overrides,
   }
 }
 
-function operations(catalog = CATALOG) {
+function operations({ catalog = CATALOG, workspaces = [], sessions = [], create } = {}) {
   return {
     pending: vi.fn(async () => ({ requests: [] })),
     choose: vi.fn(async () => ({ ok: true })),
     cancel: vi.fn(async () => ({ ok: true })),
-    modelCatalog: vi.fn(async () => ({ ok: true, value: catalog })),
+    workspaces: vi.fn(async () => ({ ok: true, workspaces })),
+    createWorkspace: vi.fn(async () => ({ ok: true, create })),
+    sessions: vi.fn(async () => ({ ok: true, sessions })),
+    models: vi.fn(async () => ({
+      ok: true,
+      groups: catalog.groups,
+      failures: catalog.failures ?? [],
+    })),
   }
 }
 
@@ -75,6 +83,11 @@ function buttonWith(text) {
   return buttons().find(
     (button) => button.textContent.includes(text) || button.getAttribute('aria-label') === text,
   )
+}
+
+function changeButton(label) {
+  const field = [...container.querySelectorAll('span')].find((node) => node.textContent === label)
+  return field.parentElement.querySelector('button')
 }
 
 async function renderPicker(ops, req) {
@@ -129,7 +142,7 @@ describe('registration', () => {
       id: 'dsh-handoff-picker',
       order: 50,
     })
-    expect(inject).toEqual(['slots', 'remote', 'remote.session'])
+    expect(inject).toEqual(['slots'])
   })
 })
 
@@ -347,7 +360,7 @@ describe('confirmation card', () => {
         },
       ],
     }
-    const ops = operations(catalog)
+    const ops = operations({ catalog })
     const req = request({
       defaultChoice: { kind: 'model', provider: 'deepseek', model: 'chat' },
       preset: {
@@ -387,14 +400,16 @@ describe('confirmation card', () => {
 
   it('keeps the current model when the selected preset allows its provider', async () => {
     const ops = operations({
-      groups: [
-        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
-        {
-          id: 'acp-antigravity',
-          name: 'Antigravity',
-          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
-        },
-      ],
+      catalog: {
+        groups: [
+          { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'chat', name: 'Chat' }] },
+          {
+            id: 'acp-antigravity',
+            name: 'Antigravity',
+            models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+          },
+        ],
+      },
     })
     const req = request({
       defaultChoice: { kind: 'model', provider: 'deepseek', model: 'chat' },
@@ -446,7 +461,7 @@ describe('confirmation card', () => {
         },
       ],
     }
-    const ops = operations(catalog)
+    const ops = operations({ catalog })
     const req = request({
       inherited: { provider: 'acp-antigravity', model: 'gemini-4-neon' },
       fallback: { provider: 'deepseek', model: 'chat' },
@@ -486,7 +501,7 @@ describe('confirmation card', () => {
   })
 
   it('lets a restricted preset pick its own model when the catalog offers none', async () => {
-    const ops = operations({ groups: [] })
+    const ops = operations({ catalog: { groups: [] } })
     const req = request({
       defaultChoice: { kind: 'inherit' },
       preset: {
@@ -581,10 +596,10 @@ describe('confirmation card', () => {
   ]
 
   it('switches to delivery mode and submits the picked session only', async () => {
-    const ops = operations()
+    const ops = operations({ sessions: SESSIONS })
     await renderPicker(
       ops,
-      request({ delivery: { sessions: SESSIONS }, agency: { team: true, goal: true } }),
+      request({ deliveryAvailable: true, agency: { team: true, goal: true } }),
     )
     const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
     expect(toggle).not.toBeNull()
@@ -633,8 +648,8 @@ describe('confirmation card', () => {
   })
 
   it('searches the delivery roster by title and path', async () => {
-    const ops = operations()
-    await renderPicker(ops, request({ delivery: { sessions: SESSIONS } }))
+    const ops = operations({ sessions: SESSIONS })
+    await renderPicker(ops, request({ deliveryAvailable: true }))
     const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
     await act(async () => {
       toggle.click()
@@ -657,8 +672,8 @@ describe('confirmation card', () => {
   })
 
   it('explains an empty delivery roster and refuses to submit without a pick', async () => {
-    const ops = operations()
-    await renderPicker(ops, request({ delivery: { sessions: [] } }))
+    const ops = operations({ sessions: [] })
+    await renderPicker(ops, request({ deliveryAvailable: true }))
     const toggle = container.querySelector('[aria-label="目标：新建或投递"]')
     await act(async () => {
       toggle.click()
@@ -682,27 +697,20 @@ describe('confirmation card', () => {
   })
 
   const CREATION_OFFER = {
-    origin: {
-      git: false,
-      baselines: [
-        { label: '最近已提交层（@-）', from: '@-' },
-        { label: '当前工作副本（@，含未提交）', from: '@' },
-        { label: 'main', from: 'main' },
-        { label: 'dev', from: 'dev' },
-      ],
-    },
+    git: false,
+    baselines: [
+      { label: '最近已提交层（@-）', from: '@-' },
+      { label: '当前工作副本（@，含未提交）', from: '@' },
+      { label: 'main', from: 'main' },
+      { label: 'dev', from: 'dev' },
+    ],
   }
 
   it('offers a new workspace with the repository baselines', async () => {
-    const ops = operations()
-    await renderPicker(
-      ops,
-      request({ pickWorkspace: true, workspaceCreate: CREATION_OFFER, workspaces: [] }),
-    )
+    const ops = operations({ create: CREATION_OFFER })
+    await renderPicker(ops, request({ switchWorkspace: true, createWorkspace: true }))
     await act(async () => {
-      buttons()
-        .filter((button) => button.textContent.includes('更改'))[2]
-        .click()
+      changeButton('工作区').click()
       await Promise.resolve()
     })
     await act(async () => {
@@ -747,20 +755,14 @@ describe('confirmation card', () => {
   })
 
   it('drops a pending creation when another workspace is picked', async () => {
-    const ops = operations()
-    await renderPicker(
-      ops,
-      request({
-        pickWorkspace: true,
-        workspaceCreate: CREATION_OFFER,
-        workspaces: [{ id: 'ws-x', title: 'Other', path: '/repo/other', missing: false }],
-      }),
-    )
+    const ops = operations({
+      workspaces: [{ id: 'ws-x', title: 'Other', path: '/repo/other', missing: false }],
+      create: CREATION_OFFER,
+    })
+    await renderPicker(ops, request({ switchWorkspace: true, createWorkspace: true }))
     const openWorkspaceRow = async () => {
       await act(async () => {
-        buttons()
-          .filter((button) => button.textContent.includes('更改'))[2]
-          .click()
+        changeButton('工作区').click()
         await Promise.resolve()
       })
     }
@@ -783,6 +785,14 @@ describe('confirmation card', () => {
       buttonWith('Other').click()
       await Promise.resolve()
     })
+    await act(async () => {
+      buttonWith('返回').click()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      buttonWith('返回').click()
+      await Promise.resolve()
+    })
     expect(textOf(container)).not.toContain('自动命名')
     await act(async () => {
       buttonWith('开始交接').click()
@@ -794,16 +804,13 @@ describe('confirmation card', () => {
 
   it('keeps the creation entry hidden without a worktree service', async () => {
     await renderPicker(
-      operations(),
-      request({
-        pickWorkspace: true,
+      operations({
         workspaces: [{ id: 'ws-x', title: 'Other', path: '/repo/other', missing: false }],
       }),
+      request({ switchWorkspace: true }),
     )
     await act(async () => {
-      buttons()
-        .filter((button) => button.textContent.includes('更改'))[2]
-        .click()
+      changeButton('工作区').click()
       await Promise.resolve()
     })
     expect(textOf(container)).not.toContain('新建工作区')
@@ -816,13 +823,15 @@ describe('confirmation card', () => {
 
   it('submits the selected target preset with the target policy default model', async () => {
     const ops = operations({
-      groups: [
-        {
-          id: 'acp-antigravity',
-          name: 'Antigravity',
-          models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
-        },
-      ],
+      catalog: {
+        groups: [
+          {
+            id: 'acp-antigravity',
+            name: 'Antigravity',
+            models: [{ id: 'gemini-4-neon', name: 'Gemini Neon' }],
+          },
+        ],
+      },
     })
     const req = request({
       defaultChoice: { kind: 'model', provider: 'acp-antigravity', model: 'gemini-4-neon' },

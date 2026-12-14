@@ -407,6 +407,8 @@ warn 级：`duplicate-export-aliases` 5（`export class X` + `export default X` 
 
 2026-11-18 session-write-access 改用宿主悬浮列表后不再在 effect 中写组件状态，移除原 `react/set-state-in-effect` 抑制及其登记；没有新增豁免。
 
+2026-12-14 handoff 交接卡改为按需加载后不再在挂载 effect 里写组件状态，移除原 `react/set-state-in-effect` 抑制及其登记；没有新增豁免。
+
 若希望更严：`require-unicode-regexp`（228）、`prefer-strict-equal` 与
 `prefer-to-be-truthy/falsy`（vitest 风格，606）、`strict-boolean-expressions`（B2）
 都可以改为保留，代价是相应存量必须一起改。

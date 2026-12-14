@@ -38,10 +38,10 @@ function request(overrides = {}) {
     preset: { options: [{ id: 'preset-a', name: 'Preset A' }], default: { kind: 'inherit' } },
     review: { defaultRounds: 5 },
     agency: { team: true, goal: true },
-    delivery: { sessions: SESSIONS },
+    deliveryAvailable: true,
     origin: { id: 'origin', title: 'origin', path: '/repo' },
-    workspaces: [],
-    pickWorkspace: false,
+    switchWorkspace: false,
+    createWorkspace: false,
     ...overrides,
   }
 }
@@ -51,7 +51,10 @@ function operations() {
     pending: () => Promise.resolve({ requests: [] }),
     choose: () => Promise.resolve({ ok: true }),
     cancel: () => Promise.resolve({ ok: true }),
-    modelCatalog: () => Promise.resolve({ ok: true, value: { groups: [] } }),
+    workspaces: () => Promise.resolve({ ok: true, workspaces: [] }),
+    createWorkspace: () => Promise.resolve({ ok: true }),
+    sessions: () => Promise.resolve({ ok: true, sessions: SESSIONS }),
+    models: () => Promise.resolve({ ok: true, groups: [] }),
   }
 }
 

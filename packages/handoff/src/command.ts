@@ -11,7 +11,12 @@ import type {} from '@deepseek-ai/dsh-user-questions'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { deliverHandoff, spawnHandoff } from './spawn.js'
 import { resolveDeliveryTarget, snapshotDeliverySessions, type DeliveryRoster } from './delivery.js'
-import { baselineFor, snapshotTargetCreate, type TargetCreate } from './workspace-create.js'
+import {
+  baselineFor,
+  canCreateAnywhere,
+  snapshotTargetCreate,
+  type TargetCreate,
+} from './workspace-create.js'
 import { debugQuietly, errorTag } from './diagnostics.js'
 import { COMMAND_NAME, COMPLETE_MARKER, DEFAULT_BRIEF_DIR, PACKAGE_NAME } from './identity.js'
 import { briefInstruction, continueInstruction, startHandoffWatch, timestampSlug } from './brief.js'
@@ -19,20 +24,27 @@ import type { ModelChoice, PresetChoice } from './choice.js'
 import type { HandoffRuntime, PendingHandoff } from './pending.js'
 import { findLatestUnspawned, metaPathFor, writeMeta, type RecoveredHandoff } from './meta.js'
 import type {
+  CatalogFailureWire,
+  CatalogGroupWire,
+  ChoiceLoaders,
+  ModelWire,
   ReviewPick,
   TargetCreateWire,
-  WorkspaceCreateRequestWire,
   WorkspacePick,
   WorkspaceWire,
 } from './channel.js'
 import {
   consumeTitleSpec,
+  hasOtherWorkspaces,
   resolveFlagTarget,
   resolveTargetById,
+  snapshotOrigin,
   snapshotRoster,
+  summaryById,
   targetForOrigin,
   type HandoffTarget,
   type WorkspaceRoster,
+  type WorkspaceSummary,
 } from './workspace.js'
 import {
   defaultRoute,
@@ -219,6 +231,42 @@ function choiceForPreset(
   return firstAllowedRoute(catalog, presetKit, presetId) ?? choice
 }
 
+/** The catalog snapshot in the provider-grouped shape the card's model and effort options render. */
+function wireCatalog(snapshot: CatalogSnapshot): {
+  groups: readonly CatalogGroupWire[]
+  failures: readonly CatalogFailureWire[]
+} {
+  const groups = new Map<string, { id: string; name: string; models: ModelWire[] }>()
+  for (const model of snapshot.models) {
+    let group = groups.get(model.provider)
+    if (group === undefined) {
+      group = { id: model.provider, name: model.providerName, models: [] }
+      groups.set(model.provider, group)
+    }
+    group.models.push({
+      id: model.model,
+      name: model.name,
+      ...(model.description === undefined ? {} : { description: model.description }),
+      ...(model.efforts === undefined
+        ? {}
+        : {
+            reasoning: {
+              efforts: model.efforts.map((effort) => ({ id: effort.id, name: effort.name })),
+              ...(model.defaultEffort === undefined ? {} : { defaultEffort: model.defaultEffort }),
+            },
+          }),
+    })
+  }
+  return {
+    groups: [...groups.values()],
+    failures: snapshot.failures.map((failure) => ({
+      id: failure.id,
+      name: failure.name,
+      message: failure.message,
+    })),
+  }
+}
+
 /** One target's creation support as the card receives it. */
 function wireCreate(target: TargetCreate): { wire: TargetCreateWire } {
   return {
@@ -261,6 +309,7 @@ type AskOutcome =
 /** Retry defaults recovered from a previous attempt's sidecar meta. */
 interface PreviousDefaults {
   readonly workspaceId?: WorkspacePick
+  readonly workspace?: WorkspaceSummary
 }
 
 /** Host-resolved defaults for one handoff, independent of how the pick is collected: the retry's record beats the remembered preference, which beats first-time inheritance. Issues mark a default that must not run as-is. */
@@ -284,10 +333,10 @@ type PresetAskOutcome =
 /** Resolve a workspace verdict (browser pick or card pick) into a spawn target. */
 async function resolvePick(
   ctx: Context,
-  roster: WorkspaceRoster,
+  origin: WorkspaceSummary,
   pick: WorkspacePick,
 ): Promise<HandoffTarget | { error: string }> {
-  if (pick === 'origin') return targetForOrigin(roster)
+  if (pick === 'origin') return targetForOrigin(origin)
   const target = await resolveTargetById(ctx, pick)
   return target ?? { error: `所选工作区已不在注册表中（${pick}），请重试 /handoff` }
 }
@@ -592,12 +641,16 @@ async function askReviewCard(
 /** The review block on the wire: `fixed` marks a flag-decided verdict shown read-only (the summary must never contradict the flags), otherwise it is the offered toggle the card or a fallback card asks about. */
 type ReviewWire = { defaultRounds: number; enabled?: boolean; fixed?: boolean }
 
-/** Everything one pick needs; the collector differs per path, the defaults do not. */
+/**
+ * Everything one pick needs; the collector differs per path, the defaults do not.
+ * `roster` exists only for the question-card path, `card` only for the browser card.
+ */
 interface ResolveChoiceInput {
   readonly rt: HandoffRuntime
   readonly agent: Agent
   readonly task: string
-  readonly roster: WorkspaceRoster
+  readonly origin: WorkspaceSummary
+  readonly roster?: WorkspaceRoster
   readonly needWorkspace: boolean
   readonly modelFixed: boolean
   readonly defaults: ChoiceDefaults
@@ -606,10 +659,17 @@ interface ResolveChoiceInput {
   readonly previous?: PreviousDefaults
   readonly reviewWire?: ReviewWire
   readonly agencyOn?: { readonly team?: boolean; readonly goal?: boolean }
-  readonly delivery?: DeliveryRoster
-  readonly workspaceCreate?: WorkspaceCreateRequestWire
+  readonly card?: ChoiceCardInput
   readonly fixedRoute?: RouteSummary
   readonly fixedWorkspace?: WorkspaceWire
+}
+
+/** What the browser card offers, and how it loads each option when the operator opens it. */
+interface ChoiceCardInput {
+  readonly loaders: ChoiceLoaders
+  readonly switchWorkspace?: boolean
+  readonly createWorkspace?: boolean
+  readonly deliveryAvailable?: boolean
 }
 
 async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
@@ -617,6 +677,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     rt,
     agent,
     task,
+    origin,
     roster,
     needWorkspace,
     modelFixed,
@@ -626,8 +687,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     previous,
     reviewWire,
     agencyOn,
-    delivery,
-    workspaceCreate,
+    card,
     fixedRoute,
     fixedWorkspace,
   } = input
@@ -662,7 +722,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     }
   }
 
-  if (channel !== undefined && channel.clientAttached()) {
+  if (channel !== undefined && card !== undefined && channel.clientAttached()) {
     const outcome = await channel.request(
       {
         sessionId: String(agent.id),
@@ -684,13 +744,10 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
                   : { defaultIssue: defaults.presetIssue }),
               },
             }),
-        ...(needWorkspace
-          ? {
-              origin: roster.origin,
-              workspaces: roster.others,
-              pickWorkspace: true,
-            }
-          : {}),
+        origin,
+        ...(card.switchWorkspace === true ? { switchWorkspace: true } : {}),
+        ...(card.createWorkspace === true ? { createWorkspace: true } : {}),
+        ...(card.deliveryAvailable === true ? { deliveryAvailable: true } : {}),
         ...(modelFixed
           ? {
               modelFixed: true,
@@ -710,14 +767,18 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(fixedWorkspace !== undefined ? { fixedWorkspace } : {}),
         ...(previous?.workspaceId === undefined
           ? {}
-          : { previous: { workspaceId: previous.workspaceId } }),
+          : {
+              previous: {
+                workspaceId: previous.workspaceId,
+                ...(previous.workspace === undefined ? {} : { workspace: previous.workspace }),
+              },
+            }),
         ...(reviewWire === undefined ? {} : { review: reviewWire }),
         ...(agency === undefined ? {} : { agency }),
         ...(agencyOn === undefined ? {} : { agencyOn }),
-        ...(delivery === undefined ? {} : { delivery }),
-        ...(workspaceCreate === undefined ? {} : { workspaceCreate }),
       },
       rt.pickTimeoutMs,
+      card.loaders,
     )
     if (outcome !== undefined) {
       if (outcome.kind === 'cancel') return { kind: 'cancel' }
@@ -740,7 +801,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
         ...(outcome.createWorkspace === undefined
           ? {}
           : { createWorkspace: outcome.createWorkspace }),
-        ...(workspaceCreate === undefined ? {} : { createWorkspaceAsked: true }),
+        ...(card.createWorkspace === true ? { createWorkspaceAsked: true } : {}),
         confirmedModel: true,
       }
     }
@@ -768,7 +829,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
       defaults.choiceIssue,
     )
     if (model.kind === 'cancel') return model
-    if (!needWorkspace) {
+    if (roster === undefined || !needWorkspace) {
       const review = reviewAsk
         ? await askReviewCard(ctx, agent, reviewWire.defaultRounds)
         : undefined
@@ -791,7 +852,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
   }
 
   const baseChoice: ModelChoice = { kind: 'inherit' }
-  if (!needWorkspace) {
+  if (roster === undefined || !needWorkspace) {
     const review = reviewAsk ? await askReviewCard(ctx, agent, reviewWire.defaultRounds) : undefined
     return finish(baseChoice, 'origin', review?.enabled === true ? review : undefined, false)
   }
@@ -943,7 +1004,10 @@ async function startDelivery(input: DeliveryStart): Promise<CommandResult> {
   )
 }
 
-/** Build the `/handoff` command definition. */
+/**
+ * Build the `/handoff` command definition.
+ * A plain handoff resolves the origin workspace and publishes its card; the other rows, the per-directory creation probes, the session roster and the model catalog are loaded only when the operator opens that option, or for the flag paths and question cards that need them up front.
+ */
 export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition {
   const { ctx, config } = rt
   return {
@@ -1095,30 +1159,31 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         )
       }
 
-      const roster = await snapshotRoster(ctx, cwd)
-      const originCreate = await snapshotTargetCreate(ctx, key, roster.origin.path)
-      const createsByPath = new Map<string, { wire: TargetCreateWire } | undefined>()
-      if (originCreate !== undefined)
-        createsByPath.set(roster.origin.path, wireCreate(originCreate))
-      await Promise.all(
-        roster.others.map(async (row) => {
-          if (row.missing) return
-          const target = await snapshotTargetCreate(ctx, key, row.path)
-          if (target !== undefined) createsByPath.set(row.path, wireCreate(target))
-        }),
-      )
-      const creationOffered = createsByPath.size > 0
-      const originTargetCreate = createsByPath.get(roster.origin.path)
-      const workspaceCreateWire: WorkspaceCreateRequestWire | undefined = creationOffered
-        ? {
-            ...(originTargetCreate === undefined ? {} : { origin: originTargetCreate.wire }),
-            byPath: Object.fromEntries(
-              [...createsByPath.entries()]
-                .filter(([path]) => path !== roster.origin.path)
-                .map(([path, entry]) => [path, entry?.wire ?? { baselines: [], git: true }]),
-            ),
-          }
-        : undefined
+      const browserCard = rt.channel?.clientAttached() === true
+      const origin = await snapshotOrigin(ctx, cwd)
+      const createByPath = new Map<string, Promise<TargetCreate | undefined>>()
+      /** One directory's creation support, probed at most once: the card's option and the submit check share the answer. */
+      const loadCreate = (path: string): Promise<TargetCreate | undefined> => {
+        const started = createByPath.get(path) ?? snapshotTargetCreate(ctx, key, path)
+        createByPath.set(path, started)
+        return started
+      }
+      let rosterLoad: Promise<WorkspaceRoster> | undefined
+      /** Every registered workspace, fetched at most once: the card's picker and the workspace question share it. */
+      const loadWorkspaces = (): Promise<WorkspaceRoster> =>
+        (rosterLoad ??= snapshotRoster(ctx, cwd))
+      let sessionsLoad: Promise<DeliveryRoster | undefined> | undefined
+      /** The delivery roster, fetched at most once: the card's roster and the submit-time check share it. */
+      const loadSessions = (): Promise<DeliveryRoster | undefined> =>
+        (sessionsLoad ??= snapshotDeliverySessions(ctx, key))
+      let modelsLoad: Promise<CatalogSnapshot | undefined> | undefined
+      /** The model catalog, fetched at most once: the card's model option and the submit check share it. */
+      const loadModels = (): Promise<CatalogSnapshot | undefined> =>
+        (modelsLoad ??= loadModelCatalog(ctx))
+
+      const roster = browserCard ? undefined : await loadWorkspaces()
+      const originCreate =
+        !browserCard || workspaceSpec === 'new' ? await loadCreate(origin.path) : undefined
       if (workspaceSpec === 'new' && originCreate === undefined)
         return fail('当前组合没有可用的工作区创建能力（worktrees 服务缺失或该目录不是仓库）。')
       if (baseSpec !== undefined && baselineFor(originCreate, baseSpec) === undefined)
@@ -1128,14 +1193,27 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             '(无)'
           }`,
         )
+      let creationOffered = canCreateAnywhere(ctx)
+      if (roster !== undefined && creationOffered) {
+        const probes = await Promise.all(
+          roster.others.filter((row) => !row.missing).map((row) => loadCreate(row.path)),
+        )
+        creationOffered = originCreate !== undefined || probes.some((one) => one !== undefined)
+      }
+      /** Whether the roster offers another usable workspace: the card needs the answer, not the rows. */
+      function offersOtherWorkspace(): boolean {
+        return roster === undefined
+          ? hasOtherWorkspaces(ctx, origin.id)
+          : roster.others.some((row) => !row.missing)
+      }
+      const otherWorkspace = offersOtherWorkspace()
       const needWorkspace =
-        flagTarget === undefined &&
-        (roster.others.some((row) => !row.missing) || (creationOffered && workspaceSpec !== 'new'))
-      const deliveryRoster = await snapshotDeliverySessions(ctx, key)
+        flagTarget === undefined && (otherWorkspace || (creationOffered && workspaceSpec !== 'new'))
       let deliveryTarget:
         | { sessionId: string; title?: string; cwd?: string; requestId?: string }
         | undefined
       if (deliverySpec !== undefined) {
+        const deliveryRoster = await loadSessions()
         if (deliveryRoster === undefined)
           return fail('宿主没有可用的会话列表，无法投递到已有会话。')
         const resolved = resolveDeliveryTarget(deliveryRoster, deliverySpec)
@@ -1174,6 +1252,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
 
       if (deliveryTarget === undefined && recovered?.meta.delivery !== undefined) {
         const stored = recovered.meta.delivery
+        const deliveryRoster = await loadSessions()
         if (deliveryRoster === undefined)
           return fail('宿主没有可用的会话列表，无法投递到已有会话。')
         const row = deliveryRoster.sessions.find((session) => session.id === stored.sessionId)
@@ -1195,10 +1274,18 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       const taskText = recovered?.meta.task ?? task
       const originSession = recovered?.meta.originSession ?? key
       const createdAt = recovered?.meta.createdAt ?? Date.now()
+      const previousWorkspaceId = recovered?.meta.target.workspaceId ?? 'origin'
       const previous: PreviousDefaults | undefined =
         recovered === undefined
           ? undefined
-          : { workspaceId: recovered.meta.target.workspaceId ?? 'origin' }
+          : {
+              workspaceId: previousWorkspaceId,
+              ...(previousWorkspaceId === 'origin'
+                ? {}
+                : await summaryById(ctx, previousWorkspaceId).then((row) =>
+                    row === undefined ? {} : { workspace: row },
+                  )),
+            }
       const remembered = await rt.preferences?.read()
       const preferredChoice: ModelChoice =
         flagChoice !== undefined
@@ -1219,15 +1306,15 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ? choiceForPreset(ctx, agent, preferredChoice, defaultPreset)
           : preferredChoice
       const presets = await snapshotPresets(ctx, agent)
-      const browserAttached = rt.channel !== undefined && rt.channel.clientAttached()
       const needsCatalog =
         flagChoice === undefined &&
         modelPolicyIssue(ctx, agent, defaultChoice, defaultPreset) !== undefined
       const wantsRoutes =
-        needsCatalog || (!browserAttached && flagChoice === undefined && config.modelMenu !== false)
+        needsCatalog || (!browserCard && flagChoice === undefined && config.modelMenu !== false)
       const wantsValidation = flagChoice === undefined && defaultChoice.kind === 'model'
-      const catalog = wantsRoutes || wantsValidation ? await loadModelCatalog(ctx) : undefined
-      if (needsCatalog) {
+      const catalog =
+        !browserCard && (wantsRoutes || wantsValidation) ? await loadModels() : undefined
+      if (needsCatalog && catalog !== undefined) {
         defaultChoice = choiceForPreset(ctx, agent, preferredChoice, defaultPreset, catalog)
       }
       const catalogChoiceIssue =
@@ -1244,13 +1331,38 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         ...(presetIssue === undefined ? {} : { presetIssue }),
       }
       const notOrigin = String(agent.id) !== originSession
+      const loaders: ChoiceLoaders | undefined = browserCard
+        ? {
+            workspaces: async () => (await loadWorkspaces()).others,
+            createWorkspace: async (path) => {
+              const one = await loadCreate(path)
+              return one === undefined ? undefined : wireCreate(one).wire
+            },
+            sessions: async () => (await loadSessions())?.sessions,
+            models: async () => {
+              const snapshot = await loadModels()
+              if (snapshot === undefined) return undefined
+              const issue = modelChoiceIssue(snapshot, defaults.choice)
+              return { ...wireCatalog(snapshot), ...(issue === undefined ? {} : { issue }) }
+            },
+          }
+        : undefined
+      const card: ChoiceCardInput | undefined =
+        loaders === undefined
+          ? undefined
+          : {
+              loaders,
+              switchWorkspace: flagTarget === undefined && otherWorkspace,
+              createWorkspace: creationOffered,
+              deliveryAvailable: ctx.get('sessionController') !== undefined,
+            }
 
       if (deliveryTarget !== undefined) {
         return startDelivery({
           rt,
           agent,
           cwd,
-          originTitle: roster.origin.title,
+          originTitle: origin.title,
           taskText,
           briefPath,
           metaPath,
@@ -1334,14 +1446,14 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         defaults.presetIssue === undefined
       ) {
         choice = flagChoice
-        target = flagTarget ?? targetForOrigin(roster)
+        target = flagTarget ?? targetForOrigin(origin)
         preset = defaultPreset
       } else if (
         flagChoice !== undefined &&
         (flagTarget !== undefined || createPick !== undefined)
       ) {
         choice = flagChoice
-        target = flagTarget ?? targetForOrigin(roster)
+        target = flagTarget ?? targetForOrigin(origin)
         preset = defaultPreset
         const presetAsk = defaults.presetIssue !== undefined
         if (
@@ -1352,7 +1464,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             rt,
             agent,
             task: taskLabel,
-            roster,
+            origin,
+            ...(roster === undefined ? {} : { roster }),
             needWorkspace: false,
             modelFixed: true,
             defaults,
@@ -1361,6 +1474,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             ...(previous === undefined ? {} : { previous }),
             ...(reviewWire === undefined ? {} : { reviewWire }),
             ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
+            ...(loaders === undefined ? {} : { card: { loaders } }),
             fixedRoute,
             fixedWorkspace,
           })
@@ -1377,7 +1491,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           rt,
           agent,
           task: taskLabel,
-          roster,
+          origin,
+          ...(roster === undefined ? {} : { roster }),
           needWorkspace,
           modelFixed: flagChoice !== undefined,
           defaults,
@@ -1386,8 +1501,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
           ...(previous === undefined ? {} : { previous }),
           ...(reviewWire === undefined ? {} : { reviewWire }),
           ...(teamOn || goalOn ? { agencyOn: { team: teamOn, goal: goalOn } } : {}),
-          ...(deliveryRoster === undefined ? {} : { delivery: deliveryRoster }),
-          ...(workspaceCreateWire === undefined ? {} : { workspaceCreate: workspaceCreateWire }),
+          ...(card === undefined ? {} : { card }),
           fixedRoute,
           fixedWorkspace,
         })
@@ -1400,14 +1514,14 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
               `投递模式不接受 ${MODEL_FLAG} / ${WORKSPACE_FLAG}：目标是已有会话，执行形态由它自己决定。`,
             )
           }
-          const picked = deliveryRoster?.sessions.find(
+          const picked = (await loadSessions())?.sessions.find(
             (session) => session.id === outcome.delivery?.sessionId,
           )
           return startDelivery({
             rt,
             agent,
             cwd,
-            originTitle: roster.origin.title,
+            originTitle: origin.title,
             taskText,
             briefPath,
             metaPath,
@@ -1429,21 +1543,22 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         dialogReview = outcome.review
         if (outcome.team !== undefined) teamOn = outcome.team
         if (outcome.goal !== undefined) goalOn = outcome.goal
-        const pickedPath =
-          outcome.workspace === 'origin'
-            ? roster.origin.path
-            : (roster.others.find((row) => row.id === outcome.workspace)?.path ?? cwd)
-        const pickedCreate = createsByPath.get(pickedPath)?.wire
+        if (outcome.createWorkspaceAsked === true) createPick = outcome.createWorkspace
+        confirmedModel = outcome.confirmedModel
+        const resolved = flagTarget ?? (await resolvePick(ctx, origin, outcome.workspace))
+        if ('error' in resolved) return fail(resolved.error)
         if (outcome.createWorkspace !== undefined) {
-          const offered =
-            pickedCreate?.blocked === undefined &&
+          const offered = await loadCreate(resolved.path)
+          const pickedCreate = offered === undefined ? undefined : wireCreate(offered).wire
+          const usable =
             pickedCreate !== undefined &&
+            pickedCreate.blocked === undefined &&
             (outcome.createWorkspace.from === undefined
               ? pickedCreate.baselines.length > 0
               : pickedCreate.baselines.some(
                   (baseline) => baseline.from === outcome.createWorkspace?.from,
                 ))
-          if (!offered) {
+          if (!usable) {
             return fail(
               `基线 "${outcome.createWorkspace.from ?? '(默认)'}" 不在这个工作区的可选基线里：${
                 pickedCreate?.baselines.map((baseline) => baseline.from ?? '(HEAD)').join('、') ??
@@ -1453,10 +1568,6 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             )
           }
         }
-        if (outcome.createWorkspaceAsked === true) createPick = outcome.createWorkspace
-        confirmedModel = outcome.confirmedModel
-        const resolved = flagTarget ?? (await resolvePick(ctx, roster, outcome.workspace))
-        if ('error' in resolved) return fail(resolved.error)
         target = resolved
       } else if (previous !== undefined) {
         choice = flagChoice ?? defaults.choice
@@ -1464,18 +1575,19 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         if (flagTarget !== undefined) {
           target = flagTarget
         } else if (previous.workspaceId !== undefined && previous.workspaceId !== 'origin') {
-          target = (await resolveTargetById(ctx, previous.workspaceId)) ?? targetForOrigin(roster)
+          target = (await resolveTargetById(ctx, previous.workspaceId)) ?? targetForOrigin(origin)
         } else {
-          target = targetForOrigin(roster)
+          target = targetForOrigin(origin)
         }
       } else {
         choice = flagChoice ?? defaults.choice
         preset = defaultPreset
-        target = flagTarget ?? targetForOrigin(roster)
+        target = flagTarget ?? targetForOrigin(origin)
       }
 
-      if (flagChoice === undefined && catalog !== undefined) {
-        const stale = modelChoiceIssue(catalog, choice)
+      const knownCatalog = catalog ?? (modelsLoad === undefined ? undefined : await modelsLoad)
+      if (flagChoice === undefined && knownCatalog !== undefined) {
+        const stale = modelChoiceIssue(knownCatalog, choice)
         if (stale !== undefined) {
           return fail(
             `${stale}。请重新执行 /handoff 并在配置卡中选择模型（或用 ${MODEL_FLAG} 指定本次模型）。`,
@@ -1492,7 +1604,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         return fail(`${policyIssue}。请重新执行 /handoff 并选择符合目标预设的模型。`)
       }
 
-      const crossWorkspace = target.path !== roster.origin.path
+      const crossWorkspace = target.path !== origin.path
       const choiceText = describeChoice(choice, sessionRoute(agent), defaultRoute(ctx))
       const presetText = presets === undefined ? undefined : describePreset(presets, preset)
       const rememberModel = flagChoice === undefined && confirmedModel

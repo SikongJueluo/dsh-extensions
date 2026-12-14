@@ -50,28 +50,49 @@ async function summarize(entity: WorkspaceEntity): Promise<WorkspaceSummary> {
   return { id: String(entity.id), title: entity.title, path: entity.path, missing }
 }
 
+/** The workspace the origin cwd belongs to: registry-resolved when registered, the bare cwd otherwise. The plain handoff needs only this one row, so nothing else is listed or probed. */
+export async function snapshotOrigin(ctx: Context, cwd: string): Promise<WorkspaceSummary> {
+  const registry = ctx.get('workspaceRegistry')
+  if (registry === undefined) return { id: '', title: lastSegment(cwd), path: cwd, missing: false }
+  const originEntity = await registry.resolveByPath(cwd)
+  if (originEntity === undefined) {
+    return { id: '', title: lastSegment(cwd), path: cwd, missing: false }
+  }
+  return summarize(originEntity)
+}
+
 /** Snapshot the roster for one origin cwd: its own workspace (registry-resolved when registered, the bare cwd otherwise) plus every other registered workspace with a `status()` precheck. Compositions without the registry service get an origin-only roster, which reproduces today's behavior. */
 export async function snapshotRoster(ctx: Context, cwd: string): Promise<WorkspaceRoster> {
+  const origin = await snapshotOrigin(ctx, cwd)
   const registry = ctx.get('workspaceRegistry')
-  if (registry === undefined) {
-    return { origin: { id: '', title: lastSegment(cwd), path: cwd, missing: false }, others: [] }
-  }
-  const originEntity = await registry.resolveByPath(cwd)
-  const origin: WorkspaceSummary =
-    originEntity === undefined
-      ? { id: '', title: lastSegment(cwd), path: cwd, missing: false }
-      : await summarize(originEntity)
+  if (registry === undefined) return { origin, others: [] }
   const entities = registry.list().filter((entity) => String(entity.id) !== origin.id)
   const others = await Promise.all(entities.map((entity) => summarize(entity)))
   return { origin, others }
 }
 
+/** One registered workspace row by id, when the registry still lists it: a retry can name its previous target without reading the whole roster. */
+export async function summaryById(ctx: Context, id: string): Promise<WorkspaceSummary | undefined> {
+  const entity = ctx.get('workspaceRegistry')?.get(WorkspaceId(id))
+  return entity === undefined ? undefined : summarize(entity)
+}
+
+/** Whether the registry holds a workspace besides the origin one: the card needs the answer to offer its picker, not the rows themselves. */
+export function hasOtherWorkspaces(ctx: Context, originId: string): boolean {
+  return (
+    ctx
+      .get('workspaceRegistry')
+      ?.list()
+      .some((entity) => String(entity.id) !== originId) ?? false
+  )
+}
+
 /** The target that keeps today's semantics: spawn on the origin cwd. */
-export function targetForOrigin(roster: WorkspaceRoster): HandoffTarget {
+export function targetForOrigin(origin: WorkspaceSummary): HandoffTarget {
   return {
-    ...(roster.origin.id.length === 0 ? {} : { workspaceId: roster.origin.id }),
-    path: roster.origin.path,
-    title: roster.origin.title,
+    ...(origin.id.length === 0 ? {} : { workspaceId: origin.id }),
+    path: origin.path,
+    title: origin.title,
   }
 }
 

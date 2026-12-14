@@ -39,7 +39,7 @@ const APPROVED = [
   ['packages/auto-env/src/index.ts', ['typescript/no-unsafe-type-assertion']],
   ['packages/context-audit/src/client/index.tsx', ['react/set-state-in-effect']],
 
-  ['packages/handoff/src/client/index.tsx', ['jsx-a11y/no-autofocus', 'react/set-state-in-effect']],
+  ['packages/handoff/src/client/index.tsx', ['jsx-a11y/no-autofocus']],
 
   ['packages/handoff/src/selection.ts', ['typescript/await-thenable']],
 

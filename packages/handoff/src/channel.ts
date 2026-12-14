@@ -53,7 +53,46 @@ export interface WorkspaceWire {
   readonly missing: boolean
 }
 
-/** What the browser learns about one pending pick. */
+/** One selectable reasoning effort, as the model menu labels it. */
+export interface EffortWire {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+
+/** One model the model menu may offer. */
+export interface ModelWire {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly reasoning?: {
+    readonly efforts: readonly EffortWire[]
+    readonly defaultEffort?: string
+  }
+}
+
+/** One provider group in the deployment catalog. */
+export interface CatalogGroupWire {
+  readonly id: string
+  readonly name: string
+  readonly models: readonly ModelWire[]
+}
+
+/** One provider whose catalog lookup failed (its models are unknown, not gone). */
+export interface CatalogFailureWire {
+  readonly id: string
+  readonly name: string
+  readonly message: string
+}
+
+/** The deployment model catalog as the card's model and effort options render it, plus the host's verdict on the choice the card started from. */
+export interface ChoiceModelsWire {
+  readonly groups: readonly CatalogGroupWire[]
+  readonly failures: readonly CatalogFailureWire[]
+  readonly issue?: string
+}
+
+/** What the browser learns about one pending pick: cheap defaults only, plus the option flags whose data the card asks for separately. A retry's previous target rides along as a resolved row, so the card can name it without reading the roster. */
 export interface ChoiceRequestWire {
   readonly id: string
   readonly sessionId: string
@@ -64,13 +103,15 @@ export interface ChoiceRequestWire {
   readonly defaultChoiceIssue?: string
   readonly preset?: PresetRequestWire
   readonly origin?: WorkspaceWire
-  readonly workspaces?: readonly WorkspaceWire[]
-  readonly pickWorkspace?: boolean
+  readonly switchWorkspace?: boolean
+  readonly createWorkspace?: boolean
+  readonly deliveryAvailable?: boolean
   readonly modelFixed?: boolean
   readonly fixedModel?: RouteWire
   readonly fixedWorkspace?: WorkspaceWire
   readonly previous?: {
     readonly workspaceId?: WorkspacePick
+    readonly workspace?: WorkspaceWire
   }
   readonly review?: {
     readonly defaultRounds: number
@@ -81,12 +122,18 @@ export interface ChoiceRequestWire {
     readonly team?: boolean
     readonly goal?: boolean
   }
-  readonly delivery?: DeliveryRequestWire
-  readonly workspaceCreate?: WorkspaceCreateRequestWire
   readonly agencyOn?: {
     readonly team?: boolean
     readonly goal?: boolean
   }
+}
+
+/** The on-demand answers one pending pick serves. Each is called at most once per handoff: the card's option and the host's submit-time check share the answer. */
+export interface ChoiceLoaders {
+  readonly workspaces?: () => Promise<readonly WorkspaceWire[]>
+  readonly createWorkspace?: (path: string) => Promise<TargetCreateWire | undefined>
+  readonly sessions?: () => Promise<readonly DeliverySessionWire[] | undefined>
+  readonly models?: () => Promise<ChoiceModelsWire | undefined>
 }
 
 /** One existing session the card may offer as a delivery target. */
@@ -113,14 +160,8 @@ export interface TargetCreateWire {
   readonly blocked?: string
 }
 
-/** The new-workspace option on the wire: per target directory, not one global list. */
-export interface WorkspaceCreateRequestWire {
-  readonly origin?: TargetCreateWire
-  readonly byPath?: Readonly<Record<string, TargetCreateWire>>
-}
-
-/** The delivery roster on the wire; its presence is what makes the mode switch offerable. */
-export interface DeliveryRequestWire {
+/** The delivery roster as one submit check sees it. */
+interface DeliveryRequestWire {
   readonly sessions: readonly DeliverySessionWire[]
 }
 
@@ -149,17 +190,22 @@ export type ChoiceOutcome =
   | { kind: 'cancel' }
 
 interface PendingChoice extends ChoiceRequestWire {
+  readonly loaders?: ChoiceLoaders
   settle: (outcome: ChoiceOutcome) => void
 }
 /** The package's browser-facing pick channel. */
 export interface HandoffChannel {
   /**
    * Publish one pending pick and await the browser's answer.
+   * @param input - the cheap defaults the card needs to be confirmable.
+   * @param timeoutMs - how long the browser may take before the command stops waiting.
+   * @param loaders - the expensive answers the card fetches per option.
    * @returns the outcome, or `undefined` when nobody answered in time.
    */
   request(
     input: Omit<ChoiceRequestWire, 'id'>,
     timeoutMs: number,
+    loaders?: ChoiceLoaders,
   ): Promise<ChoiceOutcome | undefined>
   /** Whether a browser has polled recently enough to be worth waiting for. */
   clientAttached(): boolean
@@ -282,6 +328,11 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
     payload: Record<string, unknown>,
   ): Promise<unknown> => {
     lastPollAt = Date.now()
+    /** The pending pick one on-demand endpoint or submit belongs to. */
+    const entryFor = (): PendingChoice | undefined => {
+      const id = payload.requestId
+      return typeof id === 'string' ? pending.get(id) : undefined
+    }
     switch (endpoint) {
       case 'pending': {
         const requests: ChoiceRequestWire[] = []
@@ -298,8 +349,15 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
               : { defaultChoiceIssue: entry.defaultChoiceIssue }),
             ...(entry.preset === undefined ? {} : { preset: entry.preset }),
             ...(entry.origin === undefined ? {} : { origin: entry.origin }),
-            ...(entry.workspaces === undefined ? {} : { workspaces: entry.workspaces }),
-            ...(entry.pickWorkspace === undefined ? {} : { pickWorkspace: entry.pickWorkspace }),
+            ...(entry.switchWorkspace === undefined
+              ? {}
+              : { switchWorkspace: entry.switchWorkspace }),
+            ...(entry.createWorkspace === undefined
+              ? {}
+              : { createWorkspace: entry.createWorkspace }),
+            ...(entry.deliveryAvailable === undefined
+              ? {}
+              : { deliveryAvailable: entry.deliveryAvailable }),
             ...(entry.modelFixed === undefined ? {} : { modelFixed: entry.modelFixed }),
             ...(entry.fixedModel === undefined ? {} : { fixedModel: entry.fixedModel }),
             ...(entry.fixedWorkspace === undefined ? {} : { fixedWorkspace: entry.fixedWorkspace }),
@@ -307,23 +365,59 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
             ...(entry.review === undefined ? {} : { review: entry.review }),
             ...(entry.agency === undefined ? {} : { agency: entry.agency }),
             ...(entry.agencyOn === undefined ? {} : { agencyOn: entry.agencyOn }),
-            ...(entry.delivery === undefined ? {} : { delivery: entry.delivery }),
-            ...(entry.workspaceCreate === undefined
-              ? {}
-              : { workspaceCreate: entry.workspaceCreate }),
           })
         }
         return { requests }
+      }
+      case 'workspaces': {
+        const entry = entryFor()
+        if (entry?.loaders?.workspaces === undefined)
+          return { ok: false, message: '当前交接没有可切换的工作区。' }
+        return { ok: true, workspaces: await entry.loaders.workspaces() }
+      }
+      case 'create': {
+        const entry = entryFor()
+        if (entry?.loaders?.createWorkspace === undefined)
+          return { ok: false, message: '当前交接不提供新建工作区。' }
+        const path = payload.path
+        if (typeof path !== 'string' || path.length === 0)
+          return { ok: false, message: 'missing path' }
+        const create = await entry.loaders.createWorkspace(path)
+        return create === undefined ? { ok: true } : { ok: true, create }
+      }
+      case 'sessions': {
+        const entry = entryFor()
+        if (entry?.loaders?.sessions === undefined)
+          return { ok: false, message: '宿主没有可用的会话列表，无法投递到已有会话。' }
+        const sessions = await entry.loaders.sessions()
+        if (sessions === undefined)
+          return { ok: false, message: '宿主没有可用的会话列表，无法投递到已有会话。' }
+        return { ok: true, sessions }
+      }
+      case 'models': {
+        const entry = entryFor()
+        if (entry?.loaders?.models === undefined)
+          return { ok: false, message: '当前交接没有模型目录。' }
+        const models = await entry.loaders.models()
+        if (models === undefined) return { ok: false, message: '模型目录加载失败' }
+        return { ok: true, ...models }
       }
       case 'choose': {
         const id = payload.requestId
         if (typeof id !== 'string') return { ok: false, message: 'missing requestId' }
         const entry = pending.get(id)
+        const wantsDelivery = isRecord(payload.choice) && payload.choice.mode === 'session'
+        const delivery =
+          wantsDelivery &&
+          entry?.deliveryAvailable === true &&
+          entry.loaders?.sessions !== undefined
+            ? { sessions: (await entry.loaders.sessions()) ?? [] }
+            : undefined
         const parsed = parseChoice(
           payload.choice,
           entry?.review?.defaultRounds,
           entry?.preset,
-          entry?.delivery,
+          delivery,
         )
         if (parsed === undefined) return { ok: false, message: 'invalid choice' }
         const settled = settlePending(id, {
@@ -435,7 +529,7 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
     clientAttached(): boolean {
       return Date.now() - lastPollAt < ATTACHED_WINDOW_MS
     },
-    request(input, timeoutMs): Promise<ChoiceOutcome | undefined> {
+    request(input, timeoutMs, loaders): Promise<ChoiceOutcome | undefined> {
       const id = crypto.randomUUID()
       return new Promise<ChoiceOutcome | undefined>((resolve) => {
         const timer = setTimeout(() => {
@@ -448,6 +542,7 @@ export function registerHandoffChannel(ctx: Context): HandoffChannel {
         pending.set(id, {
           id,
           ...input,
+          ...(loaders === undefined ? {} : { loaders }),
           settle: (outcome) => {
             clearTimeout(timer)
             resolve(outcome)

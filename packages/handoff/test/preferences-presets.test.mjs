@@ -413,6 +413,31 @@ async function channel(host, endpoint, payload) {
   return JSON.parse(text).result
 }
 
+/** One on-demand answer the card asks for, exactly as the browser half asks it. */
+async function cardAsk(host, endpoint, pick, payload = {}) {
+  const answer = await channel(host, endpoint, { requestId: pick.id, ...payload })
+  assert.equal(answer.ok, true, `${endpoint}: ${JSON.stringify(answer)}`)
+  return answer
+}
+
+async function cardWorkspaces(host, pick) {
+  return (await cardAsk(host, 'workspaces', pick)).workspaces
+}
+
+async function cardCreate(host, pick, path) {
+  return (await cardAsk(host, 'create', pick, { path })).create
+}
+
+async function cardSessions(host, pick) {
+  return (await cardAsk(host, 'sessions', pick)).sessions
+}
+
+async function cardModels(host, pick) {
+  const answer = await channel(host, 'models', { requestId: pick.id })
+  assert.equal(answer.ok, true, `models: ${JSON.stringify(answer)}`)
+  return answer
+}
+
 async function answerPick(host, choice) {
   await channel(host, 'pending', {})
   const pick = await until(
@@ -691,7 +716,9 @@ test('a stale remembered route is reported and cannot be spawned silently', asyn
       3000,
       'pending pick',
     )
-    assert.match(pick.defaultChoiceIssue ?? '', /retired/u)
+    assert.equal(pick.defaultChoiceIssue, undefined, 'publishing the card fetches no catalog')
+    const models = await cardModels(host, pick)
+    assert.match(models.issue ?? '', /retired/u, 'the catalog the card asked for reports it')
     const chosen = await channel(host, 'choose', {
       requestId: pick.id,
       choice: {
@@ -759,7 +786,11 @@ test('a stale remembered route is reported and cannot be spawned silently', asyn
       3000,
       'pending pick',
     )
-    assert.match(pick.defaultChoiceIssue ?? '', /思考强度/u)
+    assert.match(
+      (await cardModels(host, pick)).issue ?? '',
+      /思考强度/u,
+      'the catalog the card asked for reports the retired effort',
+    )
     await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' } })
     const answer = await pending
     assert.equal(answer.kind, 'success', JSON.stringify(answer))
@@ -1807,13 +1838,15 @@ test('the card offers the sessions and the delivery choice skips the model rows'
       3000,
       'delivery pick',
     )
+    assert.equal(pick.deliveryAvailable, true, 'the card offers delivery mode')
+    const sessions = await cardSessions(host, pick)
     assert.deepEqual(
-      pick.delivery.sessions.map((row) => row.id),
+      sessions.map((row) => row.id),
       ['target-live', 'target-cold'],
       'subagent sessions stay out of the roster',
     )
     assert.deepEqual(
-      pick.delivery.sessions.map((row) => row.title),
+      sessions.map((row) => row.title),
       ['Target live session', 'Cold but running session'],
       'the title projection reaches the card as a plain string',
     )
@@ -1884,8 +1917,10 @@ test('the card offers workspace creation with the repository baselines', async (
       3000,
       'creation pick',
     )
+    assert.equal(pick.createWorkspace, true, 'the card offers a fresh workspace')
+    const create = await cardCreate(host, pick, pick.origin.path)
     assert.deepEqual(
-      pick.workspaceCreate.origin.baselines.map((row) => row.from),
+      create.baselines.map((row) => row.from),
       ['@-', '@', 'main', 'dev'],
       'committed and working baselines lead, then every bookmark',
     )
@@ -1938,8 +1973,9 @@ test('a stock Git host falls back to creating the workspace from the fresh sessi
       3000,
       'git creation pick',
     )
+    const create = await cardCreate(host, pick, pick.origin.path)
     assert.deepEqual(
-      pick.workspaceCreate.origin.baselines.map((row) => row.from),
+      create.baselines.map((row) => row.from),
       [undefined],
       'a git host only promises HEAD',
     )
@@ -2112,12 +2148,13 @@ test('a worktree service without a status call only promises HEAD', async () => 
       3000,
       'head-only pick',
     )
+    const create = await cardCreate(host, pick, pick.origin.path)
     assert.deepEqual(
-      pick.workspaceCreate.origin.baselines.map((row) => row.from),
+      create.baselines.map((row) => row.from),
       [undefined],
       'an unknown provider can only promise HEAD',
     )
-    assert.equal(pick.workspaceCreate.origin.git, true, 'it is the stock Git runtime')
+    assert.equal(create.git, true, 'it is the stock Git runtime')
     await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, createWorkspace: {} })
     assert.equal((await pending).kind, 'success')
   } finally {
@@ -2263,11 +2300,8 @@ test('a retried creation drops its intent when the card picks another workspace'
       3000,
       'override pick',
     )
-    assert.deepEqual(
-      pick.createWorkspace,
-      undefined,
-      'the card offers creation, not the old intent',
-    )
+    assert.equal(pick.createWorkspace, true, 'the card offers creation as an option')
+    assert.equal('workspaceCreate' in pick, false, 'the old intent is not on the published card')
     await answerPick(host, { kind: 'inherit', preset: { kind: 'inherit' }, workspace: 'origin' })
     assert.equal((await pending).kind, 'success')
     await until(() => host.state.createdAgents.at(-1), 3000, 'override spawn')
@@ -2305,19 +2339,20 @@ test('a workspace target offers its own repository baselines and builds there', 
       3000,
       'target library pick',
     )
+    const originCreate = await cardCreate(host, pick, pick.origin.path)
     assert.deepEqual(
-      pick.workspaceCreate.origin.baselines.map((row) => row.from),
+      originCreate.baselines.map((row) => row.from),
       ['@-', '@', 'main'],
       'the origin repository keeps its own baselines',
     )
-    const library = (pick.workspaces ?? []).find((row) => row.id === 'ws-target')
+    const library = (await cardWorkspaces(host, pick)).find((row) => row.id === 'ws-target')
     assert.ok(library !== undefined, 'the registered workspace is offered')
+    const targetCreate = await cardCreate(host, pick, '/repo/target')
     assert.deepEqual(
-      pick.workspaceCreate.byPath['/repo/target'].baselines.map((row) => row.from),
+      targetCreate.baselines.map((row) => row.from),
       ['@-', '@', 'base-ui'],
       'the target repository brings its own bookmarks',
     )
-    void library
     await answerPick(host, {
       kind: 'inherit',
       preset: { kind: 'inherit' },

@@ -348,12 +348,16 @@ if (pending.fallback?.reasoningEffort !== 'low') {
 if (pending.origin?.path !== cwd || pending.origin?.title !== 'Origin Space') {
   throw new Error(`origin workspace missing from the pick: ${JSON.stringify(pending.origin)}`)
 }
+if (pending.switchWorkspace !== true) {
+  throw new Error(`the card does not offer the workspace picker: ${JSON.stringify(pending)}`)
+}
+const roster = await channel('workspaces', { requestId: pending.id })
 if (
-  pending.pickWorkspace !== true ||
-  pending.workspaces?.length !== 1 ||
-  pending.workspaces[0].id !== 'ws-target'
+  roster.ok !== true ||
+  roster.workspaces?.length !== 1 ||
+  roster.workspaces[0].id !== 'ws-target'
 ) {
-  throw new Error(`workspace roster missing from the pick: ${JSON.stringify(pending.workspaces)}`)
+  throw new Error(`workspace roster missing from the on-demand answer: ${JSON.stringify(roster)}`)
 }
 
 const chosen = await channel('choose', {

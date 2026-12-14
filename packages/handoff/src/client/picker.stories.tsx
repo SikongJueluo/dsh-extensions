@@ -46,7 +46,63 @@ const OPERATIONS: PickerProps['operations'] = {
   pending: () => Promise.resolve({ requests: [] }),
   choose: () => Promise.resolve({ ok: true }),
   cancel: () => Promise.resolve({ ok: true }),
-  modelCatalog: () => Promise.resolve({ ok: true, value: CATALOG }),
+  workspaces: () => Promise.resolve({ ok: true, workspaces: [] }),
+  createWorkspace: () =>
+    Promise.resolve({
+      ok: true,
+      create: {
+        git: false,
+        baselines: [
+          { label: '最近已提交层（@-）', from: '@-' },
+          { label: '当前工作副本（@，含未提交）', from: '@' },
+          { label: 'main', from: 'main' },
+          { label: 'feat/handoff-v3', from: 'feat/handoff-v3' },
+        ],
+      },
+    }),
+  sessions: () =>
+    Promise.resolve({
+      ok: true,
+      sessions: [
+        {
+          id: 'a1b2c3d4',
+          title: 'handoff 交接卡片重做',
+          updatedAt: 3,
+          running: false,
+          live: true,
+          blank: false,
+          cwd: '~/Projects/dsh-extensions',
+        },
+        {
+          id: 'e5f6a7b8',
+          title: 'acp-provider 登录排查',
+          updatedAt: 2,
+          running: true,
+          live: true,
+          blank: false,
+          cwd: '~/Projects/acp-provider',
+        },
+        {
+          id: 'f1e2d3c4',
+          title: '上周的沙箱排查',
+          updatedAt: 1,
+          running: false,
+          live: false,
+          blank: false,
+          cwd: '~/Projects/dsh-extensions',
+        },
+        {
+          id: 'c9d0e1f2',
+          title: '会话标题生成',
+          updatedAt: 1,
+          running: false,
+          live: true,
+          blank: true,
+          cwd: '~/Projects/dsh-extensions',
+        },
+      ],
+    }),
+  models: () => Promise.resolve({ ok: true, ...CATALOG }),
 }
 
 const REQUEST: PickerProps['request'] = {
@@ -73,59 +129,9 @@ const REQUEST: PickerProps['request'] = {
   agency: { team: true, goal: true },
   agencyOn: { team: true },
   origin: { id: 'origin', title: 'dsh-extensions', path: '~/Projects/dsh-extensions' },
-  workspaces: [],
-  pickWorkspace: false,
-  workspaceCreate: {
-    origin: {
-      git: false,
-      baselines: [
-        { label: '最近已提交层（@-）', from: '@-' },
-        { label: '当前工作副本（@，含未提交）', from: '@' },
-        { label: 'main', from: 'main' },
-        { label: 'feat/handoff-v3', from: 'feat/handoff-v3' },
-      ],
-    },
-  },
-  delivery: {
-    sessions: [
-      {
-        id: 'a1b2c3d4',
-        title: 'handoff 交接卡片重做',
-        updatedAt: 3,
-        running: false,
-        live: true,
-        blank: false,
-        cwd: '~/Projects/dsh-extensions',
-      },
-      {
-        id: 'e5f6a7b8',
-        title: 'acp-provider 登录排查',
-        updatedAt: 2,
-        running: true,
-        live: true,
-        blank: false,
-        cwd: '~/Projects/acp-provider',
-      },
-      {
-        id: 'f1e2d3c4',
-        title: '上周的沙箱排查',
-        updatedAt: 1,
-        running: false,
-        live: false,
-        blank: false,
-        cwd: '~/Projects/dsh-extensions',
-      },
-      {
-        id: 'c9d0e1f2',
-        title: '会话标题生成',
-        updatedAt: 1,
-        running: false,
-        live: true,
-        blank: true,
-        cwd: '~/Projects/dsh-extensions',
-      },
-    ],
-  },
+  switchWorkspace: false,
+  createWorkspace: true,
+  deliveryAvailable: true,
 }
 
 function labelOf(button: Element): string {

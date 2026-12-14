@@ -24,6 +24,12 @@ const BASELINE_COMMITTED: WorkspaceBaseline = { label: '最近已提交层（@-�
 const BASELINE_WORKING: WorkspaceBaseline = { label: '当前工作副本（@，含未提交）', from: '@' }
 const BASELINE_HEAD: WorkspaceBaseline = { label: '当前 HEAD' }
 
+/** Whether this composition can make a fresh workspace at all: the card needs the answer to offer the option, each directory's own support arrives on demand. */
+export function canCreateAnywhere(ctx: Context): boolean {
+  const worktrees = ctx.get('worktrees')
+  return typeof worktrees?.createDetached === 'function' || typeof worktrees?.create === 'function'
+}
+
 /**
  * Snapshot what one target directory supports: absent when the composition cannot create at all,
  * `blocked` when it can but this directory offers no usable repository.
@@ -36,11 +42,9 @@ export async function snapshotTargetCreate(
   sessionId: string,
   path: string,
 ): Promise<TargetCreate | undefined> {
+  if (!canCreateAnywhere(ctx)) return undefined
   const worktrees = ctx.get('worktrees')
   if (worktrees === undefined) return undefined
-  const canCreate =
-    typeof worktrees.createDetached === 'function' || typeof worktrees.create === 'function'
-  if (!canCreate) return undefined
   if (typeof worktrees.status !== 'function') {
     return { baselines: [BASELINE_HEAD], git: true }
   }
