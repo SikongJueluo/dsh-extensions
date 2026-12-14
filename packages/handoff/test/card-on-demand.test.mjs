@@ -98,6 +98,7 @@ function makeHost(originPath, options = {}) {
     catalogHold,
     missingOthers = false,
     catalogFailures = 0,
+    extraProvider = false,
   } = options
   const counts = { probe: 0, list: 0, catalog: 0, roster: 0 }
   const state = {
@@ -202,7 +203,14 @@ function makeHost(originPath, options = {}) {
         if (counts.catalog <= catalogFailures) throw new Error('catalog backend down')
         if (catalogHold !== undefined) return catalogHold.promise
         await sleep(SYNTHETIC_QUERY_COST_MS.catalog)
-        return CATALOG
+        if (!extraProvider) return CATALOG
+        return {
+          ...CATALOG,
+          groups: [
+            ...CATALOG.groups,
+            { id: 'other', name: 'Other', models: [{ id: 'new-route', name: 'New route' }] },
+          ],
+        }
       },
       async prompt() {
         return { accepted: true }
@@ -210,6 +218,7 @@ function makeHost(originPath, options = {}) {
     }
   }
   if (presets !== false) {
+    const exclusiveProviders = presets === 'exclusive' ? { prov: ['preset-b'] } : {}
     storages.agentPresets = {
       composedPreset: () => 'preset-a',
       list: async () => [
@@ -222,10 +231,12 @@ function makeHost(originPath, options = {}) {
         presets === 'exclusive'
           ? {}
           : { models: { allowProviders: presets === 'narrow' ? ['other'] : ['prov'] } },
-      snapshot: () => ({
-        exclusiveProviders: presets === 'exclusive' ? { prov: ['preset-b'] } : {},
-      }),
-      checkModel: () => ({ allowed: true }),
+      snapshot: () => ({ exclusiveProviders }),
+      checkModel: (id, route) => {
+        const owners = exclusiveProviders[route.provider]
+        if (owners === undefined) return { allowed: true }
+        return { allowed: owners.includes(id ?? 'preset-a') }
+      },
     }
   }
   return { state, storages, counts }
@@ -804,6 +815,65 @@ describe('a route verdict', () => {
   })
 })
 
+describe('the selection', () => {
+  it('does not move when a catalog arrives', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'reasoner', reasoningEffort: 'low' },
+      presets: 'exclusive',
+      extraProvider: true,
+    })
+    try {
+      const { request } = await startHandoff(host, cwd, 'stable-route')
+      expect(request.defaultChoice, 'the host resolved the remembered route').toMatchObject({
+        provider: 'prov',
+        model: 'reasoner',
+      })
+      const root = await mountCard(host, request)
+      expect(container.textContent, 'the card names the remembered route').toContain(
+        'prov/reasoner',
+      )
+      await click(changeButton('模型'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('New route'),
+        'the catalog the option asked for',
+      )
+      await click(buttonWith('返回'))
+      expect(container.textContent, 'the late catalog did not replace the route').toContain(
+        'prov/reasoner',
+      )
+      expect(buttonWith('开始交接').disabled, 'the route still does not fit the preset').toBe(true)
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
+describe('a preset-scoped policy verdict', () => {
+  it('drops once the operator switches to a preset that allows the route', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'reasoner', reasoningEffort: 'low' },
+      presets: 'exclusive',
+    })
+    try {
+      const { request } = await startHandoff(host, cwd, 'policy-preset')
+      expect(request.defaultChoiceIssue, 'the host reports the preset mismatch').toBeTruthy()
+      const root = await mountCard(host, request)
+      expect(buttonWith('开始交接').disabled, 'the card refuses the mismatched route').toBe(true)
+      await click(changeButton('Preset'))
+      await click(buttonWith('Preset B'))
+      expect(buttonWith('开始交接').disabled, 'the accepting preset unblocks the same route').toBe(
+        false,
+      )
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
 describe('a confirmation never waits for an optional answer', () => {
   it('does not await a catalog request the card left in flight', async () => {
     await mkdir(cwd, { recursive: true })
@@ -835,6 +905,49 @@ describe('a confirmation never waits for an optional answer', () => {
 })
 
 describe('the flag fast path', () => {
+  it('still asks when the origin can make a fresh workspace', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, { missingOthers: true })
+    try {
+      await channel(host, 'pending', {})
+      const command = host.state.commandDefs.get('handoff').handler({
+        rawInput: '--model prov/reasoner ship it',
+        agent: originAgent(host, 'flag-create', cwd),
+        signal: null,
+      })
+      const { request } = await awaitPublished(host, performance.now())
+      expect(request.modelFixed, 'the card only settles the workspace question').toBe(true)
+      expect(request.createWorkspace, 'the origin can create one').toBe(true)
+      expect(host.counts.probe, 'offering the option probes nothing').toBe(0)
+      await channel(host, 'cancel', { requestId: request.id })
+      expect((await command).text, 'the card settles the command').toContain('Handoff cancelled')
+    } finally {
+      await cleanSmoke()
+    }
+  })
+
+  it('probes no repository before the card', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd)
+    try {
+      await channel(host, 'pending', {})
+      const command = host.state.commandDefs.get('handoff').handler({
+        rawInput: '--model prov/reasoner ship it',
+        agent: originAgent(host, 'flag-probes', cwd),
+        signal: null,
+      })
+      const { request } = await awaitPublished(host, performance.now())
+      expect(host.counts.roster, 'the roster decides whether a question is worth asking').toBe(
+        1 + OTHER_WORKSPACES,
+      )
+      expect(host.counts.probe, 'no repository is probed for that decision').toBe(0)
+      await channel(host, 'cancel', { requestId: request.id })
+      expect((await command).text, 'the card settles the command').toContain('Handoff cancelled')
+    } finally {
+      await cleanSmoke()
+    }
+  })
+
   it('skips the card when the only other workspace is gone', async () => {
     await mkdir(cwd, { recursive: true })
     const host = await boot(cwd, {

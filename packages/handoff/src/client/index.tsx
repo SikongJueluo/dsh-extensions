@@ -414,7 +414,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     (presetBlock ? presetBlock.default : null) ?? {
       kind: 'inherit',
     }
-  const effectiveChoice = choice ?? presetDefaultChoice(effectivePreset)
+  const [openingChoice] = useState<ModelChoice>(() => presetDefaultChoice(effectivePreset))
+  const effectiveChoice = choice ?? openingChoice
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -595,6 +596,12 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return left.provider === right.provider && left.model === right.model
   }
 
+  /** Whether two picks name the same preset target, so a preset-scoped verdict still applies. */
+  function samePreset(left: PresetChoice, right: PresetChoice): boolean {
+    if (left.kind === 'preset' && right.kind === 'preset') return left.id === right.id
+    return left.kind === right.kind
+  }
+
   /** Whether two picks carry the same effort, so an effort verdict still applies. */
   function sameEffort(left: ModelChoice, right: ModelChoice): boolean {
     return (
@@ -670,15 +677,16 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   /** The host's verdict on the route the card started from, held while the part it judges stays selected. */
   function defaultRouteIssue(): string | null {
     if (modelFixed) return null
-    const verdict: RouteVerdict | null =
-      request.defaultChoiceIssue === undefined
-        ? catalogVerdict
-        : { reason: 'model', message: request.defaultChoiceIssue }
-    if (verdict === null) return null
     const held = request.defaultChoice ?? { kind: 'inherit' }
     if (!sameModel(effectiveChoice, held)) return null
-    if (verdict.reason === 'effort' && !sameEffort(effectiveChoice, held)) return null
-    return verdict.message
+    if (request.defaultChoiceIssue !== undefined) {
+      const policyPreset = presetBlock === null ? null : presetBlock.default
+      if (policyPreset !== null && !samePreset(effectivePreset, policyPreset)) return null
+      return request.defaultChoiceIssue
+    }
+    if (catalogVerdict === null) return null
+    if (catalogVerdict.reason === 'effort' && !sameEffort(effectiveChoice, held)) return null
+    return catalogVerdict.message
   }
 
   const modelIssue = defaultRouteIssue()

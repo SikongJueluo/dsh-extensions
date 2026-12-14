@@ -1191,8 +1191,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       }
 
       const roster = browserCard && flagChoice === undefined ? undefined : await loadWorkspaces()
-      const originCreate =
-        !browserCard || workspaceSpec === 'new' ? await loadCreate(origin.path) : undefined
+      const originCreate = workspaceSpec === 'new' ? await loadCreate(origin.path) : undefined
       if (workspaceSpec === 'new' && originCreate === undefined)
         return fail('当前组合没有可用的工作区创建能力（worktrees 服务缺失或该目录不是仓库）。')
       if (baseSpec !== undefined && baselineFor(originCreate, baseSpec) === undefined)
@@ -1202,13 +1201,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             '(无)'
           }`,
         )
-      let creationOffered = canCreateAnywhere(ctx)
-      if (roster !== undefined && creationOffered) {
-        const probes = await Promise.all(
-          roster.others.filter((row) => !row.missing).map((row) => loadCreate(row.path)),
-        )
-        creationOffered = originCreate !== undefined || probes.some((one) => one !== undefined)
-      }
+      const creationOffered = canCreateAnywhere(ctx)
       /** Whether the roster offers another usable workspace: the card needs the answer, not the rows. */
       function offersOtherWorkspace(): boolean {
         return roster === undefined
