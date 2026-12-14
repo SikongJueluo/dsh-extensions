@@ -2,7 +2,7 @@ import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { recallFor, type Config, type RecallClient, type RecallSink } from '../src/index.js'
-import type { ReMeOutcome, ReMeSearch } from '../src/reme/client.js'
+import type { ReMeOutcome, ReMeScopedSearch } from '../src/reme/client.js'
 
 function config(overrides: Partial<Config> = {}): Config {
   return {
@@ -42,14 +42,19 @@ function hit(): { text: string; path: string; startLine: number; endLine: number
   return { text: 'remembered fact', path: 'digest/wiki/a.md', startLine: 3, endLine: 4, score: 0.7 }
 }
 
+const CWD = '/home/me/formem'
+const SCOPED_OWNER = 'repo:/home/me/formem'
+
 function sink(
-  outcome: ReMeOutcome<ReMeSearch>,
-): RecallSink & { queries: string[]; lines: string[] } {
+  outcome: ReMeOutcome<ReMeScopedSearch>,
+): RecallSink & { queries: string[]; cwds: string[]; lines: string[] } {
   const queries: string[] = []
+  const cwds: string[] = []
   const lines: string[] = []
   const client: RecallClient = {
-    search: async (query: string) => {
+    searchScoped: async (query: string, _limit: number, _minScore: number, cwd: string) => {
       queries.push(query)
+      cwds.push(cwd)
       return outcome
     },
     dispatch: async () => ({ ok: true, value: undefined }),
@@ -57,7 +62,7 @@ function sink(
   const log = (line: string): void => {
     lines.push(line)
   }
-  return { client, config: config(), log, queries, lines }
+  return { client, config: config(), log, queries, cwds, lines }
 }
 
 function step(messages: readonly ReturnType<typeof createUserMessage>[]): {
@@ -73,9 +78,12 @@ function step(messages: readonly ReturnType<typeof createUserMessage>[]): {
 describe('recallFor', () => {
   it('injects a reusable message when a user message matched', async () => {
     const { decision, signal } = step([userMessage('我们上次定的工作区放哪里？')])
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const message = await recallFor(
-      { decision, messages: decision.messages, step: 1, signal },
+      { decision, messages: decision.messages, step: 1, cwd: CWD, signal },
       deps,
     )
     expect(message?.source.kind).toBe('reme-memory')
@@ -83,15 +91,20 @@ describe('recallFor', () => {
       message?.content.map((block) => (block.type === 'text' ? block.text : '')).join('') ?? ''
     expect(text).toContain('digest/wiki/a.md:3-4')
     expect(deps.queries).toEqual(['我们上次定的工作区放哪里？'])
+    expect(deps.cwds).toEqual([CWD])
   })
 
   it('leaves a rejected step alone and skips the service', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const message = await recallFor(
       {
         decision: { kind: 'reject' },
         messages: [userMessage('我们上次定的工作区放哪里？')],
         step: 1,
+        cwd: CWD,
         signal: new AbortController().signal,
       },
       deps,
@@ -101,12 +114,16 @@ describe('recallFor', () => {
   })
 
   it('never revives a closed first step', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const message = await recallFor(
       {
         decision: { kind: 'enter', messages: [] },
         messages: [userMessage('我们上次定的工作区放哪里？')],
         step: 1,
+        cwd: CWD,
         signal: new AbortController().signal,
       },
       deps,
@@ -115,12 +132,16 @@ describe('recallFor', () => {
   })
 
   it('skips a later step whose messages were emptied by another listener', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const message = await recallFor(
       {
         decision: { kind: 'enter', messages: [] },
         messages: [userMessage('我们上次定的工作区放哪里？')],
         step: 2,
+        cwd: CWD,
         signal: new AbortController().signal,
       },
       deps,
@@ -130,10 +151,13 @@ describe('recallFor', () => {
   })
 
   it('does not treat an earlier injection as a query', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const { decision, signal } = step([earlierRecall('older recall text only')])
     const message = await recallFor(
-      { decision, messages: decision.messages, step: 2, signal },
+      { decision, messages: decision.messages, step: 2, cwd: CWD, signal },
       deps,
     )
     expect(message).toBeUndefined()
@@ -141,11 +165,20 @@ describe('recallFor', () => {
   })
 
   it('measures the short-message threshold in code points', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const six = step([userMessage('😀😀😀😀😀😀')])
     expect(
       await recallFor(
-        { decision: six.decision, messages: six.decision.messages, step: 1, signal: six.signal },
+        {
+          decision: six.decision,
+          messages: six.decision.messages,
+          step: 1,
+          cwd: CWD,
+          signal: six.signal,
+        },
         deps,
       ),
     ).toBeUndefined()
@@ -157,6 +190,7 @@ describe('recallFor', () => {
         decision: seven.decision,
         messages: seven.decision.messages,
         step: 1,
+        cwd: CWD,
         signal: seven.signal,
       },
       deps,
@@ -166,7 +200,10 @@ describe('recallFor', () => {
   })
 
   it('never searches on an empty query even with a zero threshold', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [hit()] } })
+    const deps = sink({
+      ok: true,
+      value: { answer: '', hits: [hit()], scope: { owner: SCOPED_OWNER } },
+    })
     const zeroThreshold = config({ minPromptChars: 0 })
     const synthetic = step([earlierRecall('older recall text only')])
     const message = await recallFor(
@@ -174,6 +211,7 @@ describe('recallFor', () => {
         decision: synthetic.decision,
         messages: synthetic.decision.messages,
         step: 2,
+        cwd: CWD,
         signal: synthetic.signal,
       },
       {
@@ -192,6 +230,7 @@ describe('recallFor', () => {
         decision: { kind: 'enter', messages: [] },
         messages: [],
         step: 2,
+        cwd: CWD,
         signal: new AbortController().signal,
       },
       {
@@ -210,7 +249,7 @@ describe('recallFor', () => {
     const deps = sink({ ok: false, error: 'connect ECONNREFUSED' })
     const { decision, signal } = step([userMessage('我们上次定的工作区放哪里？')])
     const message = await recallFor(
-      { decision, messages: decision.messages, step: 1, signal },
+      { decision, messages: decision.messages, step: 1, cwd: CWD, signal },
       deps,
     )
     expect(message).toBeUndefined()
@@ -218,10 +257,10 @@ describe('recallFor', () => {
   })
 
   it('passes the step through and logs when nothing matched', async () => {
-    const deps = sink({ ok: true, value: { answer: '', hits: [] } })
+    const deps = sink({ ok: true, value: { answer: '', hits: [], scope: { owner: SCOPED_OWNER } } })
     const { decision, signal } = step([userMessage('我们上次定的工作区放哪里？')])
     const message = await recallFor(
-      { decision, messages: decision.messages, step: 1, signal },
+      { decision, messages: decision.messages, step: 1, cwd: CWD, signal },
       deps,
     )
     expect(message).toBeUndefined()

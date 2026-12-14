@@ -21,15 +21,29 @@ async function secretsEnv() {
   return env
 }
 
-/** Throwaway DSH home with the real provider registry but its own sessions. */
-export async function testHome() {
-  const home = await mkdtemp(join(tmpdir(), 'reme-accept-'))
+/** Throwaway DSH home; an optional parent directory keeps it inside a caller's run root. */
+export async function testHome(parent) {
+  const home = await mkdtemp(
+    parent === undefined ? join(tmpdir(), 'reme-accept-') : join(parent, 'dsh-home-'),
+  )
   const shipped = join(homedir(), '.dsh', 'more-providers.yaml')
   if (existsSync(shipped)) await copyFile(shipped, join(home, 'more-providers.yaml'))
   return home
 }
 
-/** Run one headless turn with a plugin patch applied, capturing the two streams separately. */
+/** Kill a detached child and its process group; false when it already exited. */
+function killTree(child) {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false
+  try {
+    if (process.platform === 'win32') child.kill('SIGKILL')
+    else process.kill(-child.pid, 'SIGKILL')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Run one headless turn with a plugin patch applied, in `cwd`, capturing the two streams. */
 export async function runHeadless(options) {
   const env = {
     ...(await secretsEnv()),
@@ -38,19 +52,31 @@ export async function runHeadless(options) {
     NO_PROXY: PROXY_BYPASS,
   }
   const child = spawn('dsh', ['headless', '--patch', options.patch, options.prompt], {
+    cwd: options.cwd,
     env,
-    timeout: options.timeoutMs,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
   })
   let stdout = ''
   let stderr = ''
+  let timedOut = false
   child.stdout.on('data', (chunk) => {
     stdout += String(chunk)
   })
   child.stderr.on('data', (chunk) => {
     stderr += String(chunk)
   })
+  const timer =
+    options.timeoutMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          timedOut = true
+          killTree(child)
+        }, options.timeoutMs)
   const code = await new Promise((resolve) => {
-    child.on('close', resolve)
+    child.on('close', (exit) => resolve(exit))
+    child.on('error', () => resolve(1))
   })
-  return { code, stdout, stderr }
+  if (timer !== undefined) clearTimeout(timer)
+  return { code, stdout, stderr, timedOut }
 }

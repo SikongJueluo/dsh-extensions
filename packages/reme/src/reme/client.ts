@@ -15,6 +15,18 @@ export interface ReMeSearch {
   readonly hits: readonly ReMeHit[]
 }
 
+/**
+ * The project a query was filtered to: a `repo:` root or `dir:` key, or `null` when unknown.
+ */
+export interface ReMeScope {
+  readonly owner: string | null
+}
+
+/** One scoped search: the hits plus the service's scope receipt. */
+export interface ReMeScopedSearch extends ReMeSearch {
+  readonly scope: ReMeScope
+}
+
 /** Outcome of one service call; transport failures are returned, never thrown. */
 export type ReMeOutcome<T> =
   | { readonly ok: true; readonly value: T }
@@ -85,6 +97,20 @@ function readHits(metadata: unknown): readonly ReMeHit[] | undefined {
   return hits
 }
 
+/**
+ * Read the scope receipt for a query sent with `cwd`.
+ * The receipt must state that the service applied the scope and echo back the
+ * directory it received; a service that ignored `cwd` cannot produce both.
+ */
+function readScope(metadata: unknown, cwd: string): ReMeScope | undefined {
+  if (!isRecord(metadata) || !isRecord(metadata.scope)) return undefined
+  const scope = metadata.scope
+  if (scope.applied !== true || scope.cwd !== cwd) return undefined
+  const owner = scope.owner
+  if (owner !== null && typeof owner !== 'string') return undefined
+  return { owner }
+}
+
 /** Thin HTTP client for one ReMe service, shaped after its official DSH adapter. */
 export class ReMeClient {
   readonly #endpoint: string
@@ -101,22 +127,35 @@ export class ReMeClient {
   }
 
   /**
-   * Hybrid keyword/vector recall over the workspace.
+   * Recall within the project of one session directory.
+   * The service must confirm it filtered episode memory to that project; a
+   * service that does not confirm it yields no hits to inject.
+   * @param query - what the user just said.
+   * @param cwd - absolute session working directory; `''` when the host has none.
    * @param limit - maximum hits the service may return.
    * @param minScore - drop hits the service scored below this value.
    * @param options - cancellation and per-call budget.
    */
-  async search(
+  async searchScoped(
     query: string,
     limit: number,
     minScore: number,
+    cwd: string,
     options: ReMeCallOptions,
-  ): Promise<ReMeOutcome<ReMeSearch>> {
-    const outcome = await this.#call('search', { query, limit, min_score: minScore }, options)
+  ): Promise<ReMeOutcome<ReMeScopedSearch>> {
+    const outcome = await this.#call(
+      'search_scoped',
+      { query, limit, min_score: minScore, cwd },
+      options,
+    )
     if (!outcome.ok) return outcome
     const hits = readHits(outcome.value.metadata)
     if (hits === undefined) return { ok: false, error: 'malformed search payload' }
-    return { ok: true, value: { answer: outcome.value.answer, hits } }
+    const scope = readScope(outcome.value.metadata, cwd)
+    if (scope === undefined) {
+      return { ok: false, error: 'the service did not confirm project-scoped recall' }
+    }
+    return { ok: true, value: { answer: outcome.value.answer, hits, scope } }
   }
 
   /**

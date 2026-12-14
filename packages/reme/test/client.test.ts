@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ReMeClient } from '../src/reme/client.js'
+import { ReMeClient, type ReMeOutcome, type ReMeScopedSearch } from '../src/reme/client.js'
 
 interface Call {
   readonly url: string
@@ -7,6 +7,8 @@ interface Call {
   readonly signal: AbortSignal | null
   readonly headers: Record<string, string>
 }
+
+const CWD = '/home/me/formem/packages/reme'
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -38,16 +40,31 @@ function options(timeoutMs = 500): { timeoutMs: number } {
   return { timeoutMs }
 }
 
-function searchBody(results: unknown): unknown {
-  return { success: true, answer: 'rendered', metadata: { results } }
+function scopeReceipt(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    applied: true,
+    cwd: CWD,
+    owner: 'repo:/home/me/formem',
+    episodes: 2,
+    included: 1,
+    ...overrides,
+  }
+}
+
+function searchBody(results: unknown, scope: Record<string, unknown> = scopeReceipt()): unknown {
+  return { success: true, answer: 'rendered', metadata: { results, scope } }
+}
+
+function search(): Promise<ReMeOutcome<ReMeScopedSearch>> {
+  return new ReMeClient('http://127.0.0.1:2333').searchScoped('query', 3, 0.25, CWD, options())
 }
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('ReMeClient.search', () => {
-  it('posts the job and maps structured hits', async () => {
+describe('ReMeClient.searchScoped', () => {
+  it('posts the scoped job with the session directory and maps hits', async () => {
     const calls = stubFetch(async () =>
       jsonResponse(
         searchBody([
@@ -61,12 +78,7 @@ describe('ReMeClient.search', () => {
         ]),
       ),
     )
-    const outcome = await new ReMeClient('http://127.0.0.1:2333/').search(
-      'query',
-      3,
-      0.25,
-      options(),
-    )
+    const outcome = await search()
     expect(outcome).toEqual({
       ok: true,
       value: {
@@ -74,17 +86,35 @@ describe('ReMeClient.search', () => {
         hits: [
           { text: 'body text', path: 'digest/wiki/note.md', startLine: 5, endLine: 7, score: 0.87 },
         ],
+        scope: { owner: 'repo:/home/me/formem' },
       },
     })
     expect(calls).toHaveLength(1)
-    expect(calls[0]?.url).toBe('http://127.0.0.1:2333/search')
-    expect(calls[0]?.body).toEqual({ query: 'query', limit: 3, min_score: 0.25 })
+    expect(calls[0]?.url).toBe('http://127.0.0.1:2333/search_scoped')
+    expect(calls[0]?.body).toEqual({ query: 'query', limit: 3, min_score: 0.25, cwd: CWD })
   })
 
   it('accepts a genuinely empty result set', async () => {
     stubFetch(async () => jsonResponse(searchBody([])))
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: true, value: { answer: 'rendered', hits: [] } })
+    expect(await search()).toEqual({
+      ok: true,
+      value: { answer: 'rendered', hits: [], scope: { owner: 'repo:/home/me/formem' } },
+    })
+  })
+
+  it('accepts an unknown owner when the service confirms the scope applied', async () => {
+    stubFetch(async () => jsonResponse(searchBody([], scopeReceipt({ cwd: '', owner: null }))))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').searchScoped(
+      'q',
+      5,
+      0,
+      '',
+      options(),
+    )
+    expect(outcome).toEqual({
+      ok: true,
+      value: { answer: 'rendered', hits: [], scope: { owner: null } },
+    })
   })
 
   it('keeps valid hits and drops broken ones', async () => {
@@ -98,7 +128,7 @@ describe('ReMeClient.search', () => {
         ]),
       ),
     )
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    const outcome = await search()
     expect(outcome.ok ? outcome.value.hits.map((hit) => hit.path) : []).toEqual(['a.md'])
   })
 
@@ -114,39 +144,75 @@ describe('ReMeClient.search', () => {
         ]),
       ),
     )
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+    expect(await search()).toEqual({ ok: false, error: 'malformed search payload' })
   })
 
   it('reports a payload where every hit is broken', async () => {
     stubFetch(async () => jsonResponse(searchBody([{ text: 'x', path: 'a.md' }, 'nope'])))
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+    expect(await search()).toEqual({ ok: false, error: 'malformed search payload' })
   })
 
   it('reports a payload without the results array', async () => {
-    stubFetch(async () => jsonResponse({ success: true, answer: 'rendered', metadata: {} }))
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: false, error: 'malformed search payload' })
+    stubFetch(async () =>
+      jsonResponse({ success: true, answer: 'rendered', metadata: { scope: scopeReceipt() } }),
+    )
+    expect(await search()).toEqual({ ok: false, error: 'malformed search payload' })
+  })
+
+  it('refuses hits the service did not confirm it scoped', async () => {
+    stubFetch(async () =>
+      jsonResponse({ success: true, answer: 'rendered', metadata: { results: [] } }),
+    )
+    expect(await search()).toEqual({
+      ok: false,
+      error: 'the service did not confirm project-scoped recall',
+    })
+  })
+
+  it('refuses a receipt that echoes a different directory', async () => {
+    stubFetch(async () => jsonResponse(searchBody([], scopeReceipt({ cwd: '/elsewhere' }))))
+    expect(await search()).toEqual({
+      ok: false,
+      error: 'the service did not confirm project-scoped recall',
+    })
+  })
+
+  it('refuses a receipt that says the scope was not applied', async () => {
+    stubFetch(async () => jsonResponse(searchBody([], scopeReceipt({ applied: false }))))
+    expect(await search()).toEqual({
+      ok: false,
+      error: 'the service did not confirm project-scoped recall',
+    })
+  })
+
+  it('refuses an owner of an unexpected type', async () => {
+    stubFetch(async () => jsonResponse(searchBody([], scopeReceipt({ owner: 42 }))))
+    expect(await search()).toEqual({
+      ok: false,
+      error: 'the service did not confirm project-scoped recall',
+    })
   })
 
   it('reports a refused envelope', async () => {
     stubFetch(async () => jsonResponse({ success: false, error: 'workspace missing' }))
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: false, error: 'workspace missing' })
+    expect(await search()).toEqual({ ok: false, error: 'workspace missing' })
   })
 
   it('reports a transport status when the body is not JSON', async () => {
     stubFetch(async () => new Response('bad gateway', { status: 502 }))
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
-    expect(outcome).toEqual({ ok: false, error: 'HTTP 502' })
+    expect(await search()).toEqual({ ok: false, error: 'HTTP 502' })
+  })
+
+  it('reports a service that has no scoped job', async () => {
+    stubFetch(async () => jsonResponse({ detail: 'Not Found' }, 404))
+    expect(await search()).toEqual({ ok: false, error: 'HTTP 404' })
   })
 
   it('strips credentials out of error text', async () => {
     stubFetch(async () =>
       jsonResponse({ success: false, error: 'connect http://user:secret@host:2333' }),
     )
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options())
+    const outcome = await search()
     expect(outcome.ok ? '' : outcome.error).not.toContain('secret')
   })
 
@@ -159,7 +225,13 @@ describe('ReMeClient.search', () => {
           })
         }),
     )
-    const outcome = await new ReMeClient('http://127.0.0.1:2333').search('q', 5, 0, options(20))
+    const outcome = await new ReMeClient('http://127.0.0.1:2333').searchScoped(
+      'q',
+      5,
+      0,
+      CWD,
+      options(20),
+    )
     expect(outcome).toEqual({ ok: false, error: 'aborted by timeout' })
   })
 })

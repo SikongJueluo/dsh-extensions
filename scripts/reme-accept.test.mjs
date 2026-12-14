@@ -1,10 +1,15 @@
 // @vitest-environment node
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
+  buildRecallPrompt,
+  buildWritePrompt,
+  candidateRelativePath,
   compositionTarget,
+  hasPathSpan,
   parseArgs,
   parseEndpoint,
   sanitizeText,
@@ -12,6 +17,7 @@ import {
 } from './reme-accept.mjs'
 
 const SCRIPT = join(import.meta.dirname, 'reme-accept.mjs')
+const digest = (eventId) => createHash('sha256').update(eventId).digest('hex').slice(0, 16)
 const UNIT = `[Service]
 ExecStart=/nix/store/x-node/bin/node --expose-internals /nix/store/y-compose/dsh-compose.mjs /nix/store/z-declaration/dsh-declaration.json --no-open --host 127.0.0.1 --port 3080
 `
@@ -108,6 +114,66 @@ describe('parseArgs', () => {
       }
     })()
     assert.doesNotMatch(leaked, /SECRET-VALUE/u)
+  })
+})
+
+describe('run markers', () => {
+  it('keeps the answer out of the recall prompt', () => {
+    const label = 'reme-probe-abc'
+    const prompt = buildRecallPrompt(label)
+    assert.match(prompt, /reme-probe-abc/u)
+    assert.doesNotMatch(prompt, /TOKEN/u)
+    assert.match(buildWritePrompt(label, 'REME-TOKEN-A-1'), /REME-TOKEN-A-1/u)
+  })
+
+  it('starts its own isolated service unless --endpoint is given', () => {
+    const defaults = parseArgs([])
+    assert.equal(defaults.endpoint, undefined)
+    assert.equal(defaults.skipLlm, false)
+    assert.equal(defaults.skipComposition, false)
+  })
+})
+
+describe('candidateRelativePath', () => {
+  it('partitions by the local day in the configured timezone', () => {
+    const eventId = 'session-probe:1'
+    assert.equal(
+      candidateRelativePath({
+        eventId,
+        receivedAt: '2026-12-14T23:30:00-05:00',
+        dailyDir: 'daily',
+        timezone: 'UTC',
+      }),
+      `daily/2026-12-15/episode-${digest(eventId)}.md`,
+    )
+    assert.equal(
+      candidateRelativePath({
+        eventId,
+        receivedAt: '2026-12-14T20:00:00Z',
+        dailyDir: 'daily',
+        timezone: 'Asia/Shanghai',
+      }),
+      `daily/2026-12-15/episode-${digest(eventId)}.md`,
+    )
+    assert.equal(
+      candidateRelativePath({
+        eventId,
+        receivedAt: '2026-12-14T20:00:00Z',
+        dailyDir: '/custom/',
+        timezone: 'UTC',
+      }),
+      `custom/2026-12-14/episode-${digest(eventId)}.md`,
+    )
+  })
+})
+
+describe('hasPathSpan', () => {
+  it('requires the path followed by a line span', () => {
+    const path = 'daily/2026-12-14/episode-abc.md'
+    assert.equal(hasPathSpan(`- ${path}:11-20\ntext`, path), true)
+    assert.equal(hasPathSpan(`- ${path}:11-20\ntext`, 'daily/2026-12-14/episode-other.md'), false)
+    assert.equal(hasPathSpan(`${path} has no span`, path), false)
+    assert.equal(hasPathSpan('digest/a.b+c.md:1-2', 'digest/a.b+c.md'), true)
   })
 })
 

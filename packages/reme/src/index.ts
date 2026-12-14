@@ -21,6 +21,8 @@ export {
   type ReMeCallOptions,
   type ReMeOutcome,
   type ReMeHit,
+  type ReMeScope,
+  type ReMeScopedSearch,
   type ReMeSearch,
 } from './reme/client.js'
 export {
@@ -138,15 +140,16 @@ export const Config = Schema.object({
 
 /** The subset of the client the plugin calls. */
 export interface RecallClient {
-  search: ReMeClient['search']
+  searchScoped: ReMeClient['searchScoped']
   dispatch: ReMeClient['dispatch']
 }
 
-/** Everything one step's recall decision reads. */
+/** Everything one step's recall decision reads; `cwd` is `''` when the host has no session directory. */
 export interface RecallInput {
   readonly decision: PreStepDecision
   readonly messages: readonly UserMessage[]
   readonly step: number
+  readonly cwd: string
   readonly signal: AbortSignal
 }
 
@@ -173,10 +176,13 @@ export async function recallFor(
   }
   const prompt = toUserPromptText(input.decision.messages)
   if (prompt === '' || codePointCount(prompt) < sink.config.minPromptChars) return undefined
-  const outcome = await sink.client.search(prompt, sink.config.limit, sink.config.minScore, {
-    signal: input.signal,
-    timeoutMs: sink.config.timeoutMs,
-  })
+  const outcome = await sink.client.searchScoped(
+    prompt,
+    sink.config.limit,
+    sink.config.minScore,
+    input.cwd,
+    { signal: input.signal, timeoutMs: sink.config.timeoutMs },
+  )
   if (!outcome.ok) {
     sink.log('recall failed: %s', outcome.error)
     return undefined
@@ -253,11 +259,11 @@ export function apply(ctx: Context, config: Config, deps: ApplyDeps = {}): void 
     })
   }
 
-  ctx.on('agent/pre-step', async ({ messages, step, signal }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, messages, step, signal }, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
     const message = await recallFor(
-      { decision, messages, step, signal },
+      { decision, messages, step, cwd: agent.session?.header.cwd ?? '', signal },
       { client, config, log: (line, ...args) => logger.debug(`dsh-reme: ${line}`, ...args) },
     )
     if (message === undefined) return decision

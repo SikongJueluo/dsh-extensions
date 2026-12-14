@@ -6,7 +6,8 @@ DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe �
 
 ## 依赖与默认值
 
-- 需要 ReMe 服务在 `endpoint` 上提供 `POST /search`；本仓库的部署用 nix 包 + `systemd --user` 单元常驻 `127.0.0.1:2333`，工作区 `~/.reme`。
+- 需要 ReMe 服务在 `endpoint` 上提供 `POST /search_scoped`（formem 插件提供，见 formem 仓）；本仓库的部署用 nix 包 + `systemd --user` 单元常驻 `127.0.0.1:2333`，工作区 `~/.reme`。
+- 服务必须确认本次查询已按会话目录限定范围（`metadata.scope` 回执）。只提供旧 `POST /search` 的服务会被当作「无法确认范围」：插件不注入任何记忆，也不会退回全工作区检索。
 - 检索不需要任何 LLM key；服务没起来时插件静默降级（见下）。
 - 换机器只改 `endpoint`：
 
@@ -32,9 +33,11 @@ DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe �
 
 ## 行为
 
-1. `agent/pre-step` 瀑布里先 `await next()` 取得本轮 step 的默认 decision；只处理 `kind === 'enter'`，并且沿用宿主的空 decision 规则（首步为空或被上游清空的 step 不注入，避免把「不发请求」重新变成一次模型调用）。
+1. `agent/pre-step` 瀑布里先 `await next()` 取得本轮 step 的默认 decision；只处理 `kind === 'enter'`，并且沿用宿主的空 decision 规则（首步为空或被上游清空的 step 不注入，避免把「不发请求」重新变成一次模型调用）。会话工作目录取 `agent.session.header.cwd`，与写回时记录的 `cwd` 同源。
 2. 只取 `source.kind === 'user'` 的消息文本：合成通知、以及本插件早前注入的 `reme-memory` 消息都不算用户发言。文本短于 `minPromptChars`（按 Unicode 码点计）直接放行。
-3. `POST /search {query, limit, min_score}`，整轮 1.5 s 上限；失败/超时/空命中都放行。
+3. `POST /search_scoped {query, limit, min_score, cwd}`，整轮 1.5 s 上限；失败/超时/空命中都放行。
+   服务端在 `metadata.scope` 回执里声明 `applied: true` 并原样回显 `cwd`，插件核对这两项：
+   情景记忆只在同一项目内召回由服务端负责，插件只接受「已确认范围」的结果。
 4. 命中按 `path:start_line-end_line` 去重、按预算截断（按码点切，不切断 emoji），拼成一块带出处的文本；放不下的命中跳过，后面的短命中仍可入选。
 5. 以 `source.kind = "reme-memory"`、`source.form = "recall"` 的合成消息追加到 decision 末尾。
 
@@ -42,7 +45,10 @@ DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe �
 
 ## 降级
 
-服务不可达、超时、返回 `success:false`、载荷不合法（`results` 缺失或每条都缺正文/路径/行号）、命中为空，都只写一行 debug 日志并放行本轮 step；用户不会看到任何报错，DSH 行为与没有该插件时一致。
+服务不可达、超时、返回 `success:false`、载荷不合法（`results` 缺失或每条都缺正文/路径/行号）、
+`metadata.scope` 缺失或未确认（`applied` 不是 `true`，或回显的 `cwd` 与所发不同）、命中为空，
+都只写一行 debug 日志并放行本轮 step；用户不会看到任何报错，DSH 行为与没有该插件时一致。
+其中「未确认范围」是刻意不放行的：加载旧版 formem 的服务即便返回成功，也不会把未经筛选的原文注入会话。
 
 ## 部署侧默认值
 
