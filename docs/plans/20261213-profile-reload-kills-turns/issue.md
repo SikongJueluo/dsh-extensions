@@ -26,7 +26,7 @@ The process never restarts (PID constant, no systemd Started/Stopped).
 The same shape recurs at 20:36:45 (another `welcomeNoticeVersion` write, another new
 conversation at 20:36:48, three sessions interrupted).
 
-## Control experiment (attached `repro.mjs`)
+## Control experiment (`scripts/profile-reload-repro.mjs`, run `pnpm repro:profile-reload`)
 
 The script boots `dsh headless` in an isolated `DSH_HOME` with a fake provider that parks its
 first request. While the request is in flight it calls `configEditor.edit()` on a volatile row

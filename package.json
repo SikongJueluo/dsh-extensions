@@ -33,6 +33,7 @@
     "clean": "pnpm -r run clean",
     "check:pack": "node scripts/check-pack.mjs",
     "accept:reme": "node scripts/reme-accept.mjs",
+    "repro:profile-reload": "node scripts/profile-reload-repro.mjs",
     "accept:reme-ingest": "node scripts/reme-ingest-accept.mjs",
     "session-log": "node scripts/session-log.mjs",
     "shot": "node scripts/story-shot.mjs"

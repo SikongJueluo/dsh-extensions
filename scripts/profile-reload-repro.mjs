@@ -1,18 +1,14 @@
 #!/usr/bin/env node
 /**
  * Reproduce a settings write tearing down an in-flight turn.
- *
  * Boots `dsh headless` in an isolated DSH_HOME with a fake provider that parks the
- * first request. Once the request is in flight, a probe plugin edits a volatile
- * config row from inside the same process (the path the welcome notice uses), then
- * the parked request is released. The script prints the probe lifecycle, the
- * session log and a verdict, so it also serves as evidence when the turn survives.
- *
+ * first request, then edits a volatile config row from inside the process and releases it.
+ * Prints the probe lifecycle, session log and verdict as evidence.
  * @module dsh-repro/config-reload-kills-turn
  */
 
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -137,7 +133,10 @@ async function readEvents(path) {
   return events
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const sleep = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
 
 async function waitFor(check, timeoutMs) {
   const deadline = Date.now() + timeoutMs
@@ -213,7 +212,7 @@ async function main() {
     init.on('error', reject)
     init.on('close', (code) => {
       if (code === 0) resolve()
-      else reject(new Error('profile init failed: ' + initError))
+      else reject(new Error(`profile init failed: ${initError}`))
     })
   })
   const profileHome = join(home, 'profiles', 'headless')
@@ -262,7 +261,11 @@ async function main() {
   await writeFile(join(base, 'release'), '1')
 
   const exited = await Promise.race([
-    new Promise((resolve) => child.on('close', () => resolve(true))),
+    new Promise((resolve) => {
+      child.on('close', () => {
+        resolve(true)
+      })
+    }),
     sleep(EXIT_TIMEOUT_MS).then(() => false),
   ])
   if (!exited) killTree(child)
