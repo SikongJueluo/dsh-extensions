@@ -120,3 +120,4 @@ dsh 本体与 `$DSH_HOME`（`~/.dsh` 下 profiles、patch 层、bin 等运行时
 
 - [官方插件开发文档](https://deepseek-harness.github.io/deepseek-harness/en/develop/basic/)（最小形态 / tool / config / 打包安装 / Cordis tutorial）
 - [auto-env 调研文档](docs/archive/research/dsh-session-direnv.md)
+- 端到端验收模板（真实 boot）：[packages/auto-continue/scripts/smoke-failover-e2e.mjs](packages/auto-continue/scripts/smoke-failover-e2e.mjs)——隔离 `DSH_HOME` + 假 provider 插件 + `dsh headless`；同目录 `smoke-*.mjs` 由 `check:smoke` 自动执行。

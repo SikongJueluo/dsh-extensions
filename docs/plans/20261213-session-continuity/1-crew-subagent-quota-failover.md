@@ -93,3 +93,31 @@ interface CrewFailover {
 1. 按层实现并自检：crew（`selectRoute` 的 `from`/`index`、记录、`ctx.provide('crew')`、`advance`）→ crew 测试 → auto-continue（shim、request-error 前置分支、idle 投递、pending 清理）→ auto-continue 测试与 `smoke.mjs` 回归 → e2e fixture 与脚本。每层一个 `jj` 层，测过再 `jj new`。
 2. Independent review: 自动化验收通过后，另起一个未参与实现的 subagent，钉死被审范围（`jj diff -r <change-id>`）与本契约，禁止全仓探索；有阻塞问题就修并复审，最多 3 轮；评审期间冻结该层，不在原层上改写。3 轮不收敛立即停下报告。
 3. Hand off to the loop review: 评审通过后进入 `loop-iterate`，把实测数字与偏差补进本页。
+
+## Review
+
+### Reviewed revision
+- Round 1（agent-3）：`lzuvuyzxxxol..mwsqwlnpqxzs`（契约 + 四层实现），判 **rework**，三条阻塞：原生重试可先于换道接管、e2e 断言过弱、缺少否定断言。
+- Rework 层：`wlnvwrrx`（父 `mwsqwlnpqxzs`），同一层里同步收紧了契约 Acceptance（补 prepend 要求与「下一条请求/该请求自己的 turn」断言）。
+- Round 2（agent-4）：只审 `wlnvwrrx`，逐条 resolved、无新阻塞，判 **pass**。
+- 评审后六层 commit id 未再变动（`wlnvwrrx` = `c33982b`）；唯一的历史变动是并发会话的 `feat(reme)` 提交被 rebase 到本圈之上。
+
+### Against expectations
+- Met：Endpoint 全部达成——crew 记录 `childId → 路由/下标/preset` 并 `ctx.provide('crew', { advance })`（`packages/crew/src/index.ts:390`）；auto-continue 在 prepend 的 `agent/request-error` 分支里换道、`idle` 时同步投续跑消息、候选用尽回退现有等待（`packages/auto-continue/src/failover.ts`）。Boundary 全部守住：无预判换道、无持久化、未改宿主、瞬时故障/根会话/crew 缺席行为由测试钉住、只在同路由候选表内移动。
+- Met（验收）：`pnpm check:quality` 14 步全绿（2026-12-13 18:46，在全部本圈内容上跑的全量门禁）；crew 155 例、auto-continue 换道 16 例；端到端真实 `dsh headless` 1.8–2.7 s，`check:smoke` 自动发现。2026-12-14 环境修复完成后再跑全量 15 步全绿（新增了 `script-tests` 步）。
+- Not met：本圈无。
+- Carried：无业务债。2026-12-14 复核时全量门禁有 3 步红，红点全在另一会话提交的 `docs/plans/20261213-profile-reload-kills-turns/repro.mjs`（非本圈内容），已在本轮环境修复里清掉。
+
+### Environment and harness
+- 端到端补上守卫：`fake-a` 现在声明 `always` 重试策略，e2e 开跑前先 `--dump-config` 断言 `llm-retry` 已挂载。这样「原生重试抢先」这类回归会被门禁抓住，而不是只靠评审手工复现。
+- `vitest` 收进 `pnpm-workspace.yaml` 的 catalog（23 个包改 `catalog:`，解析版本不变），以后加测试不再手改锁文件。最新是 5.1.2，3→5 的大版本升级是独立任务，不在本圈。
+- 一次性 repro 脚本从 `docs/plans/` 移到 `scripts/profile-reload-repro.mjs` 并登记 `pnpm repro:profile-reload`，同时修掉它的注释与 lint 违规；三条红门禁恢复绿。
+- 仓库 `AGENTS.md` 增加端到端验收模板指针。
+- 全局 `~/.dsh/AGENTS.md`（nix 管理）待落地三条会话卫生规则，文本见 `docs/plans/dsh-agents-md-session-hygiene.md`：jj 单写者（过渡规则）、`docs/plans` 只放契约/评审、评审一轮一实例。
+- 清掉 `packages/oauth-providers` 这类无 `package.json` 的历史残留（已移到 `/tmp`），消除 fallow 的 workspace 警告。
+- 观察到的偶发：全量门禁第一次跑时 `packages/handoff/smoke.mjs` 因 spawn-cycle 时序判失败（meta 缺 `marked`），单独跑 3/3 通过、`check:smoke` 重跑通过；未改它，作为已知 flake 记在这里。
+
+### Input to the next loop
+- Big circle：不变——会话中断不再需要人重新点火，能续的当场换道继续，不该续的立刻停住并留下可核查的现场。
+- New starting point：下一圈做「子 agent 中断」（级联停止 + 止损条件）。「插件就绪等待」与「覆盖面补齐」排在其后；覆盖面与另一会话正在做的 profile-reload / restart-mirror 语义正面重叠，切进去前先划界。
+- 新增候选 loop：`dsh-session-guard` 插件（检测两个 active session 对同一路径同时有写权限时插入提醒），替代过渡期的人工规则；仓库已有 `packages/jj-workspace` 负责按会话隔离 workspace，两者互补。
