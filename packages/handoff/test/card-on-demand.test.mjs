@@ -872,6 +872,34 @@ describe('a preset-scoped policy verdict', () => {
       await cleanSmoke()
     }
   })
+
+  it('keeps the catalog verdict after that preset switch', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'retired', reasoningEffort: 'low' },
+      presets: 'exclusive',
+    })
+    try {
+      const { request } = await startHandoff(host, cwd, 'policy-and-catalog')
+      const root = await mountCard(host, request)
+      await click(changeButton('模型'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('没有可用的模型'),
+        'the catalog answering',
+      )
+      await click(buttonWith('返回'))
+      await click(changeButton('Preset'))
+      await click(buttonWith('Preset B'))
+      expect(
+        buttonWith('开始交接').disabled,
+        'the catalog keeps the proven-gone route blocked',
+      ).toBe(true)
+      expect(container.textContent, 'the catalog verdict is what blocks it').toContain('不可用')
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
 })
 
 describe('a confirmation never waits for an optional answer', () => {

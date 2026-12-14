@@ -674,19 +674,26 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     nav.reset()
   }
 
-  /** The host's verdict on the route the card started from, held while the part it judges stays selected. */
+  /** Why the host's preset policy refused the route the card started from, while that preset is still the target. */
+  function policyIssue(held: ModelChoice): string | null {
+    if (request.defaultChoiceIssue === undefined) return null
+    const policyPreset = presetBlock === null ? null : presetBlock.default
+    if (policyPreset !== null && !samePreset(effectivePreset, policyPreset)) return null
+    return sameModel(effectiveChoice, held) ? request.defaultChoiceIssue : null
+  }
+
+  /** Why the catalog proved the route the card started from gone, while the part it judges stays selected. */
+  function catalogRouteIssue(held: ModelChoice): string | null {
+    if (catalogVerdict === null || !sameModel(effectiveChoice, held)) return null
+    if (catalogVerdict.reason === 'effort' && !sameEffort(effectiveChoice, held)) return null
+    return catalogVerdict.message
+  }
+
+  /** Every verdict on the route the card started from: a preset's policy and the catalog's evidence are independent. */
   function defaultRouteIssue(): string | null {
     if (modelFixed) return null
     const held = request.defaultChoice ?? { kind: 'inherit' }
-    if (!sameModel(effectiveChoice, held)) return null
-    if (request.defaultChoiceIssue !== undefined) {
-      const policyPreset = presetBlock === null ? null : presetBlock.default
-      if (policyPreset !== null && !samePreset(effectivePreset, policyPreset)) return null
-      return request.defaultChoiceIssue
-    }
-    if (catalogVerdict === null) return null
-    if (catalogVerdict.reason === 'effort' && !sameEffort(effectiveChoice, held)) return null
-    return catalogVerdict.message
+    return policyIssue(held) ?? catalogRouteIssue(held)
   }
 
   const modelIssue = defaultRouteIssue()
