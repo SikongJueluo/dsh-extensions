@@ -1180,14 +1180,17 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         (sessionsLoad ??= snapshotDeliverySessions(ctx, key))
       let modelsLoad: Promise<CatalogSnapshot | undefined> | undefined
       let modelsKnown: CatalogSnapshot | undefined
-      /** The model catalog, fetched at most once: the card's model option and the submit check share it. */
-      const loadModels = (): Promise<CatalogSnapshot | undefined> =>
-        (modelsLoad ??= loadModelCatalog(ctx).then((snapshot) => {
-          modelsKnown = snapshot
-          return snapshot
-        }))
+      /** The model catalog, fetched at most once per successful answer: a failed lookup is retried when the option reopens. */
+      const loadModels = async (): Promise<CatalogSnapshot | undefined> => {
+        if (modelsKnown !== undefined) return modelsKnown
+        modelsLoad ??= loadModelCatalog(ctx)
+        const snapshot = await modelsLoad
+        if (snapshot === undefined) modelsLoad = undefined
+        else modelsKnown = snapshot
+        return snapshot
+      }
 
-      const roster = browserCard ? undefined : await loadWorkspaces()
+      const roster = browserCard && flagChoice === undefined ? undefined : await loadWorkspaces()
       const originCreate =
         !browserCard || workspaceSpec === 'new' ? await loadCreate(origin.path) : undefined
       if (workspaceSpec === 'new' && originCreate === undefined)
@@ -1325,7 +1328,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
       }
       const catalogChoiceIssue =
         flagChoice === undefined && catalog !== undefined
-          ? modelChoiceIssue(catalog, defaultChoice)
+          ? modelChoiceIssue(catalog, defaultChoice)?.message
           : undefined
       const choiceIssue =
         catalogChoiceIssue ?? modelPolicyIssue(ctx, agent, defaultChoice, defaultPreset)
@@ -1348,8 +1351,8 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
             models: async () => {
               const snapshot = await loadModels()
               if (snapshot === undefined) return undefined
-              const issue = modelChoiceIssue(snapshot, defaults.choice)
-              return { ...wireCatalog(snapshot), ...(issue === undefined ? {} : { issue }) }
+              const verdict = modelChoiceIssue(snapshot, defaults.choice)
+              return { ...wireCatalog(snapshot), ...(verdict === undefined ? {} : { verdict }) }
             },
           }
         : undefined
@@ -1596,7 +1599,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         const stale = modelChoiceIssue(knownCatalog, choice)
         if (stale !== undefined) {
           return fail(
-            `${stale}。请重新执行 /handoff 并在配置卡中选择模型（或用 ${MODEL_FLAG} 指定本次模型）。`,
+            `${stale.message}。请重新执行 /handoff 并在配置卡中选择模型（或用 ${MODEL_FLAG} 指定本次模型）。`,
           )
         }
       }

@@ -182,10 +182,16 @@ interface SessionsResult {
   sessions?: SessionWire[]
 }
 
+/** Why the route the card started from cannot be used: the model itself is gone, or only its effort is. */
+interface RouteVerdict {
+  reason: 'model' | 'effort'
+  message: string
+}
+
 interface ModelsResult {
   ok?: boolean
   message?: string
-  issue?: string
+  verdict?: RouteVerdict
   groups?: CatalogGroup[]
   failures?: CatalogFailure[]
 }
@@ -363,7 +369,7 @@ interface PickerProps {
 
 function Picker({ request, operations, onSettled }: PickerProps) {
   const [catalog, setCatalog] = useState<Option<Catalog>>(UNASKED)
-  const [catalogIssue, setCatalogIssue] = useState<string | null>(null)
+  const [catalogVerdict, setCatalogVerdict] = useState<RouteVerdict | null>(null)
   const [workspaceRows, setWorkspaceRows] = useState<Option<WorkspaceWire[]>>(UNASKED)
   const [sessionRows, setSessionRows] = useState<Option<SessionWire[]>>(UNASKED)
   const [creates, setCreates] = useState<Record<string, Option<TargetCreateWire | undefined>>>({})
@@ -401,6 +407,9 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   const previousWorkspace = request.previous?.workspaceId
   const presetBlock = request.preset ?? null
 
+  const catalogView = catalog.kind === 'ready' ? catalog.value : null
+  const workspaceList = workspaceRows.kind === 'ready' ? workspaceRows.value : null
+  const sessionList = sessionRows.kind === 'ready' ? sessionRows.value : null
   const effectivePreset = presetPick ??
     (presetBlock ? presetBlock.default : null) ?? {
       kind: 'inherit',
@@ -420,10 +429,6 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     }
   }, [section, popSection])
 
-  const catalogView = catalog.kind === 'ready' ? catalog.value : null
-  const workspaceList = workspaceRows.kind === 'ready' ? workspaceRows.value : null
-  const sessionList = sessionRows.kind === 'ready' ? sessionRows.value : null
-
   /** The model catalog: the model and effort options share one answer, fetched the first time either opens. */
   function loadModels(): void {
     if (catalog.kind === 'loading' || catalog.kind === 'ready') return
@@ -439,7 +444,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           kind: 'ready',
           value: { groups: result.groups ?? [], failures: result.failures ?? [] },
         })
-        if (result.issue !== undefined) setCatalogIssue(result.issue)
+        if (result.verdict !== undefined) setCatalogVerdict(result.verdict)
       },
     )
   }
@@ -583,14 +588,18 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return presetModelPolicy(preset)?.allowProviders !== undefined
   }
 
-  /** Whether two picks name the same route, so a verdict on one still holds for the other. */
-  function sameRoute(left: ModelChoice, right: ModelChoice): boolean {
+  /** Whether two picks name the same model, whatever effort they carry: a model verdict survives an effort change. */
+  function sameModel(left: ModelChoice, right: ModelChoice): boolean {
     if (left.kind !== right.kind) return false
     if (left.kind !== 'model' || right.kind !== 'model') return true
+    return left.provider === right.provider && left.model === right.model
+  }
+
+  /** Whether two picks carry the same effort, so an effort verdict still applies. */
+  function sameEffort(left: ModelChoice, right: ModelChoice): boolean {
     return (
-      left.provider === right.provider &&
-      left.model === right.model &&
-      left.reasoningEffort === right.reasoningEffort
+      (left.kind === 'model' ? left.reasoningEffort : undefined) ===
+      (right.kind === 'model' ? right.reasoningEffort : undefined)
     )
   }
 
@@ -658,14 +667,18 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     nav.reset()
   }
 
-  /** The host's verdict on the route the card started from, held while that route stays selected. */
+  /** The host's verdict on the route the card started from, held while the part it judges stays selected. */
   function defaultRouteIssue(): string | null {
     if (modelFixed) return null
-    const verdict = request.defaultChoiceIssue ?? catalogIssue
+    const verdict: RouteVerdict | null =
+      request.defaultChoiceIssue === undefined
+        ? catalogVerdict
+        : { reason: 'model', message: request.defaultChoiceIssue }
     if (verdict === null) return null
     const held = request.defaultChoice ?? { kind: 'inherit' }
-    if (!sameRoute(effectiveChoice, held)) return null
-    return verdict
+    if (!sameModel(effectiveChoice, held)) return null
+    if (verdict.reason === 'effort' && !sameEffort(effectiveChoice, held)) return null
+    return verdict.message
   }
 
   const modelIssue = defaultRouteIssue()

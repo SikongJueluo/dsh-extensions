@@ -185,11 +185,17 @@ export async function loadModelCatalog(ctx: Context): Promise<CatalogSnapshot | 
   return settleWithin(collect(), CATALOG_TIMEOUT_MS)
 }
 
+/** Why a remembered explicit route cannot be used: the model itself is gone, or only its effort is. */
+export interface ModelIssue {
+  readonly reason: 'model' | 'effort'
+  readonly message: string
+}
+
 /** Why a remembered explicit route cannot be used, or `undefined` when it can (or when the catalog cannot prove it gone). */
 export function modelChoiceIssue(
   catalog: CatalogSnapshot,
   choice: ModelChoice,
-): string | undefined {
+): ModelIssue | undefined {
   if (choice.kind !== 'model') return undefined
   if (catalog.failures.some((failure) => failure.id === choice.provider)) return undefined
   if (!catalog.providers.includes(choice.provider)) return undefined
@@ -197,12 +203,18 @@ export function modelChoiceIssue(
     (entry) => entry.provider === choice.provider && entry.model === choice.model,
   )
   if (model === undefined) {
-    return `上次使用的模型已不可用：${choice.provider}/${choice.model}`
+    return {
+      reason: 'model',
+      message: `上次使用的模型已不可用：${choice.provider}/${choice.model}`,
+    }
   }
   if (!catalog.effortsKnown || choice.reasoningEffort === undefined) return undefined
   const efforts = model.efforts ?? []
   if (efforts.length === 0 || !efforts.some((effort) => effort.id === choice.reasoningEffort)) {
-    return `上次使用的思考强度 ${choice.reasoningEffort} 已不受 ${model.name}（${model.model}）支持`
+    return {
+      reason: 'effort',
+      message: `上次使用的思考强度 ${choice.reasoningEffort} 已不受 ${model.name}（${model.model}）支持`,
+    }
   }
   return undefined
 }

@@ -89,7 +89,13 @@ export interface CatalogFailureWire {
 export interface ChoiceModelsWire {
   readonly groups: readonly CatalogGroupWire[]
   readonly failures: readonly CatalogFailureWire[]
-  readonly issue?: string
+  readonly verdict?: ModelVerdictWire
+}
+
+/** Why the route the card started from cannot be used: the model itself is gone, or only its effort is. */
+export interface ModelVerdictWire {
+  readonly reason: 'model' | 'effort'
+  readonly message: string
 }
 
 /** What the browser learns about one pending pick: cheap defaults only, plus the option flags whose data the card asks for separately. A retry's previous target rides along as a resolved row, so the card can name it without reading the roster. */

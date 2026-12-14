@@ -64,14 +64,14 @@ const SESSIONS = [
 ]
 
 /** One registry entity: `status()` is the roster's directory check. */
-function entity(id, path, title, counts) {
+function entity(id, path, title, counts, missing = false) {
   return {
     id,
     path,
     title,
     status: async () => {
       counts.roster += 1
-      return 'ok'
+      return missing ? 'missing' : 'ok'
     },
   }
 }
@@ -96,6 +96,8 @@ function makeHost(originPath, options = {}) {
     sessions: withSessions = true,
     presets = false,
     catalogHold,
+    missingOthers = false,
+    catalogFailures = 0,
   } = options
   const counts = { probe: 0, list: 0, catalog: 0, roster: 0 }
   const state = {
@@ -106,7 +108,13 @@ function makeHost(originPath, options = {}) {
   }
   const origin = entity('', originPath, 'repo', counts)
   const others = Array.from({ length: OTHER_WORKSPACES }, (_, index) =>
-    entity(`ws-${String(index)}`, `${originPath}/other-${String(index)}`, undefined, counts),
+    entity(
+      `ws-${String(index)}`,
+      `${originPath}/other-${String(index)}`,
+      undefined,
+      counts,
+      missingOthers,
+    ),
   )
   const workspaceRegistry = {
     async resolveByPath(path) {
@@ -191,6 +199,7 @@ function makeHost(originPath, options = {}) {
       },
       async modelCatalog() {
         counts.catalog += 1
+        if (counts.catalog <= catalogFailures) throw new Error('catalog backend down')
         if (catalogHold !== undefined) return catalogHold.promise
         await sleep(SYNTHETIC_QUERY_COST_MS.catalog)
         return CATALOG
@@ -200,7 +209,7 @@ function makeHost(originPath, options = {}) {
       },
     }
   }
-  if (presets) {
+  if (presets !== false) {
     storages.agentPresets = {
       composedPreset: () => 'preset-a',
       list: async () => [
@@ -209,8 +218,13 @@ function makeHost(originPath, options = {}) {
       ],
     }
     storages.presetKit = {
-      policyFor: () => ({ models: { allowProviders: ['prov'] } }),
-      snapshot: () => ({ exclusiveProviders: {} }),
+      policyFor: () =>
+        presets === 'exclusive'
+          ? {}
+          : { models: { allowProviders: presets === 'narrow' ? ['other'] : ['prov'] } },
+      snapshot: () => ({
+        exclusiveProviders: presets === 'exclusive' ? { prov: ['preset-b'] } : {},
+      }),
       checkModel: () => ({ allowed: true }),
     }
   }
@@ -727,6 +741,69 @@ describe('option failures stay inside their option', () => {
   })
 })
 
+describe('a route verdict', () => {
+  it('survives an effort change while the model stays selected', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'retired', reasoningEffort: 'low' },
+    })
+    try {
+      const { request } = await startHandoff(host, cwd, 'verdict-effort')
+      const root = await mountCard(host, request)
+      await click(changeButton('思考强度'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('不可用'),
+        'the catalog verdict',
+      )
+      await click(buttonWith('模型默认强度'))
+      expect(buttonWith('开始交接').disabled, 'dropping the effort keeps the model blocked').toBe(
+        true,
+      )
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+
+  it('does not render-crash when the preset forbids both base routes', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, { presets: 'exclusive' })
+    try {
+      const { request } = await startHandoff(host, cwd, 'forbidden-both')
+      const root = await mountCard(host, request)
+      expect(container.textContent, 'the card says the route does not fit').toContain(
+        '所选模型不适用于目标预设',
+      )
+      await click(changeButton('模型'))
+      expect(host.counts.catalog, 'opening the model option still asks once').toBe(1)
+      await untilShown(
+        () => (container.textContent ?? '').includes('没有可用的模型'),
+        'the option saying the preset allows none of them',
+      )
+      const answer = await channel(host, 'models', { requestId: request.id })
+      expect(
+        answer.groups?.some((group) => group.id === 'prov'),
+        'the host reports the whole deployment catalog, not this preset’s slice',
+      ).toBe(true)
+      expect(
+        answer.verdict,
+        'a model the deployment catalog lists is not judged gone',
+      ).toBeUndefined()
+      await click(buttonWith('返回'))
+      await click(changeButton('Preset'))
+      await click(buttonWith('Preset B'))
+      await click(changeButton('模型'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('Reasoner'),
+        'the models the other preset allows',
+      )
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
 describe('a confirmation never waits for an optional answer', () => {
   it('does not await a catalog request the card left in flight', async () => {
     await mkdir(cwd, { recursive: true })
@@ -751,6 +828,47 @@ describe('a confirmation never waits for an optional answer', () => {
       expect(answer.kind, JSON.stringify(answer)).toBe('success')
       expect(waited, 'the command does not wait for the catalog').toBeLessThan(1000)
       hold.settle(CATALOG)
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
+describe('the flag fast path', () => {
+  it('skips the card when the only other workspace is gone', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      worktrees: false,
+      missingOthers: true,
+    })
+    try {
+      await channel(host, 'pending', {})
+      const answer = await host.state.commandDefs.get('handoff').handler({
+        rawInput: '--model prov/reasoner ship it',
+        agent: originAgent(host, 'flag-bypass', cwd),
+        signal: null,
+      })
+      expect(answer.kind, JSON.stringify(answer)).toBe('success')
+      const listed = await channel(host, 'pending', {})
+      expect(listed.requests, 'no card was published').toEqual([])
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
+describe('an optional answer that fails', () => {
+  it('can be retried once the host backend recovers', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, { catalogFailures: 1 })
+    try {
+      const { request } = await startHandoff(host, cwd, 'catalog-retry')
+      const first = await channel(host, 'models', { requestId: request.id })
+      expect(first.ok, 'the first lookup fails').toBe(false)
+      const second = await channel(host, 'models', { requestId: request.id })
+      expect(second.ok, 'the failure does not stick for the card').toBe(true)
+      expect(host.counts.catalog, 'the host asked its backend again').toBe(2)
+      expect(second.groups?.length, 'the recovered catalog arrives').toBeGreaterThan(0)
     } finally {
       await cleanSmoke()
     }

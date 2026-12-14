@@ -718,7 +718,12 @@ test('a stale remembered route is reported and cannot be spawned silently', asyn
     )
     assert.equal(pick.defaultChoiceIssue, undefined, 'publishing the card fetches no catalog')
     const models = await cardModels(host, pick)
-    assert.match(models.issue ?? '', /retired/u, 'the catalog the card asked for reports it')
+    assert.match(
+      models.verdict?.message ?? '',
+      /retired/u,
+      'the catalog the card asked for reports it',
+    )
+    assert.equal(models.verdict?.reason, 'model', 'the model itself is what is gone')
     const chosen = await channel(host, 'choose', {
       requestId: pick.id,
       choice: {
@@ -787,7 +792,7 @@ test('a stale remembered route is reported and cannot be spawned silently', asyn
       'pending pick',
     )
     assert.match(
-      (await cardModels(host, pick)).issue ?? '',
+      (await cardModels(host, pick)).verdict?.message ?? '',
       /思考强度/u,
       'the catalog the card asked for reports the retired effort',
     )

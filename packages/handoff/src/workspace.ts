@@ -72,12 +72,6 @@ export async function snapshotOthers(
   return Promise.all(entities.map((entity) => summarize(entity)))
 }
 
-/** Snapshot the roster for one origin cwd: its own workspace (registry-resolved when registered, the bare cwd otherwise) plus every other registered workspace. Compositions without the registry service get an origin-only roster, which reproduces today's behavior. */
-export async function snapshotRoster(ctx: Context, cwd: string): Promise<WorkspaceRoster> {
-  const origin = await snapshotOrigin(ctx, cwd)
-  return { origin, others: await snapshotOthers(ctx, origin.id) }
-}
-
 /** One registered workspace row by id, when the registry still lists it: a retry can name its previous target without reading the whole roster. */
 export async function summaryById(ctx: Context, id: string): Promise<WorkspaceSummary | undefined> {
   const entity = ctx.get('workspaceRegistry')?.get(WorkspaceId(id))
