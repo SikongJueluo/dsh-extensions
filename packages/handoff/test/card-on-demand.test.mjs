@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, readFile, rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createRoot } from 'react-dom/client'
@@ -64,8 +64,16 @@ const SESSIONS = [
 ]
 
 /** One registry entity: `status()` is the roster's directory check. */
-function entity(id, path, title = id) {
-  return { id, path, title, status: async () => 'ok' }
+function entity(id, path, title, counts) {
+  return {
+    id,
+    path,
+    title,
+    status: async () => {
+      counts.roster += 1
+      return 'ok'
+    },
+  }
 }
 
 /** A promise whose settlement the test controls. */
@@ -82,17 +90,23 @@ function deferred() {
  * handoff does not need is counted, so the assertions can say "not even once".
  */
 function makeHost(originPath, options = {}) {
-  const { preference, worktrees: withWorktrees = true, sessions: withSessions = true } = options
-  const counts = { probe: 0, list: 0, catalog: 0 }
+  const {
+    preference,
+    worktrees: withWorktrees = true,
+    sessions: withSessions = true,
+    presets = false,
+    catalogHold,
+  } = options
+  const counts = { probe: 0, list: 0, catalog: 0, roster: 0 }
   const state = {
     commandDefs: new Map(),
     createdAgents: [],
     followups: new Map(),
     routes: [],
   }
-  const origin = entity('', originPath, 'repo')
+  const origin = entity('', originPath, 'repo', counts)
   const others = Array.from({ length: OTHER_WORKSPACES }, (_, index) =>
-    entity(`ws-${String(index)}`, `${originPath}/other-${String(index)}`),
+    entity(`ws-${String(index)}`, `${originPath}/other-${String(index)}`, undefined, counts),
   )
   const workspaceRegistry = {
     async resolveByPath(path) {
@@ -177,12 +191,27 @@ function makeHost(originPath, options = {}) {
       },
       async modelCatalog() {
         counts.catalog += 1
+        if (catalogHold !== undefined) return catalogHold.promise
         await sleep(SYNTHETIC_QUERY_COST_MS.catalog)
         return CATALOG
       },
       async prompt() {
         return { accepted: true }
       },
+    }
+  }
+  if (presets) {
+    storages.agentPresets = {
+      composedPreset: () => 'preset-a',
+      list: async () => [
+        { id: 'preset-a', name: 'Preset A' },
+        { id: 'preset-b', name: 'Preset B' },
+      ],
+    }
+    storages.presetKit = {
+      policyFor: () => ({ models: { allowProviders: ['prov'] } }),
+      snapshot: () => ({ exclusiveProviders: {} }),
+      checkModel: () => ({ allowed: true }),
     }
   }
   return { state, storages, counts }
@@ -396,34 +425,35 @@ describe('a plain handoff', () => {
   it('reuses a remembered model and effort, and still publishes without a catalog', async () => {
     await mkdir(cwd, { recursive: true })
     const host = await boot(cwd, {
-      preference: { kind: 'model', provider: 'prov', model: 'reasoner', reasoningEffort: 'low' },
+      preference: { kind: 'model', provider: 'prov', model: 'simple', reasoningEffort: 'low' },
     })
     try {
       const { command, request, publishAt, since } = await startHandoff(host, cwd, 'remembered')
       const root = await mountCard(host, request)
       const readyAt = performance.now() - since
-      console.log(
-        `[card] remembered: published=${publishAt.toFixed(0)}ms ready=${readyAt.toFixed(0)}ms ` +
-          `catalogs=${String(host.counts.catalog)}`,
-      )
+      const publishedAt = publishAt
       expect(request.defaultChoice, 'the remembered route is the default').toEqual({
         kind: 'model',
         provider: 'prov',
-        model: 'reasoner',
+        model: 'simple',
         reasoningEffort: 'low',
       })
+      expect(request.origin?.path).toBe(cwd)
       expect(request.defaultChoiceIssue, 'nothing is verified before the card').toBeUndefined()
-      expect(host.counts.catalog, 'the remembered route costs no catalog query').toBe(0)
 
       const start = buttonWith('开始交接')
       expect(start.disabled, 'a remembered route is confirmable right away').toBe(false)
       await click(start)
       const answer = await command
-      expect(answer.kind, JSON.stringify(answer)).toBe('success')
-      expect(answer.text, 'the remembered route is what the handoff uses').toContain(
-        'prov/reasoner',
+      console.log(
+        `[card] remembered: published=${publishedAt.toFixed(0)}ms ready=${readyAt.toFixed(0)}ms ` +
+          `submitted=${(performance.now() - since).toFixed(0)}ms`,
       )
-      expect(host.counts.catalog).toBe(0)
+      expect(answer.kind, JSON.stringify(answer)).toBe('success')
+      expect(answer.text, 'the remembered route is what the handoff uses').toContain('prov/simple')
+      expect(host.counts.probe, 'a remembered route probes no repository').toBe(0)
+      expect(host.counts.list, 'a remembered route lists no session').toBe(0)
+      expect(host.counts.catalog, 'a remembered route costs no catalog query').toBe(0)
       act(() => root.unmount())
     } finally {
       await cleanSmoke()
@@ -441,7 +471,7 @@ describe('each option loads only when opened', () => {
       expect(request.origin?.path).toBe(cwd)
       expect(request.workspaces, 'the roster does not ride the card').toBeUndefined()
       const root = await mountCard(host, request)
-      expect(host.counts.probe).toBe(0)
+      expect(host.counts.roster, 'only the origin row is read before the picker opens').toBe(1)
 
       await click(changeButton('工作区'))
       await untilShown(
@@ -449,13 +479,14 @@ describe('each option loads only when opened', () => {
         'the workspace roster',
       )
       expect(host.counts.probe, 'listing workspaces never probes a repository').toBe(0)
+      expect(host.counts.roster, 'the roster rows are read once').toBe(1 + OTHER_WORKSPACES)
       act(() => root.unmount())
     } finally {
       await cleanSmoke()
     }
   })
 
-  it('probes only the target the operator picks, and reuses that answer to submit', async () => {
+  it('probes only the target the operator asks to create, and reuses that answer to submit', async () => {
     await mkdir(cwd, { recursive: true })
     const host = await boot(cwd)
     try {
@@ -464,20 +495,25 @@ describe('each option loads only when opened', () => {
       await click(changeButton('工作区'))
       await untilShown(() => buttonWith('原工作区') !== undefined, 'the workspace rows')
       await click(buttonWith('原工作区'))
-      expect(host.counts.probe, 'only the picked directory was probed').toBe(1)
-      await untilShown(
-        () => !(container.textContent ?? '').includes('正在探测该仓库'),
-        'the probe answer',
-      )
-      await click(buttonWith('新建工作区'))
-      expect(container.textContent, 'the form shows the probed baselines').toContain('最近已提交层')
+      expect(host.counts.probe, 'picking a target probes nothing').toBe(0)
 
-      await click(buttonWith('直接使用该工作区'))
-      const start = buttonWith('开始交接')
-      await click(start)
+      await click(buttonWith('新建工作区'))
+      expect(host.counts.probe, 'asking for a fresh workspace probes that target once').toBe(1)
+      await untilShown(
+        () => (container.textContent ?? '').includes('最近已提交层'),
+        'the probed baselines',
+      )
+      await click(buttonWith('创建并使用该工作区'))
+      await click(buttonWith('开始交接'))
       const answer = await command
       expect(answer.kind, JSON.stringify(answer)).toBe('success')
       expect(host.counts.probe, 'the submit check reused the probe').toBe(1)
+      const briefPath = answer.text.match(/`([^`]+\.md)`/u)?.[1]
+      expect(briefPath, 'the result names the brief').toBeTruthy()
+      const meta = JSON.parse(await readFile(briefPath.replace(/\.md$/u, '.meta.json'), 'utf8'))
+      expect(meta.createWorkspace, 'the submit carries the creation request').toEqual({
+        from: '@-',
+      })
       act(() => root.unmount())
     } finally {
       await cleanSmoke()
@@ -541,12 +577,47 @@ describe('each option loads only when opened', () => {
     await mkdir(cwd, { recursive: true })
     const host = await boot(cwd)
     try {
-      const { request } = await startHandoff(host, cwd, 'twice')
+      const { command, request } = await startHandoff(host, cwd, 'twice')
       const root = await mountCard(host, request)
       await click(changeButton('模型'))
+      await untilShown(() => (container.textContent ?? '').includes('Reasoner'), 'the model list')
       await click(buttonWith('返回'))
       await click(changeButton('模型'))
       expect(host.counts.catalog, 'one answer serves both entries').toBe(1)
+      await click(buttonWith('返回'))
+      await click(buttonWith('开始交接'))
+      expect((await command).kind).toBe('success')
+      expect(host.counts.catalog, 'the submit check adds no query').toBe(1)
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+
+  it('keeps a proven-stale verdict while the same route stays selected', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'retired', reasoningEffort: 'low' },
+      presets: true,
+    })
+    try {
+      const { request } = await startHandoff(host, cwd, 'verdict-route')
+      const root = await mountCard(host, request)
+      await click(changeButton('模型'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('不可用'),
+        'the catalog verdict',
+      )
+      await click(buttonWith('返回'))
+      await click(changeButton('Preset'))
+      await click(buttonWith('Preset B'))
+      expect(buttonWith('开始交接').disabled, 'another preset keeps the same route blocked').toBe(
+        true,
+      )
+      await click(changeButton('模型'))
+      await untilShown(() => (container.textContent ?? '').includes('Simple'), 'the other models')
+      await click(buttonWith('Simple'))
+      expect(buttonWith('开始交接').disabled, 'a different route clears the verdict').toBe(false)
       act(() => root.unmount())
     } finally {
       await cleanSmoke()
@@ -609,6 +680,35 @@ describe('option failures stay inside their option', () => {
     }
   })
 
+  it('fails the option when its request is rejected, and retries on reopening', async () => {
+    await mkdir(cwd, { recursive: true })
+    const host = await boot(cwd)
+    let calls = 0
+    try {
+      const { command, request } = await startHandoff(host, cwd, 'rejected')
+      const root = await mountCard(host, request, {
+        models: () => {
+          calls += 1
+          return Promise.reject(new Error('network down'))
+        },
+      })
+      await click(changeButton('模型'))
+      await untilShown(
+        () => (container.textContent ?? '').includes('network down'),
+        'the rejected request as the option failure',
+      )
+      await click(buttonWith('返回'))
+      await click(changeButton('模型'))
+      expect(calls, 'reopening retries a failed option').toBe(2)
+      await click(buttonWith('返回'))
+      await click(buttonWith('开始交接'))
+      expect((await command).kind).toBe('success')
+      act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+
   it('offers neither the workspace form nor delivery without those services', async () => {
     await mkdir(cwd, { recursive: true })
     const host = await boot(cwd, { worktrees: false, sessions: false })
@@ -621,6 +721,36 @@ describe('option failures stay inside their option', () => {
       await click(buttonWith('原工作区'))
       expect(buttonWith('新建工作区'), 'no fresh-workspace option').toBeUndefined()
       act(() => root.unmount())
+    } finally {
+      await cleanSmoke()
+    }
+  })
+})
+
+describe('a confirmation never waits for an optional answer', () => {
+  it('does not await a catalog request the card left in flight', async () => {
+    await mkdir(cwd, { recursive: true })
+    const hold = deferred()
+    const host = await boot(cwd, {
+      preference: { kind: 'model', provider: 'prov', model: 'retired', reasoningEffort: 'low' },
+      catalogHold: hold,
+    })
+    try {
+      const { command, request } = await startHandoff(host, cwd, 'in-flight')
+      const models = channel(host, 'models', { requestId: request.id })
+      void models
+      const started = performance.now()
+      const choose = await channel(host, 'choose', {
+        requestId: request.id,
+        choice: { kind: 'inherit' },
+      })
+      expect(choose.ok, 'the plain answer is accepted').toBe(true)
+      const answer = await command
+      const waited = performance.now() - started
+      console.log(`[card] in-flight catalog: command settled in ${waited.toFixed(0)}ms`)
+      expect(answer.kind, JSON.stringify(answer)).toBe('success')
+      expect(waited, 'the command does not wait for the catalog').toBeLessThan(1000)
+      hold.settle(CATALOG)
     } finally {
       await cleanSmoke()
     }

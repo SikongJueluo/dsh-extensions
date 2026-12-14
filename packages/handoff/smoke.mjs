@@ -479,10 +479,8 @@ if (fallback.meta.cwd !== targetCwd) {
 }
 
 const flagged = await runHandoff('--workspace Target Space flag cycle', { kind: 'inherit' })
-if (flagged.pick.pickWorkspace !== undefined && flagged.pick.pickWorkspace !== false) {
-  throw new Error(
-    `flag-resolved pick must not ask for a workspace: ${JSON.stringify(flagged.pick)}`,
-  )
+if (flagged.pick.switchWorkspace === true) {
+  throw new Error(`flag-resolved pick must not offer a workspace: ${JSON.stringify(flagged.pick)}`)
 }
 if (flagged.meta.cwd !== targetCwd) {
   throw new Error(`--workspace did not steer the spawn: ${JSON.stringify(flagged.meta)}`)

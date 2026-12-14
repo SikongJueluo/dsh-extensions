@@ -229,6 +229,16 @@ function callRpc<T>(endpoint: string, payload: Record<string, unknown>): Promise
     })
 }
 
+/** Ask the host for one option's data; a rejected request fails that option instead of leaving it loading forever. */
+function askOption<T extends { ok?: boolean; message?: string }>(
+  ask: () => Promise<T | RpcFailure>,
+  settle: (answer: T | RpcFailure) => void,
+): void {
+  void ask().then(settle, (err: unknown) => {
+    settle({ ok: false, message: errorMessage(err) })
+  })
+}
+
 function errorMessage(err: unknown): string {
   if (err && typeof err === 'object' && 'message' in err) {
     const message = isRecord(err) ? err.message : undefined
@@ -418,63 +428,71 @@ function Picker({ request, operations, onSettled }: PickerProps) {
   function loadModels(): void {
     if (catalog.kind === 'loading' || catalog.kind === 'ready') return
     setCatalog({ kind: 'loading' })
-    void operations.models(request.id).then((result) => {
-      if (result.ok !== true) {
-        setCatalog({ kind: 'failed', message: result.message ?? '模型目录加载失败' })
-        return undefined
-      }
-      setCatalog({
-        kind: 'ready',
-        value: { groups: result.groups ?? [], failures: result.failures ?? [] },
-      })
-      if (result.issue !== undefined) setCatalogIssue(result.issue)
-      return undefined
-    })
+    askOption(
+      () => operations.models(request.id),
+      (result) => {
+        if (result.ok !== true) {
+          setCatalog({ kind: 'failed', message: result.message ?? '模型目录加载失败' })
+          return
+        }
+        setCatalog({
+          kind: 'ready',
+          value: { groups: result.groups ?? [], failures: result.failures ?? [] },
+        })
+        if (result.issue !== undefined) setCatalogIssue(result.issue)
+      },
+    )
   }
 
   /** The other registered workspaces, read when the picker opens. */
   function loadWorkspaces(): void {
     if (workspaceRows.kind === 'loading' || workspaceRows.kind === 'ready') return
     setWorkspaceRows({ kind: 'loading' })
-    void operations.workspaces(request.id).then((result) => {
-      if (result.ok !== true) {
-        setWorkspaceRows({ kind: 'failed', message: result.message ?? '读取工作区失败' })
-        return undefined
-      }
-      setWorkspaceRows({ kind: 'ready', value: result.workspaces ?? [] })
-      return undefined
-    })
+    askOption(
+      () => operations.workspaces(request.id),
+      (result) => {
+        if (result.ok !== true) {
+          setWorkspaceRows({ kind: 'failed', message: result.message ?? '读取工作区失败' })
+          return
+        }
+        setWorkspaceRows({ kind: 'ready', value: result.workspaces ?? [] })
+      },
+    )
   }
 
   /** The delivery roster, read when delivery mode is entered. */
   function loadSessions(): void {
     if (sessionRows.kind === 'loading' || sessionRows.kind === 'ready') return
     setSessionRows({ kind: 'loading' })
-    void operations.sessions(request.id).then((result) => {
-      if (result.ok !== true) {
-        setSessionRows({ kind: 'failed', message: result.message ?? '读取会话列表失败' })
-        return undefined
-      }
-      setSessionRows({ kind: 'ready', value: result.sessions ?? [] })
-      return undefined
-    })
+    askOption(
+      () => operations.sessions(request.id),
+      (result) => {
+        if (result.ok !== true) {
+          setSessionRows({ kind: 'failed', message: result.message ?? '读取会话列表失败' })
+          return
+        }
+        setSessionRows({ kind: 'ready', value: result.sessions ?? [] })
+      },
+    )
   }
 
-  /** One target directory's creation support, probed when the operator picks that target. */
+  /** One target directory's creation support, probed when the operator asks for a fresh workspace there. */
   function loadCreate(path: string): void {
     const held = creates[path]
     if (held !== undefined && held.kind !== 'failed') return
     setCreates((prev) => ({ ...prev, [path]: { kind: 'loading' } }))
-    void operations.createWorkspace(request.id, path).then((result) => {
-      setCreates((prev) => ({
-        ...prev,
-        [path]:
-          result.ok === true
-            ? { kind: 'ready', value: result.create }
-            : { kind: 'failed', message: result.message ?? '探测该仓库失败' },
-      }))
-      return undefined
-    })
+    askOption(
+      () => operations.createWorkspace(request.id, path),
+      (result) => {
+        setCreates((prev) => ({
+          ...prev,
+          [path]:
+            result.ok === true
+              ? { kind: 'ready', value: result.create }
+              : { kind: 'failed', message: result.message ?? '探测该仓库失败' },
+        }))
+      },
+    )
   }
 
   /** Expand one field's selector with a fresh search, so a query typed for another field never filters the next one; the option's own data is fetched now, not before the card was usable. */
@@ -565,6 +583,17 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return presetModelPolicy(preset)?.allowProviders !== undefined
   }
 
+  /** Whether two picks name the same route, so a verdict on one still holds for the other. */
+  function sameRoute(left: ModelChoice, right: ModelChoice): boolean {
+    if (left.kind !== right.kind) return false
+    if (left.kind !== 'model' || right.kind !== 'model') return true
+    return (
+      left.provider === right.provider &&
+      left.model === right.model &&
+      left.reasoningEffort === right.reasoningEffort
+    )
+  }
+
   /** Whether one model choice is usable under a preset. A preset-decided choice needs a preset that owns its models. */
   function choiceAllowed(candidate: ModelChoice, preset: PresetChoice = effectivePreset): boolean {
     if (candidate.kind === 'preset') return presetRestricted(preset)
@@ -629,10 +658,14 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     nav.reset()
   }
 
-  /** The host's verdict on the default route, held only while the operator keeps that default. */
+  /** The host's verdict on the route the card started from, held while that route stays selected. */
   function defaultRouteIssue(): string | null {
-    if (modelFixed || choice !== null) return null
-    return request.defaultChoiceIssue ?? catalogIssue
+    if (modelFixed) return null
+    const verdict = request.defaultChoiceIssue ?? catalogIssue
+    if (verdict === null) return null
+    const held = request.defaultChoice ?? { kind: 'inherit' }
+    if (!sameRoute(effectiveChoice, held)) return null
+    return verdict
   }
 
   const modelIssue = defaultRouteIssue()
@@ -1320,22 +1353,23 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           }}
         />
         <div className={DIVIDER_CLASS} />
-        {probe.kind !== 'ready' ? (
-          <div className={EMPTY_CLASS}>
-            {probe.kind === 'failed' ? probe.message : '正在探测该仓库…'}
-          </div>
-        ) : null}
         <Entry
           label="新建工作区"
           description={
-            create?.git === true ? '在该仓库新建 Git worktree' : '在该仓库新建 jj 工作区'
+            create === undefined
+              ? '先探测该仓库支持哪些基线'
+              : create.git
+                ? '在该仓库新建 Git worktree'
+                : '在该仓库新建 jj 工作区'
           }
           badge={createPick !== null ? CURRENT_BADGE : undefined}
-          busy={busy || create === undefined || create.blocked !== undefined}
+          busy={busy || probe.kind === 'loading' || create?.blocked !== undefined}
           onPick={() => {
+            if (target.path !== undefined) loadCreate(target.path)
             setDraftOpen(true)
           }}
         />
+        {probe.kind === 'failed' ? <div className={EMPTY_CLASS}>{probe.message}</div> : null}
         {create?.blocked === undefined ? null : <div className={EMPTY_CLASS}>{create.blocked}</div>}
         {draftOpen ? (
           <div className="dshx:flex dshx:flex-col">
@@ -1348,6 +1382,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
               />
             </div>
             <div className={GROUP_TITLE_CLASS}>基线</div>
+            {probe.kind === 'loading' ? <div className={EMPTY_CLASS}>正在探测该仓库…</div> : null}
             {baselines.map((baseline, index) => (
               <Entry
                 key={`b:${baseline.from ?? 'head'}`}
@@ -1409,12 +1444,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
             setWsPick('origin')
             setCreatePick(null)
             setDraftOpen(false)
-            if (request.createWorkspace === true && request.origin !== undefined) {
-              loadCreate(request.origin.path)
-              nav.push('workspace-form')
-            } else {
-              nav.reset()
-            }
+            if (request.createWorkspace === true) nav.push('workspace-form')
+            else nav.reset()
           }}
         />
         <div className={DIVIDER_CLASS} />
@@ -1439,12 +1470,8 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                     setWsPick(w.id)
                     setCreatePick(null)
                     setDraftOpen(false)
-                    if (request.createWorkspace === true) {
-                      loadCreate(w.path)
-                      nav.push('workspace-form')
-                    } else {
-                      nav.reset()
-                    }
+                    if (request.createWorkspace === true) nav.push('workspace-form')
+                    else nav.reset()
                   }
                 }}
               />

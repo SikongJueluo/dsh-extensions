@@ -39,7 +39,7 @@ import {
   resolveFlagTarget,
   resolveTargetById,
   snapshotOrigin,
-  snapshotRoster,
+  snapshotOthers,
   summaryById,
   targetForOrigin,
   type HandoffTarget,
@@ -722,7 +722,7 @@ async function resolveChoice(input: ResolveChoiceInput): Promise<AskOutcome> {
     }
   }
 
-  if (channel !== undefined && card !== undefined && channel.clientAttached()) {
+  if (channel !== undefined && card !== undefined) {
     const outcome = await channel.request(
       {
         sessionId: String(agent.id),
@@ -1168,18 +1168,24 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         createByPath.set(path, started)
         return started
       }
-      let rosterLoad: Promise<WorkspaceRoster> | undefined
-      /** Every registered workspace, fetched at most once: the card's picker and the workspace question share it. */
-      const loadWorkspaces = (): Promise<WorkspaceRoster> =>
-        (rosterLoad ??= snapshotRoster(ctx, cwd))
+      let othersLoad: Promise<readonly WorkspaceSummary[]> | undefined
+      /** Every other registered workspace, fetched at most once: the card's picker and the workspace question share it. */
+      const loadWorkspaces = async (): Promise<WorkspaceRoster> => ({
+        origin,
+        others: await (othersLoad ??= snapshotOthers(ctx, origin.id)),
+      })
       let sessionsLoad: Promise<DeliveryRoster | undefined> | undefined
       /** The delivery roster, fetched at most once: the card's roster and the submit-time check share it. */
       const loadSessions = (): Promise<DeliveryRoster | undefined> =>
         (sessionsLoad ??= snapshotDeliverySessions(ctx, key))
       let modelsLoad: Promise<CatalogSnapshot | undefined> | undefined
+      let modelsKnown: CatalogSnapshot | undefined
       /** The model catalog, fetched at most once: the card's model option and the submit check share it. */
       const loadModels = (): Promise<CatalogSnapshot | undefined> =>
-        (modelsLoad ??= loadModelCatalog(ctx))
+        (modelsLoad ??= loadModelCatalog(ctx).then((snapshot) => {
+          modelsKnown = snapshot
+          return snapshot
+        }))
 
       const roster = browserCard ? undefined : await loadWorkspaces()
       const originCreate =
@@ -1585,7 +1591,7 @@ export function handoffCommandDefinition(rt: HandoffRuntime): CommandDefinition 
         target = flagTarget ?? targetForOrigin(origin)
       }
 
-      const knownCatalog = catalog ?? (modelsLoad === undefined ? undefined : await modelsLoad)
+      const knownCatalog = catalog ?? modelsKnown
       if (flagChoice === undefined && knownCatalog !== undefined) {
         const stale = modelChoiceIssue(knownCatalog, choice)
         if (stale !== undefined) {
