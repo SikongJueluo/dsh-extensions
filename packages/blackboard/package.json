@@ -48,6 +48,6 @@
     "@deepseek-ai/dsh-subagent": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
-    "vitest": "^3.2.4"
+    "vitest": "catalog:"
   }
 }

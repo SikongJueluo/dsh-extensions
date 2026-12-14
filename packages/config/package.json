@@ -35,7 +35,7 @@
     "@deepseek-ai/dsh-home-paths": "catalog:",
     "@deepseek-ai/dsh-host-webserver": "catalog:",
     "@types/node": "catalog:",
-    "vitest": "^3.2.4",
+    "vitest": "catalog:",
     "yaml": "^2.4.2"
   }
 }

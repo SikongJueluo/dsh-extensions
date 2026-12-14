@@ -94,7 +94,7 @@
     "react-dom": "catalog:",
     "tailwindcss": "catalog:",
     "vite": "catalog:",
-    "vitest": "^3.2.4",
+    "vitest": "catalog:",
     "@deepseek-ai/dsh-client-connection": "catalog:"
   }
 }

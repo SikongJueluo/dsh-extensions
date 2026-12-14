@@ -42,6 +42,6 @@
     "@deepseek-ai/dsh-agent": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
-    "vitest": "^3.2.4"
+    "vitest": "catalog:"
   }
 }

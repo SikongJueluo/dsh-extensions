@@ -46,6 +46,6 @@
     "@deepseek-ai/dsh-user-approval": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "dsh-auto-permit": "workspace:*",
-    "vitest": "^3.2.4"
+    "vitest": "catalog:"
   }
 }

@@ -45,6 +45,6 @@
     "@deepseek-ai/dsh-sandbox": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "dsh-bwrap-compositor": "workspace:*",
-    "vitest": "^3.2.4"
+    "vitest": "catalog:"
   }
 }
