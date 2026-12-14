@@ -67,6 +67,27 @@ async function bootHeadless({ home, workspace, patch }) {
   return { ...exit, stdout, stderr, timedOut }
 }
 
+/** Dump the same overlay's config so the guard sees the plugin set the boot will load. */
+async function dumpConfig({ home, patch }) {
+  const child = spawn('dsh', ['--profile', 'headless', '--patch', patch, '--dump-config'], {
+    env: { ...process.env, DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let stdout = ''
+  let stderr = ''
+  child.stdout.on('data', (chunk) => {
+    stdout = appendTail(stdout, chunk)
+  })
+  child.stderr.on('data', (chunk) => {
+    stderr = appendTail(stderr, chunk)
+  })
+  const code = await new Promise((resolve) => {
+    child.on('close', (exit) => resolve(exit))
+    child.on('error', () => resolve(1))
+  })
+  return { code, stdout, stderr }
+}
+
 /** Kill the whole detached process group; false when the boot already exited. */
 function killTree(child) {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return false
@@ -270,6 +291,12 @@ async function main() {
     await preflight()
     await writeCrewPolicy(home)
     const patch = await writePatch(base, home)
+    const config = await dumpConfig({ home, patch })
+    assert(
+      'the overlay mounts the native retry plugin',
+      config.code === 0 && config.stdout.includes('dsh-llm-retry'),
+      `a failover without it would not exercise retry precedence\n  ${tail(config.stdout, 20)}\n  ${tail(config.stderr, 20)}`,
+    )
     const run = await bootHeadless({ home, workspace, patch })
     const logFiles = await walkFiles(join(home, 'sessions'), '.jsonl')
     const logs = []

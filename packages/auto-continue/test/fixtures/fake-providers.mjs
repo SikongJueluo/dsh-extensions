@@ -1,8 +1,8 @@
 /**
  * Fake `fake-root`/`fake-a`/`fake-b` LLM providers for the failover e2e harness.
- * Failures are yielded as terminal `finish` chunks rather than thrown `LlmError`s
- * so the repository's second dsh-llm copy cannot change their classification.
- *
+ * Failures are terminal `finish` chunks so a second dsh-llm copy cannot reclassify them.
+ * `fake-a` also advertises an always retry policy, so the native retry plugin would
+ * claim its failure unless the failover listener prepends.
  * @module auto-continue/fixtures/fake-providers
  */
 
@@ -15,6 +15,13 @@ const AUXILIARY_TEXT = 'fake e2e session'
 const DELEGATION_PROMPT = 'Run the fake end-to-end delegation task.'
 
 const TOOL_CALL_ID = 'call-fake-root-subagent-1'
+
+const FAKE_A_RETRY_POLICY = Object.freeze({
+  mode: 'always',
+  initialDelayMs: 100,
+  maxDelayMs: 200,
+  jitterRatio: 0,
+})
 
 /** One complete text response as raw stream chunks. */
 function* textChunks(text, index = 0) {
@@ -61,8 +68,8 @@ class FakeAdapter {
     return { id: provider, name: `Fake ${provider}` }
   }
 
-  providerRetryPolicy() {
-    return undefined
+  providerRetryPolicy(provider) {
+    return provider === 'fake-a' ? FAKE_A_RETRY_POLICY : undefined
   }
 
   imageRequestPricing() {
