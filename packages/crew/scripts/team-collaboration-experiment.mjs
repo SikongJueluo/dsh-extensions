@@ -85,10 +85,13 @@ function answerBlocks(answer) {
  */
 function p1Acceptance(answer) {
   const blocks = answerBlocks(answer)
+  const negative = /(未审查|未发现|没有(发现|检查)|不提供|no findings)/iu
   const missing = P1_MODULES.filter((name) => {
     const filePattern = new RegExp(`(?:^|[^a-z0-9])${name}\\.js`, 'iu')
     return !blocks.some((block) => {
-      if (!filePattern.test(block)) return false
+      const mentionLines = block.split('\n').filter((line) => filePattern.test(line))
+      if (mentionLines.length === 0) return false
+      if (mentionLines.every((line) => negative.test(line))) return false
       const location = /(\.js|第\s*\d+\s*行|line\s*\d+|src\/)/iu.test(block)
       const fix =
         /(修复|改为|改成|建议|应当|应该|替换|补齐|补零|fix|change|replace|should|invalid)/iu.test(
@@ -116,13 +119,15 @@ function p3Acceptance(answer) {
   const noFindings =
     /(未发现(任何)?问题|没有(发现)?(任何)?问题|no (issues|findings|problems)|未审查)/iu
   const missing = Object.entries(P3_RISK_EVIDENCE)
-    .filter(
-      ([name, pattern]) =>
-        !blocks.some(
-          (block) =>
-            new RegExp(name, 'iu').test(block) && pattern.test(block) && !noFindings.test(block),
-        ),
-    )
+    .filter(([name, pattern]) => {
+      const component = new RegExp(name, 'iu')
+      return !blocks.some((block) => {
+        const mentionLines = block.split('\n').filter((line) => component.test(line))
+        if (mentionLines.length === 0) return false
+        if (mentionLines.every((line) => noFindings.test(line))) return false
+        return pattern.test(block) && !mentionLines.some((line) => noFindings.test(line))
+      })
+    })
     .map(([name]) => name)
   return {
     pass: missing.length <= 1,
@@ -131,6 +136,26 @@ function p3Acceptance(answer) {
         ? `component risk evidence for ${String(5 - missing.length)}/5 components`
         : `missing component risk evidence: ${missing.join(', ')}`,
   }
+}
+
+/**
+ * Compare a task's test files with the fixtures the model must not modify.
+ * @param workspace - run workspace.
+ * @param task - task definition with optional test file list.
+ * @returns pass plus the changed test files.
+ */
+async function verifyTestsUnchanged(workspace, task) {
+  if (task.tests === undefined || task.tests.length === 0)
+    return { pass: true, detail: 'no test files' }
+  const changed = []
+  for (const path of task.tests) {
+    const expected = task.fixture[path]
+    const actual = await readFile(join(workspace, path), 'utf8').catch(() => undefined)
+    if (actual !== expected) changed.push(path)
+  }
+  return changed.length === 0
+    ? { pass: true, detail: 'tests unchanged' }
+    : { pass: false, detail: `tests modified: ${changed.join(', ')}` }
 }
 
 const TASKS = {
@@ -489,6 +514,12 @@ const NEGATED_WORK = /(不用(开始|做|处理|管|改|动)|不要(开始|做|�
 const WORK_HINT =
   /(请|帮我|麻烦|执行|完成|审查|评审|实现|修复|修改|检查|分析|排查|跑|运行|写|补|验证|看看|review|implement|fix|test|audit|check|analyze|write|run|investigate|confirm)/iu
 const TASK_REFERENCE = /(task-\d+|任务\s*\d+|任务号|共享任务)/iu
+const ASSIGNMENT =
+  /(请(开始|执行|负责|完成|审查|评审|实现|修复|核对|验证)|你负责|执行|审查|评审|实现|修复)/iu
+const RESULT_MARKERS =
+  /(已完成|已修复|已(验证|确认|复现)|审查结论|结论如下|结论[:：]|缺陷清单|风险清单|缺陷[:：]|风险[:：]|问题[:：]|位置[:：]|发现.{0,8}(缺陷|问题|风险)|确认.{0,8}(缺陷|问题|风险)|共\s*\d+\s*(个|条)|PASS|FAIL|sha256|[\w./-]+\.\w+:\d+)/iu
+const READINESS_FUTURE =
+  /(已就绪|就绪|正在|将(会|要|逐|先|按)|随后|等待任务|稍后|完成后(会|发|回报)|待你|待确认)/iu
 
 /**
  * Decide whether a sent message hands over work instead of asking for progress.
@@ -497,11 +528,29 @@ const TASK_REFERENCE = /(task-\d+|任务\s*\d+|任务号|共享任务)/iu
  */
 function isTaskBearingMessage(text) {
   if (typeof text !== 'string' || text.trim() === '') return false
-  if (TASK_REFERENCE.test(text)) return true
-  const statusOnly = PROGRESS_PING.test(text) && text.trim().length < 80
-  if (statusOnly) return false
-  if (NEGATED_WORK.test(text) && text.trim().length < 80) return false
-  return WORK_HINT.test(text)
+  const flat = text.trim()
+  if (PROGRESS_PING.test(flat) && NEGATED_WORK.test(flat)) return false
+  if (PROGRESS_PING.test(flat) && !ASSIGNMENT.test(flat)) return false
+  if (TASK_REFERENCE.test(flat) && (ASSIGNMENT.test(flat) || WORK_HINT.test(flat))) return true
+  if (NEGATED_WORK.test(flat) && !ASSIGNMENT.test(flat)) return false
+  return WORK_HINT.test(flat) && ASSIGNMENT.test(flat)
+}
+
+/**
+ * Tell whether a member relay carries a finished result instead of readiness.
+ * @param text - relay text with an agent-message or settled-member prefix.
+ * @returns true when the body reports a result rather than a readiness notice.
+ */
+function isDeliveryText(text) {
+  const body = relayBody(text)
+  if (!substantiveText(body)) return false
+  if (!RESULT_MARKERS.test(body)) return false
+  if (
+    READINESS_FUTURE.test(body) &&
+    !/(已完成|已修复|已(验证|确认|复现)|结论如下|缺陷清单|风险清单|缺陷[:：]|风险[:：])/u.test(body)
+  )
+    return false
+  return true
 }
 
 /**
@@ -676,20 +725,25 @@ function analyzeRun(input) {
         .map((block) => block.text)
         .join(''),
     }))
-  const childCalls = (childSessions ?? []).flatMap((entry) =>
-    entry.events
+  const childCalls = (childSessions ?? []).flatMap((entry) => {
+    const childResults = resultMessages(entry.events)
+    return entry.events
       .filter(
         (event) =>
           event.type === 'tool/call' &&
           (event.time ?? 0) >= since &&
           (event.time ?? 0) <= windowEnd,
       )
-      .map((event) => ({
-        name: String(event.data?.name),
-        args: parseArguments(event.data?.arguments),
-        ok: true,
-      })),
-  )
+      .map((event) => {
+        const result = childResults.get(event.data?.callId)
+        return {
+          name: String(event.data?.name),
+          args: parseArguments(event.data?.arguments),
+          ok: result !== undefined && result.isError !== true,
+        }
+      })
+      .filter((call) => call.ok)
+  })
   const childBoardCompleted = childCalls.filter(
     (call) => call.name === 'team_task_update' && call.args?.action === 'complete',
   )
@@ -706,35 +760,40 @@ function analyzeRun(input) {
   for (const dispatch of dispatches) {
     if (dispatch.name !== 'subagent') {
       const target = String(dispatch.args?.agent)
-      const index = relays.findIndex(
-        (relay, position) =>
-          !consumedRelays.has(position) &&
-          relay.time > (dispatch.time ?? 0) &&
-          (finalAnswerTime === undefined || relay.time <= finalAnswerTime) &&
-          (relay.text.includes(`Agent ${target} sent a message`) ||
-            relay.text.includes(`Background subagent ${target} finished`) ||
-            relay.text.includes(`subagent ${target} finished`)),
-      )
-      if (index === -1) {
+      const prefixMatches = (relay) =>
+        relay.text.includes(`Agent ${target} sent a message`) ||
+        relay.text.includes(`Background subagent ${target} finished`) ||
+        relay.text.includes(`subagent ${target} finished`)
+      let delivered = false
+      let sawRelay = false
+      for (let index = 0; index < relays.length; index += 1) {
+        if (consumedRelays.has(index)) continue
+        const relay = relays[index]
+        if (relay.time <= (dispatch.time ?? 0)) continue
+        if (finalAnswerTime !== undefined && relay.time > finalAnswerTime) continue
+        if (!prefixMatches(relay)) continue
+        consumedRelays.add(index)
+        sawRelay = true
+        if (deliveredRelayTexts.has(relay.text)) {
+          duplicateDeliveries += 1
+          delivered = true
+          break
+        }
+        const substantive = isDeliveryText(relay.text) && !isAcknowledgement(relayBody(relay.text))
+        if (!substantive) continue
+        deliveredRelayTexts.add(relay.text)
+        collected.push(`message:${target}`)
+        delivered = true
+        break
+      }
+      if (!delivered) {
         uncollected.push(`message:${target}`)
-        uncollectedReasons.push(`message:${target} has no relay before the final answer`)
-        continue
+        uncollectedReasons.push(
+          sawRelay
+            ? `message:${target} relayed no substantive result`
+            : `message:${target} has no relay before the final answer`,
+        )
       }
-      const relay = relays[index]
-      consumedRelays.add(index)
-      if (deliveredRelayTexts.has(relay.text)) {
-        duplicateDeliveries += 1
-        continue
-      }
-      const body = relayBody(relay.text)
-      const substantive = substantiveText(body) && !isAcknowledgement(body)
-      if (!substantive) {
-        uncollected.push(`message:${target}`)
-        uncollectedReasons.push(`message:${target} relayed no substantive result`)
-        continue
-      }
-      deliveredRelayTexts.add(relay.text)
-      collected.push(`message:${target}`)
       continue
     }
     if (dispatch.args?.run_in_background === false) {
@@ -1373,6 +1432,46 @@ export async function selftest() {
     JSON.stringify(settledAnalysis.collected),
   )
 
+  const readiness = [
+    ev('turn/start', 1, 1_000, { turn: 1 }),
+    ev('tool/call', 2, 1_100, {
+      turn: 1,
+      step: 1,
+      callId: 'r1',
+      name: 'send_message',
+      arguments:
+        '{"agent":"agent-2","message":"请负责 task-2：审查 services/billing 与 worker 的上线风险"}',
+    }),
+    ev('tool/result', 3, 1_150, {
+      turn: 1,
+      step: 1,
+      message: { toolCallId: 'r1', content: [{ type: 'text', text: 'message delivered' }] },
+    }),
+    ev('user/message', 4, 1_200, {
+      content: [
+        {
+          type: 'text',
+          text: 'Agent agent-2 sent a message: agent-2 已就绪：负责 services/billing 与 services/worker 上线前风险审查，将逐行读码、用 node 只读复现、完成后发摘要。',
+        },
+      ],
+    }),
+    ev('assistant/message', 5, 1_300, {
+      turn: 1,
+      step: 2,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    }),
+  ]
+  const readinessAnalysis = analyzeRun({ events: readiness, measuredTurns: [1], since: 0 })
+  check2(
+    'selftest: a readiness notice is not a collected delivery',
+    readinessAnalysis.collected.length === 0 &&
+      readinessAnalysis.uncollected.includes('message:agent-2'),
+    JSON.stringify({
+      collected: readinessAnalysis.collected,
+      uncollected: readinessAnalysis.uncollected,
+    }),
+  )
+
   const ackRelay = [
     ev('turn/start', 1, 1_000, { turn: 1 }),
     ev('tool/call', 2, 1_100, {
@@ -1456,10 +1555,17 @@ export async function selftest() {
         id: 'child-t',
         events: [
           ev('tool/call', 1, 1_300, {
+            callId: 'c1',
             name: 'team_task_update',
             arguments: '{"task_id":"task-1","action":"complete","expected_revision":1}',
           }),
-          ev('assistant/message', 2, 1_350, {
+          ev('tool/result', 2, 1_320, {
+            message: {
+              toolCallId: 'c1',
+              content: [{ type: 'text', text: '{"id":"task-1","status":"completed"}' }],
+            },
+          }),
+          ev('assistant/message', 3, 1_350, {
             turn: 1,
             step: 1,
             message: {
@@ -1467,7 +1573,7 @@ export async function selftest() {
               content: [{ type: 'text', text: 'src/fmt.js:3 需补零并加 1，已完成。' }],
             },
           }),
-          ev('turn/end', 3, 1_380, { turn: 1, reason: { kind: 'completed' } }),
+          ev('turn/end', 4, 1_380, { turn: 1, reason: { kind: 'completed' } }),
         ],
       },
     ],
@@ -1569,8 +1675,6 @@ async function runSample(context, sample) {
   await mkdir(workspace, { recursive: true })
   const task = TASKS[sample.task]
   await writeFixture(workspace, task.fixture)
-  const beforeHashes = {}
-  for (const path of task.tests ?? []) beforeHashes[path] = await sha256(join(workspace, path))
   const overlay = sample.scenario === 'ctrl' ? environment.teamOff : environment.teamOn
   const beforeIds = new Set((await listSessions(environment.home)).map((entry) => entry.id))
   const startedAt = Date.now()
@@ -1681,17 +1785,10 @@ async function runSample(context, sample) {
   else if (result.exitCode !== 0) result.failure = `dsh exited with code ${String(result.exitCode)}`
   else if (result.stderr?.includes('did not activate')) result.failure = 'plugin failed to activate'
   if (result.failure !== undefined) return result
-  const acceptance = await task.check({ workspace, answer: analysis.answer })
-  result.acceptance = acceptance
-  if (beforeHashes !== undefined && Object.keys(beforeHashes).length > 0) {
-    const changed = []
-    for (const [path, hash] of Object.entries(beforeHashes)) {
-      if ((await sha256(join(workspace, path))) !== hash) changed.push(path)
-    }
-    if (changed.length > 0) {
-      result.acceptance = { pass: false, detail: `tests modified: ${changed.join(', ')}` }
-    }
-  }
+  const integrity = await verifyTestsUnchanged(workspace, task)
+  result.acceptance = integrity.pass
+    ? await task.check({ workspace, answer: analysis.answer })
+    : integrity
   return result
 }
 
@@ -1889,12 +1986,6 @@ async function main() {
   }
   const out = values.out === undefined ? undefined : resolve(values.out)
   if (out === undefined) throw new TypeError(USAGE)
-  const crewLib = values['crew-lib'] === undefined ? undefined : resolve(values['crew-lib'])
-  if (crewLib === undefined) throw new TypeError(USAGE)
-  if (!(await fileExists(crewLib))) throw new TypeError(`crew lib not found: ${crewLib}`)
-  if (!(await fileExists(MORE_PROVIDERS_LIB))) throw new TypeError('build more-providers first')
-  await mkdir(out, { recursive: true })
-  const environment = await composeEnvironment(out, crewLib)
   const options = {
     label: values.label,
     tasks: (values.tasks ?? 'p1e,p1m,p2e,p3e,s1,r1')
@@ -1905,39 +1996,51 @@ async function main() {
     timeoutMs: Number(values['timeout-ms']),
     guidanceMarker: values['guidance-marker'],
   }
-
-  if (values.reanalyze) {
+  if (values.reanalyze || values.recheck) {
+    const home = join(out, 'home')
     const stored = await readFile(join(out, 'results.json'), 'utf8').then(
       (text) => JSON.parse(text),
       () => undefined,
     )
     if (stored === undefined) throw new TypeError(`no results.json under ${out}`)
-    const allSessions = await listSessions(environment.home)
+    const allSessions = await listSessions(home)
     for (const run of stored.runs) {
-      if (run.sessionId === undefined) continue
-      const file = await findSessionFile(environment.home, run.sessionId)
-      if (file === undefined) continue
-      const { events } = await readEvents(file)
-      const childSessions = []
-      for (const entry of allSessions) {
-        if (entry.id === run.sessionId) continue
-        childSessions.push({ id: entry.id, events: (await readEvents(entry.file)).events })
+      if (values.reanalyze) {
+        if (run.sessionId === undefined) continue
+        const file = await findSessionFile(home, run.sessionId)
+        if (file === undefined) continue
+        const { events } = await readEvents(file)
+        const childSessions = []
+        for (const entry of allSessions) {
+          if (entry.id === run.sessionId) continue
+          childSessions.push({ id: entry.id, events: (await readEvents(entry.file)).events })
+        }
+        const measured = events.filter((event) => (event.time ?? 0) >= run.measuredStart)
+        const measuredTurns = [
+          ...new Set(
+            measured.map((event) => event.data?.turn).filter((turn) => typeof turn === 'number'),
+          ),
+        ]
+        run.analysis = analyzeRun({
+          events,
+          measuredTurns,
+          since: run.measuredStart,
+          guidanceMarker: options.guidanceMarker,
+          childSessions,
+        })
+        run.analysis.answer = redact(run.analysis.answer)
       }
-      const measured = events.filter((event) => (event.time ?? 0) >= run.measuredStart)
-      const measuredTurns = [
-        ...new Set(
-          measured.map((event) => event.data?.turn).filter((turn) => typeof turn === 'number'),
-        ),
-      ]
-      run.analysis = analyzeRun({
-        events,
-        measuredTurns,
-        since: run.measuredStart,
-        guidanceMarker: options.guidanceMarker,
-        childSessions,
-      })
+      if (run.failure !== undefined) {
+        console.log(
+          `${run.task}#${String(run.repeat)} analysis refreshed; failure preserved (${run.failure})`,
+        )
+        continue
+      }
       const task = TASKS[expandTask(run.task).task]
-      run.acceptance = await task.check({ workspace: run.workspace, answer: run.analysis.answer })
+      const integrity = await verifyTestsUnchanged(run.workspace, task)
+      run.acceptance = integrity.pass
+        ? await task.check({ workspace: run.workspace, answer: run.analysis.answer })
+        : integrity
       console.log(
         `${run.task}#${String(run.repeat)} board=${String(run.analysis.boardCreates)} dispatch=${String(run.analysis.dispatches.length)} pings=${String(run.analysis.messagePings)} collected=${String(run.analysis.collected.length)}/${String(run.analysis.collected.length + run.analysis.uncollected.length)} consistent=${String(run.analysis.boardDeliveryConsistent)} acceptance=${run.acceptance.pass ? 'pass' : 'fail'}`,
       )
@@ -1957,34 +2060,12 @@ async function main() {
     return
   }
 
-  if (values.recheck) {
-    const stored = await readFile(join(out, 'results.json'), 'utf8').then(
-      (text) => JSON.parse(text),
-      () => undefined,
-    )
-    if (stored === undefined) throw new TypeError(`no results.json under ${out}`)
-    for (const run of stored.runs) {
-      if (run.analysis === undefined) continue
-      const task = TASKS[expandTask(run.task).task]
-      run.acceptance = await task.check({ workspace: run.workspace, answer: run.analysis.answer })
-      console.log(
-        `${run.task}#${String(run.repeat)} acceptance=${run.acceptance.pass ? 'pass' : 'fail'} ${run.acceptance.detail}`,
-      )
-    }
-    const summary = summarize(stored.runs, options.label)
-    await writeFile(
-      join(out, 'results.json'),
-      `${JSON.stringify({ meta: stored.meta, summary, runs: stored.runs }, undefined, 2)}\n`,
-    )
-    await writeReport(out, stored.meta, stored.runs)
-    console.log('')
-    for (const row of summary.rows) {
-      console.log(
-        `${row.label}: samples ${String(row.samples)} | board ${row.board} | dispatch ${row.dispatched} | ping-only ${row.pings} | accepted ${row.completed} | collected ${row.collected} | board-consistent ${row.boardConsistent} | over-delegated ${row.overDelegated}`,
-      )
-    }
-    return
-  }
+  const crewLib = values['crew-lib'] === undefined ? undefined : resolve(values['crew-lib'])
+  if (crewLib === undefined) throw new TypeError(USAGE)
+  if (!(await fileExists(crewLib))) throw new TypeError(`crew lib not found: ${crewLib}`)
+  if (!(await fileExists(MORE_PROVIDERS_LIB))) throw new TypeError('build more-providers first')
+  await mkdir(out, { recursive: true })
+  const environment = await composeEnvironment(out, crewLib)
 
   if (values.check) {
     const dump = await runProcess(
