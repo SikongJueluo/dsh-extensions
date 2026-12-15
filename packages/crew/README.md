@@ -123,6 +123,18 @@ lead 在模型调用前会收到团队花名册。只列可继续接收任务的
 
 如果 lead 通过 `send_message` 请成员审查其所在的工作区（消息包含对应的 `<name>@` 或完整工作区路径），发送成功后会提示改派另一位成员。即使委派策略文件无效，花名册也可用。
 
+## 主动协作提示
+
+Team 开启且委派可用时，Crew 给根 agent 的系统提示加一段「Proactive delegation」：任务至少有
+两项可独立验收的并行工作，就在自己展开它们之前先用 `team_task_create` 登记分工，再实际把
+至少一项交给现有成员（`send_message`）或新起的 `subagent` / `create_agent`，自己同步推进
+其余部分；已经派发的工作登记到任务板复用，不重复派发。成员失败或中断时任务留在板上并写明
+原因，迟到的结果不重复计入；简单或严格串行的任务不必建单或委派。
+
+这段提示只在四个条件同时满足时出现：当前 agent 是所在子代理树的根、Team 对该树开启、
+`crew.yaml` 有效、委派工具已挂载。Team 关闭、子代理、委派提供方未注册或策略无效时保持原
+提示，不新增配置项。实测对照见 [Loop 2 契约](../../docs/plans/20261214-handoff-and-agent-collaboration/2-agent-team-proactive-collaboration.md)。
+
 ## Web 提示
 
 Host 在 `/dsh-crew/config-status` 暴露当前状态（只读 JSON：文件、错误、revision、
@@ -146,6 +158,21 @@ node packages/crew/smoke.mjs
 smoke 覆盖：YAML 校验矩阵、候选顺序降级（路由不可用 / 窗口用尽 / 全部不可用 /
 abort 不降级 / 配额去重与超时）、真实 `apply()` 的委派路径与生命周期、每步
 路由表、无效配置 fail closed、热加载恢复、准备期间改策略的 revision 拒绝。
+
+真模型对照实验会消耗模型额度，刻意不进 `check:smoke`，需手动运行：
+
+```sh
+node packages/crew/scripts/team-collaboration-experiment.mjs --selftest
+node packages/crew/scripts/team-collaboration-experiment.mjs \
+  --crew-lib packages/crew/lib/index.js \
+  --out /tmp/crew-team-exp --label variant --tasks p1e,p1m,p2e,s1,r1 --repeat 2
+```
+
+`--selftest` 用固定事件序列校验统计口径（建单、实际委派、首次委派时机、结果
+收齐、重复派发）。真跑在 `--out` 里建隔离的 `DSH_HOME`、工作区与 overlay，
+用真实 provider 启动 `dsh headless`，从会话 JSONL 还原每项的建单、派发与验收
+结果；`--check` 只组装 profile 并 dump 配置。需要 `~/.dsh/more-providers.yaml`
+与可用的 provider 密钥，默认模型写在脚本里的 `PROVIDER` / `MODEL`。
 
 ## 部署
 

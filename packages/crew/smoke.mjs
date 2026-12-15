@@ -14,6 +14,7 @@ import {
   routeName,
   selectRoute,
 } from './lib/index.js'
+import { selftest as experimentSelftest } from './scripts/team-collaboration-experiment.mjs'
 
 let failures = 0
 function check(label, condition) {
@@ -430,7 +431,7 @@ function makeApplyCtx({
   const createdSelections = []
   const listeners = new Map()
   const services = new Map()
-  let section
+  const sections = new Map()
   const provider = {
     name: 'spawn',
     capabilities: { agentOptions: true },
@@ -538,7 +539,7 @@ function makeApplyCtx({
     systemPrompt: {
       getSectionOrder: () => 0,
       section: (value) => {
-        section = value
+        sections.set(value.name, value)
         return () => {}
       },
     },
@@ -572,7 +573,7 @@ function makeApplyCtx({
       }
       return dispatch()
     },
-    section: () => section,
+    section: (sectionName = 'tool:crew') => sections.get(sectionName),
   }
 }
 
@@ -727,6 +728,29 @@ async function executeTool(tool, args) {
     table.includes('- execute:') && table.includes('- review:') && table.includes('用于审查'),
   )
   check('the route table asks for a route name', table.includes('require `route`'))
+
+  const guidance = app.section('crew:team-collaboration')
+  check('the team collaboration section is registered', guidance !== undefined)
+  check(
+    'a Team-enabled root lead gets the proactive delegation guidance',
+    guidance.text({ agent: app.roster.root }).includes('Proactive delegation'),
+  )
+  check(
+    'a descendant agent is not offered the guidance',
+    guidance.text({ agent: app.roster.reviewer }) === '',
+  )
+  app.roster.agentTeams.state.enabled = false
+  check(
+    'Team off withholds the guidance on the next request',
+    guidance.text({ agent: app.roster.root }) === '',
+  )
+  app.roster.agentTeams.state.enabled = true
+  app.roster.agentTeams.state.absent = true
+  check(
+    'a missing Team service withholds the guidance',
+    guidance.text({ agent: app.roster.root }) === '',
+  )
+  app.roster.agentTeams.state.absent = false
 }
 
 {
@@ -884,6 +908,10 @@ async function executeTool(tool, args) {
   check(
     'the route table explains the disabled state',
     app.section().text({}).includes('Delegation is disabled'),
+  )
+  check(
+    'an unusable policy withholds the team guidance',
+    app.section('crew:team-collaboration').text({ agent: app.roster.root }) === '',
   )
   let error
   try {
@@ -1203,6 +1231,10 @@ async function startRosterApp(options = {}) {
 }
 
 await rm(directory, { recursive: true, force: true })
+
+{
+  check('the experiment statistics hold on fixed event sequences', experimentSelftest() === 0)
+}
 
 console.log(
   failures === 0 ? '\ncrew smoke: all checks passed' : `\ncrew smoke: ${failures} failure(s)`,

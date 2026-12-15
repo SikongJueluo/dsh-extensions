@@ -3,11 +3,14 @@ import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { SubagentError } from '@deepseek-ai/dsh-subagent'
 import type {
   SubagentActivation,
   SubagentProvider,
   SubagentResult,
 } from '@deepseek-ai/dsh-subagent'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent-team'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { registerRosterListeners } from './roster-context.js'
@@ -345,6 +348,36 @@ export function renderRouteTable(state: ConfigState<CrewPolicy>): string {
   ].join('\n')
 }
 
+const PROACTIVE_TEAM_GUIDANCE = `Proactive delegation
+
+After the necessary scope check, when the task has at least two independent workstreams whose results can be verified separately, register the split on the shared task board before you start any of them yourself: create one task per workstream with \`team_task_create\`, each naming its acceptance point and the files it will touch. Then actually hand at least one workstream to another agent — \`send_message\` to a suitable existing member, or \`subagent\` / \`create_agent\` when no member fits — and begin your own share at the same time. Work already dispatched to a member or to a running branch is recorded on the board and reused, not dispatched a second time.
+
+The user follows that board, so it must match what is actually dispatched and delivered. Keep each task's status current, collect every dispatched result before the final answer, and verify each result against its acceptance point. When a member fails, stalls, or is interrupted, leave its task open with the reason, and do not count a late or duplicated delivery as new work. A single-step or strictly serial task needs neither a task record nor a delegation.`
+
+/**
+ * Render the proactive-collaboration guidance for a request that can both use Team and delegate.
+ * @param ctx - context carrying the subagent and Team services.
+ * @param agent - the agent whose prompt is being assembled.
+ * @param delegationAvailable - whether the delegation tools are mounted with a usable policy.
+ * @returns the guidance, or an empty string when this request keeps the plain prompt.
+ */
+function proactiveTeamGuidance(
+  ctx: Context,
+  agent: Agent | undefined,
+  delegationAvailable: boolean,
+): string {
+  if (!delegationAvailable || agent === undefined) return ''
+  const teams = ctx.get('agentTeams')
+  if (teams === undefined) return ''
+  try {
+    if (ctx.subagents.rootOf(agent).id !== agent.id) return ''
+    return teams.isEnabled(agent) ? PROACTIVE_TEAM_GUIDANCE : ''
+  } catch (error) {
+    if (error instanceof SubagentError && error.code === 'UNAUTHORIZED') return ''
+    throw error
+  }
+}
+
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const log = ctx.logger(PACKAGE_NAME)
   const store = registerConfig(ctx, {
@@ -574,5 +607,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
 
     interpolate: false,
     text: () => (mounted === undefined ? '' : renderRouteTable(store.state())),
+  })
+
+  ctx.systemPrompt.section({
+    name: 'crew:team-collaboration',
+    order: ctx.systemPrompt.getSectionOrder('TEAM_POLICY') + 1,
+    interpolate: false,
+    text: ({ agent }) =>
+      proactiveTeamGuidance(ctx, agent, mounted !== undefined && store.get() !== undefined),
   })
 }
