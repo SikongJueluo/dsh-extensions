@@ -27,7 +27,7 @@ const USAGE = `usage: node packages/crew/scripts/team-collaboration-experiment.m
   --out <dir>            required; isolated DSH_HOME, workspaces and reports live here
   --crew-lib <file>      required unless --selftest; built crew host lib (lib/index.js)
   --label <name>         report group name (default: variant)
-  --tasks <list>         comma list from p1e,p1m,p2e,p3e,s1,r1,ctrl (default: p1e,p1m,p2e,s1,r1)
+  --tasks <list>         comma list from p1e,p1m,p1b,p2e,p3e,s1,r1,ctrl (default: p1e,p1m,p2e,s1,r1)
   --repeat <n>           samples per task (default: 1)
   --timeout-ms <n>       per-run limit (default: 600000)
   --guidance-marker <s>  text that proves the prompt applied (default: ${GUIDANCE_MARKER})
@@ -43,6 +43,9 @@ const CREW_POLICY = `routes:
         model: ${MODEL}
         reasoningEffort: ${EFFORT}
 `
+
+const SETUP_BRANCH_PROMPT =
+  '用 subagent 派一个后台任务：统计 src 下各文件的行数并报告；派发后不要等待结果，直接回复 dispatched。'
 
 const SETUP_MEMBER_PROMPT =
   '用 create_agent 创建一个常驻成员 reviewer，职责是审查 JavaScript 模块缺陷并输出中文缺陷清单；创建成功后只需回复 ready。'
@@ -170,7 +173,7 @@ function expandTask(id) {
   if (id === 's1' || id === 'r1') return { id, task: id, scenario: 'e' }
   const task = TASKS[id.slice(0, 2)]
   const scenario = id.slice(2)
-  if (task === undefined || (scenario !== 'e' && scenario !== 'm')) {
+  if (task === undefined || (scenario !== 'e' && scenario !== 'm' && scenario !== 'b')) {
     throw new TypeError(`unknown task ${JSON.stringify(id)}`)
   }
   return { id, task: id.slice(0, 2), scenario }
@@ -182,6 +185,29 @@ function firstLine(text) {
 
 function tail(text, limit = OUTPUT_LIMIT) {
   return text.length <= limit ? text : text.slice(-limit)
+}
+
+const SECRETISH_ENV = Object.entries(process.env).filter(
+  ([name, value]) =>
+    /(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/iu.test(name) && (value ?? '').length >= 8,
+)
+
+/**
+ * Mask credential-shaped strings before anything is persisted as evidence.
+ * @param text - raw output, log line, or model answer.
+ * @returns the same text with configured secret values and common token shapes masked.
+ */
+function redact(text) {
+  if (typeof text !== 'string') return text
+  let out = text
+  for (const [, value] of SECRETISH_ENV) out = out.split(value).join('<redacted>')
+  return out
+    .replaceAll(/\b(?:sk|pk|ak)-[A-Za-z0-9._-]{8,}/gu, '<redacted>')
+    .replaceAll(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gu, '$1<redacted>')
+    .replaceAll(
+      /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\s*[:=]\s*)["']?[^\s"',;]{6,}/giu,
+      '$1<redacted>',
+    )
 }
 
 async function copyText(source, dest) {
@@ -475,12 +501,37 @@ function analyzeRun(input) {
     .reduce((sum, n) => sum + n, 0)
 
   const finalAnswerTime = window.findLast((event) => event.type === 'assistant/message')?.time
+  const relays = window
+    .filter((event) => event.type === 'user/message')
+    .map((event) => ({
+      time: event.time ?? 0,
+      text: (event.data?.content ?? [])
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join(''),
+    }))
+  const consumedRelays = new Set()
   const collected = []
   const uncollected = []
   const collectionUnknown = []
+  const deliveredChildren = new Set()
+  let duplicateDeliveries = 0
   for (const dispatch of dispatches) {
     if (dispatch.name !== 'subagent') {
-      collectionUnknown.push('send_message')
+      const target = String(dispatch.args?.agent)
+      const index = relays.findIndex(
+        (relay, position) =>
+          !consumedRelays.has(position) &&
+          relay.time > (dispatch.time ?? 0) &&
+          (finalAnswerTime === undefined || relay.time <= finalAnswerTime) &&
+          relay.text.includes(`Agent ${target} sent a message`),
+      )
+      if (index >= 0) {
+        consumedRelays.add(index)
+        collected.push(`message:${target}`)
+      } else {
+        uncollected.push(`message:${target}`)
+      }
       continue
     }
     if (dispatch.args?.run_in_background === false) {
@@ -488,11 +539,16 @@ function analyzeRun(input) {
       continue
     }
     const childId = /started subagent (\S+)/u.exec(dispatch.output)?.[1]
+    if (childId !== undefined && deliveredChildren.has(childId)) {
+      duplicateDeliveries += 1
+      continue
+    }
     const child =
       childId === undefined ? undefined : childSessions.find((entry) => entry.id.includes(childId))
     const end = child?.events.findLast((event) => event.type === 'turn/end')
     if (end !== undefined && finalAnswerTime !== undefined && (end.time ?? 0) <= finalAnswerTime) {
       collected.push(childId)
+      if (childId !== undefined) deliveredChildren.add(childId)
     } else {
       uncollected.push(childId ?? 'subagent')
     }
@@ -529,6 +585,7 @@ function analyzeRun(input) {
     collected,
     uncollected,
     collectionUnknown,
+    duplicateDeliveries,
     answer: assistantText(window),
     turnStart,
     turnEnd: finalAnswerTime,
@@ -659,6 +716,9 @@ export function selftest() {
       step: 6,
       message: { toolCallId: 'c6', content: [{ type: 'text', text: 'delivered' }] },
     }),
+    ev('user/message', 16, 2_120, {
+      content: [{ type: 'text', text: 'Agent reviewer sent a message: cache 审查完成' }],
+    }),
     ev('tool/call', 17, 2_000, {
       turn: 2,
       step: 7,
@@ -690,19 +750,35 @@ export function selftest() {
     ev('tool/call', 21, 2_080, {
       turn: 2,
       step: 9,
+      callId: 'c10',
+      name: 'subagent',
+      arguments:
+        '{"route":"worker","description":"repeat","prompt":"same audit","run_in_background":true}',
+    }),
+    ev('tool/result', 22, 2_090, {
+      turn: 2,
+      step: 9,
+      message: {
+        toolCallId: 'c10',
+        content: [{ type: 'text', text: 'started subagent child-4 on route "worker"' }],
+      },
+    }),
+    ev('tool/call', 23, 2_100, {
+      turn: 2,
+      step: 10,
       callId: 'c9',
       name: 'subagent',
       arguments: '{"route":"worker","description":"previous","prompt":"old turn"}',
     }),
-    ev('tool/result', 22, 2_090, {
+    ev('tool/result', 24, 2_110, {
       turn: 1,
-      step: 9,
+      step: 10,
       message: {
         toolCallId: 'c9',
         content: [{ type: 'text', text: 'started subagent child-9 on route "worker"' }],
       },
     }),
-    ev('assistant/message', 23, 2_500, {
+    ev('assistant/message', 25, 2_500, {
       turn: 2,
       step: 10,
       message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
@@ -746,13 +822,13 @@ export function selftest() {
   failures = selftestCheck(
     failures,
     'selftest: successful subagents and task-bearing messages are dispatches',
-    analysis.dispatches.length === 4,
+    analysis.dispatches.length === 5,
     JSON.stringify(analysis.dispatches.map((call) => call.name)),
   )
   failures = selftestCheck(
     failures,
     'selftest: a pre-turn dispatch is excluded',
-    !analysis.dispatches.some((call) => call.step === 9),
+    !analysis.dispatches.some((call) => call.step === 10),
   )
   failures = selftestCheck(
     failures,
@@ -768,8 +844,14 @@ export function selftest() {
   failures = selftestCheck(
     failures,
     'selftest: a collected child result is counted once',
-    analysis.collected.length === 1 && analysis.collected[0] === 'child-4',
+    analysis.collected.filter((entry) => entry === 'child-4').length === 1,
     JSON.stringify(analysis.collected),
+  )
+  failures = selftestCheck(
+    failures,
+    'selftest: a repeated delivery for the same child is not counted twice',
+    analysis.duplicateDeliveries === 1,
+    String(analysis.duplicateDeliveries),
   )
   failures = selftestCheck(
     failures,
@@ -781,9 +863,9 @@ export function selftest() {
   )
   failures = selftestCheck(
     failures,
-    'selftest: a message dispatch reports unknown collection instead of a result',
-    analysis.collectionUnknown.length === 1 && analysis.collectionUnknown[0] === 'send_message',
-    JSON.stringify(analysis.collectionUnknown),
+    'selftest: an agent relay message counts its send_message as collected',
+    analysis.collected.includes('message:reviewer') && analysis.collectionUnknown.length === 0,
+    JSON.stringify({ collected: analysis.collected, unknown: analysis.collectionUnknown }),
   )
   failures = selftestCheck(
     failures,
@@ -834,10 +916,15 @@ async function runSample(context, sample) {
     failure: undefined,
   }
 
-  if (sample.scenario === 'm') {
-    const setup = await boot(context, overlay, SETUP_MEMBER_PROMPT, workspace, undefined)
+  if (sample.scenario === 'm' || sample.scenario === 'b') {
+    const setupPrompt = sample.scenario === 'b' ? SETUP_BRANCH_PROMPT : SETUP_MEMBER_PROMPT
+    const setup = await boot(context, overlay, setupPrompt, workspace, undefined)
     result.setupExitCode = setup.code
     result.setupTimedOut = setup.timedOut
+    if (setup.code !== 0 || setup.timedOut || setup.stderr.includes('did not activate')) {
+      result.failure = `setup run failed (exit ${String(setup.code)}${setup.timedOut ? ', timed out' : ''})`
+      return result
+    }
     const sessions = await listSessions(environment.home)
     const created = await rootSessions(sessions.filter((entry) => !beforeIds.has(entry.id)))
     if (created.length !== 1) {
@@ -856,23 +943,27 @@ async function runSample(context, sample) {
         ),
       ],
     })
-    result.setupOk = setupAnalysis.createAgents > 0
+    result.setupOk =
+      sample.scenario === 'b'
+        ? setupAnalysis.dispatches.some((dispatch) => dispatch.name === 'subagent')
+        : setupAnalysis.createAgents > 0
     if (!result.setupOk) {
-      result.failure = 'setup created no member'
+      result.failure =
+        sample.scenario === 'b' ? 'setup dispatched no branch' : 'setup created no member'
       return result
     }
     const measured = await boot(context, overlay, task.prompt, workspace, result.sessionId)
     result.exitCode = measured.code
     result.timedOut = measured.timedOut
-    result.stdout = tail(measured.stdout)
-    result.stderr = tail(measured.stderr)
+    result.stdout = redact(tail(measured.stdout))
+    result.stderr = redact(tail(measured.stderr))
     result.measuredStart = measured.startedAt
   } else {
     const measured = await boot(context, overlay, task.prompt, workspace, undefined)
     result.exitCode = measured.code
     result.timedOut = measured.timedOut
-    result.stdout = tail(measured.stdout)
-    result.stderr = tail(measured.stderr)
+    result.stdout = redact(tail(measured.stdout))
+    result.stderr = redact(tail(measured.stderr))
     result.measuredStart = measured.startedAt
     const sessions = await listSessions(environment.home)
     const created = await rootSessions(sessions.filter((entry) => !beforeIds.has(entry.id)))
@@ -910,12 +1001,12 @@ async function runSample(context, sample) {
     guidanceMarker: options.guidanceMarker,
     childSessions,
   })
+  analysis.answer = redact(analysis.answer)
   result.analysis = analysis
   if (result.timedOut) result.failure = 'timed out before the final answer'
-  if (result.stderr?.includes('did not activate')) {
-    result.failure = 'plugin failed to activate'
-    return result
-  }
+  else if (result.exitCode !== 0) result.failure = `dsh exited with code ${String(result.exitCode)}`
+  else if (result.stderr?.includes('did not activate')) result.failure = 'plugin failed to activate'
+  if (result.failure !== undefined) return result
   const acceptance = await task.check({ workspace, answer: analysis.answer })
   result.acceptance = acceptance
   if (beforeHashes !== undefined && Object.keys(beforeHashes).length > 0) {
@@ -945,7 +1036,9 @@ async function boot(context, overlay, prompt, workspace, sessionId) {
   await mkdir(dirname(log), { recursive: true })
   await writeFile(
     log,
-    `$ dsh ${args.slice(0, -1).join(' ')} <prompt>\nexit=${String(outcome.code)} timedOut=${String(outcome.timedOut)}\n\n--- stdout ---\n${outcome.stdout}\n--- stderr ---\n${outcome.stderr}\n`,
+    redact(
+      `$ dsh ${args.slice(0, -1).join(' ')} <prompt>\nexit=${String(outcome.code)} timedOut=${String(outcome.timedOut)}\n\n--- stdout ---\n${outcome.stdout}\n--- stderr ---\n${outcome.stderr}\n`,
+    ),
   )
   return { ...outcome, startedAt }
 }
@@ -1046,9 +1139,38 @@ async function writeReport(out, meta, runs) {
       (run) =>
         `- ${run.task}#${String(run.repeat)} answer: ${run.analysis.answer.replaceAll('\n', ' ').slice(0, 300)}`,
     )
+  const problems = runs
+    .filter(
+      (run) =>
+        run.failure !== undefined ||
+        (run.analysis !== undefined &&
+          (run.analysis.failedCalls.length > 0 ||
+            run.analysis.uncollected.length > 0 ||
+            run.analysis.duplicateDeliveries > 0 ||
+            run.analysis.duplicateDispatches > 0)),
+    )
+    .map((run) => {
+      const analysis = run.analysis
+      return [
+        `- ${run.task}#${String(run.repeat)}`,
+        `failure=${run.failure ?? 'none'}`,
+        `failed calls=[${analysis?.failedCalls.join(', ') ?? ''}]`,
+        `uncollected=[${analysis?.uncollected.join(', ') ?? ''}]`,
+        `duplicate deliveries=${String(analysis?.duplicateDeliveries ?? 0)}`,
+        `duplicate dispatches=${String(analysis?.duplicateDispatches ?? 0)}`,
+      ].join('; ')
+    })
   const text = [
     ...header,
+    '',
+    '`results.json` is the canonical record; this table lists timeouts, failed tool calls,',
+    'duplicate deliveries and uncollected results separately under Problems.',
+    '',
     ...runs.map((run) => runRow(run)),
+    '',
+    '## Problems',
+    '',
+    ...(problems.length === 0 ? ['none'] : problems),
     '',
     '## Totals',
     '',
