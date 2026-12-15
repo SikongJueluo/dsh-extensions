@@ -178,10 +178,16 @@ describe('proactive team collaboration guidance', () => {
     expect(text).not.toContain(GUIDANCE)
   })
 
-  it('omits the guidance when no delegation tool is in the step', async () => {
+  it('omits the guidance when no usable delegation combination is in the step', async () => {
     const { prompt } = await fixture({ team: 'on' })
-    const text = await prompt(undefined, ['team_task_create', 'send_message'])
-    expect(text).not.toContain(GUIDANCE)
+    expect(await prompt(undefined, ['team_task_create', 'send_message'])).not.toContain(GUIDANCE)
+    expect(await prompt(undefined, ['team_task_create', 'create_agent'])).not.toContain(GUIDANCE)
+  })
+
+  it('keeps the guidance for the minimal create_agent plus send_message combination', async () => {
+    const { prompt } = await fixture({ team: 'on' })
+    const text = await prompt(undefined, ['team_task_create', 'create_agent', 'send_message'])
+    expect(text).toContain(GUIDANCE)
   })
 
   it('omits the guidance at the delegation depth limit', async () => {

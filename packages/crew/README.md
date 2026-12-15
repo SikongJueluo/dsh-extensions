@@ -171,9 +171,9 @@ node packages/crew/scripts/team-collaboration-experiment.mjs \
   --out /tmp/crew-team-exp --label variant --tasks p1e,p1m,p2e,s1,r1 --repeat 2
 ```
 
-`--selftest` 用固定事件序列校验统计口径：任务型派工与催进度之分、有效交付与仅回执/
+`--selftest` 用固定事件序列校验统计口径（34 项）：任务型/条件型派工与纯催进度之分、有效交付与仅回执/
 中断之分、旧提示快照失效、重复投递只计一次、任务板与实际交付是否一致，以及每个验收器的
-已知好坏样例；`--recheck` 只对已有 `results.json` 重跑验收器，不再调用模型。真跑在 `--out` 里建隔离的 `DSH_HOME`、工作区与 overlay，
+已知好坏样例；`--recheck` 只重跑验收器、`--reanalyze` 只从会话日志重算统计，都不再调用模型。真跑在 `--out` 里建隔离的 `DSH_HOME`、工作区与 overlay，
 用真实 provider 启动 `dsh headless`，从会话 JSONL 还原每项的建单、派发与验收
 结果；`--check` 只组装 profile 并 dump 配置。需要 `~/.dsh/more-providers.yaml`
 与可用的 provider 密钥，默认模型写在脚本里的 `PROVIDER` / `MODEL`。

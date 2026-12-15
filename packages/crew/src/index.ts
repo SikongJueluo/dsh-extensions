@@ -372,7 +372,9 @@ function proactiveTeamGuidance(
   if (!delegationAvailable || agent === undefined || toolSet === undefined) return ''
   const visible = toolSet.view(agent)
   if (!visible.has('team_task_create')) return ''
-  if (!visible.has('subagent') && !visible.has('create_agent')) return ''
+  const canDispatch =
+    visible.has('subagent') || (visible.has('create_agent') && visible.has('send_message'))
+  if (!canDispatch) return ''
   const depth = agent.session.header.delegationDepth ?? 0
   const maxDepth = ctx.subagents.resolveMaxDepth()
   if (maxDepth !== undefined && depth >= maxDepth) return ''
