@@ -2,13 +2,14 @@
 
 DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe 服务检索一次工作区记忆，把命中的 Markdown 片段作为一条**非 `user` 源**的合成消息注入本轮 step。一条 Cordis 插件行（`id: reme`）。
 
-记忆本体不在这个包里，而是在 ReMe 工作区（默认 `~/.reme`）的 Markdown 文件里：可以人工编辑、`grep`、`git diff`，插件只负责读和注入。
+记忆本体不在这个包里，而是在 ReMe 工作区（默认 `~/.reme`）的 Markdown 文件里：可以人工编辑、`grep`、`git diff`。插件负责两件事：把每轮对话投递给写回 job（`POST /ingest_turn`），以及在每条用户消息前按项目范围召回并注入（`POST /search_scoped`）。
 
 ## 依赖与默认值
 
 - 需要 ReMe 服务在 `endpoint` 上提供 `POST /search_scoped`（formem 插件提供，见 formem 仓）；本仓库的部署用 nix 包 + `systemd --user` 单元常驻 `127.0.0.1:2333`，工作区 `~/.reme`。
 - 服务必须确认本次查询已按会话目录限定范围（`metadata.scope` 回执）。只提供旧 `POST /search` 的服务会被当作「无法确认范围」：插件不注入任何记忆，也不会退回全工作区检索。
 - 检索不需要任何 LLM key；服务没起来时插件静默降级（见下）。
+- 跨机器部署时，服务端必须能看到会话所在目录的绝对路径并据此判断归属；看不到目录（或目录不在服务端）就属于「无法确认范围」，插件不会注入。
 - 换机器只改 `endpoint`：
 
 ```yaml
@@ -41,7 +42,7 @@ DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe �
 4. 命中按 `path:start_line-end_line` 去重、按预算截断（按码点切，不切断 emoji），拼成一块带出处的文本；放不下的命中跳过，后面的短命中仍可入选。
 5. 以 `source.kind = "reme-memory"`、`source.form = "recall"` 的合成消息追加到 decision 末尾。
 
-注入消息的 source 不是 `user`，所以它既不会被当成真实用户发言，将来接写回时也能按 `kind` 过滤掉，避免把注入内容 再记成记忆。
+注入消息的 source 不是 `user`，所以它既不会被当成真实用户发言，写回时也能按 `kind` 过滤掉，避免把注入内容再记成记忆（`ingest` 默认只投递根 agent 的真实 turn）。
 
 ## 降级
 

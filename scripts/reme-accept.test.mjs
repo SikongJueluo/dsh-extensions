@@ -2,18 +2,29 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
+import { zstdCompressSync } from 'node:zlib'
 import {
   buildRecallPrompt,
   buildWritePrompt,
   candidateRelativePath,
+  cleanupProbes,
   compositionTarget,
   hasPathSpan,
   parseArgs,
   parseEndpoint,
+  removeWorkspaceFile,
+  requireSearchHits,
   sanitizeText,
+  scanWorkspaceForMarkers,
   unitCompositionTarget,
+  workspaceFileExists,
+  workspacePath,
 } from './reme-accept.mjs'
 
 const SCRIPT = join(import.meta.dirname, 'reme-accept.mjs')
@@ -24,6 +35,112 @@ ExecStart=/nix/store/x-node/bin/node --expose-internals /nix/store/y-compose/dsh
 
 function runCli(args) {
   return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', timeout: 30_000 })
+}
+
+async function startSearchStub(responder) {
+  const requests = []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    request.on('end', () => {
+      requests.push({ url: request.url, body })
+      const payload = responder(requests.length, body)
+      response.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+      response.end(JSON.stringify(payload))
+    })
+  })
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolveListen)
+  })
+  const address = server.address()
+  if (address === null || typeof address === 'string') {
+    server.close()
+    throw new Error('test search stub failed to bind')
+  }
+  return {
+    endpoint: `http://127.0.0.1:${String(address.port)}`,
+    requests,
+    close: () =>
+      new Promise((resolveClose) => {
+        server.closeIdleConnections?.()
+        server.closeAllConnections?.()
+        server.close(() => {
+          resolveClose()
+        })
+      }),
+  }
+}
+
+function cleanupMarkers(tag) {
+  const label = `test-${tag}`
+  const tokenA = `TOKEN-A-${tag}`
+  const tokenB = `TOKEN-B-${tag}`
+  const stubToken = `STUB-${tag}`
+  return {
+    label,
+    tokenA,
+    tokenB,
+    stubToken,
+    stubPath: `digest/stub-${tag}.md`,
+    answerTokens: [tokenA, tokenB, stubToken],
+    artifactMarkers: [label, tokenA, tokenB, stubToken],
+  }
+}
+
+function cleanupState(workspace, endpoint, markers, expectedEvents = 0) {
+  return {
+    workspace,
+    endpoint,
+    expectedEvents,
+    config: { workspace, dailyDir: 'daily', metadataDir: 'metadata', timezone: 'UTC' },
+    markers,
+    candidatePaths: new Set(),
+  }
+}
+
+async function writeProbeArtifacts(workspace, markers, eventId, token) {
+  const receivedAt = new Date().toISOString()
+  const evidencePath = join(
+    workspace,
+    'metadata',
+    'formem',
+    'events',
+    `${eventId.replaceAll(':', '_')}.json`,
+  )
+  await mkdir(join(workspace, 'metadata', 'formem', 'events'), { recursive: true })
+  await writeFile(
+    evidencePath,
+    JSON.stringify({
+      schema_version: 1,
+      event_id: eventId,
+      received_at: receivedAt,
+      request: {
+        v: 1,
+        session_id: eventId.split(':')[0],
+        turn: 1,
+        cwd: '/tmp/probe-repo',
+        messages: [{ role: 'user', text: `${markers.label} ${token}` }],
+      },
+    }),
+  )
+  const candidateRel = candidateRelativePath({
+    eventId,
+    receivedAt,
+    dailyDir: 'daily',
+    timezone: 'UTC',
+  })
+  const candidatePath = join(workspace, candidateRel)
+  await mkdir(join(workspace, candidateRel.slice(0, candidateRel.lastIndexOf('/'))), {
+    recursive: true,
+  })
+  await writeFile(
+    candidatePath,
+    `---\nname: probe\nkind: episode\nworkspace: /tmp/probe-repo\n---\n\n${markers.label} ${token}\n`,
+  )
+  return { evidencePath, candidatePath, candidateRel }
 }
 
 describe('sanitizeText', () => {
@@ -174,6 +291,239 @@ describe('hasPathSpan', () => {
     assert.equal(hasPathSpan(`- ${path}:11-20\ntext`, 'daily/2026-12-14/episode-other.md'), false)
     assert.equal(hasPathSpan(`${path} has no span`, path), false)
     assert.equal(hasPathSpan('digest/a.b+c.md:1-2', 'digest/a.b+c.md'), true)
+  })
+})
+
+describe('workspace-scoped cleanup paths', () => {
+  it('removes a candidate under the service workspace, not the launch directory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'reme-accept-paths-'))
+    const launch = join(root, 'launch')
+    const workspace = join(root, 'workspace')
+    const relative = 'daily/2026-12-14/episode-dup.md'
+    await mkdir(join(launch, 'daily', '2026-12-14'), { recursive: true })
+    await mkdir(join(workspace, 'daily', '2026-12-14'), { recursive: true })
+    await writeFile(join(launch, relative), 'launch copy')
+    await writeFile(join(workspace, relative), 'workspace copy')
+    const previous = process.cwd()
+    try {
+      process.chdir(launch)
+      const state = { workspace }
+      assert.equal(workspacePath(state, relative), join(workspace, relative))
+      assert.equal(workspaceFileExists(state, relative), true)
+      assert.equal(await removeWorkspaceFile(state, relative), true)
+      assert.equal(workspaceFileExists(state, relative), false)
+      assert.equal(existsSync(join(launch, relative)), true)
+      assert.equal(await readFile(join(launch, relative), 'utf8'), 'launch copy')
+      assert.equal(await removeWorkspaceFile(state, relative), false)
+    } finally {
+      process.chdir(previous)
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('requireSearchHits', () => {
+  const hit = { path: 'daily/x.md', text: 'probe', start_line: 1, end_line: 2 }
+
+  it('accepts a complete search envelope', () => {
+    assert.deepEqual(
+      requireSearchHits({ success: true, metadata: { results: [hit] } }, 'cleanup'),
+      [hit],
+    )
+  })
+
+  it('rejects a success envelope without metadata.results', () => {
+    for (const response of [
+      { success: true },
+      { success: true, metadata: {} },
+      { success: true, metadata: { results: 'none' } },
+    ]) {
+      assert.throws(() => requireSearchHits(response, 'cleanup'), /metadata\.results/u)
+    }
+  })
+
+  it('rejects unrecognisable hits', () => {
+    assert.throws(
+      () => requireSearchHits({ success: true, metadata: { results: ['bad'] } }, 'cleanup'),
+      /hit 0/u,
+    )
+    assert.throws(
+      () => requireSearchHits({ success: true, metadata: { results: [{ text: 'x' }] } }, 'cleanup'),
+      /no path/u,
+    )
+    assert.throws(
+      () =>
+        requireSearchHits(
+          { success: true, metadata: { results: [{ path: 'daily/x.md' }] } },
+          'cleanup',
+        ),
+      /no text/u,
+    )
+  })
+
+  it('rejects a failed search envelope', () => {
+    assert.throws(
+      () => requireSearchHits({ success: false, metadata: { results: [] } }, 'cleanup'),
+      /did not report success/u,
+    )
+  })
+})
+
+describe('scanWorkspaceForMarkers', () => {
+  it('rejects a zstd snapshot it cannot decompress', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-scan-'))
+    try {
+      await writeFile(join(workspace, 'file_chunks.jsonl.zst'), 'not zstd')
+      await assert.rejects(
+        () => scanWorkspaceForMarkers(workspace, ['PROBE']),
+        /cannot decompress/u,
+      )
+    } finally {
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('finds markers inside a decompressed snapshot', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-scan-'))
+    const marker = 'REME-PROBE-SCAN'
+    try {
+      const file = join(workspace, 'file_chunks.jsonl.zst')
+      await writeFile(file, zstdCompressSync(Buffer.from(`{"text":"${marker}"}\n`)))
+      const found = await scanWorkspaceForMarkers(workspace, [marker])
+      assert.equal(found.length, 1)
+      assert.equal(found[0].path, 'file_chunks.jsonl.zst')
+      await rm(file)
+      assert.deepEqual(await scanWorkspaceForMarkers(workspace, [marker]), [])
+    } finally {
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('fails on unreadable files instead of skipping them', async (context) => {
+    if (process.getuid?.() === 0) {
+      context.skip('root can read mode 000 files')
+      return
+    }
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-scan-'))
+    const file = join(workspace, 'locked.md')
+    try {
+      await writeFile(file, 'PROBE-SECRET')
+      await chmod(file, 0o000)
+      await assert.rejects(() => scanWorkspaceForMarkers(workspace, ['PROBE']), /cannot read/u)
+    } finally {
+      await chmod(file, 0o644).catch(() => undefined)
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('cleanupProbes', () => {
+  it('deletes only the workspace candidate when launch and service directories share a name', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'reme-accept-cleanup-'))
+    const launch = join(root, 'launch')
+    const workspace = join(root, 'workspace')
+    const relative = 'daily/2026-12-14/episode-dup.md'
+    const markers = cleanupMarkers('paths')
+    await mkdir(join(launch, 'daily', '2026-12-14'), { recursive: true })
+    await mkdir(join(workspace, 'daily', '2026-12-14'), { recursive: true })
+    const content = `---\nkind: episode\n---\n\n${markers.label} ${markers.tokenA}\n`
+    await writeFile(join(launch, relative), content)
+    await writeFile(join(workspace, relative), content)
+    const stub = await startSearchStub(() => ({ success: true, metadata: { results: [] } }))
+    const previous = process.cwd()
+    try {
+      process.chdir(launch)
+      const state = cleanupState(workspace, stub.endpoint, markers)
+      state.candidatePaths.add(relative)
+      await cleanupProbes(state)
+      assert.equal(existsSync(join(workspace, relative)), false)
+      assert.equal(existsSync(join(launch, relative)), true)
+      assert.equal(await readFile(join(launch, relative), 'utf8'), content)
+      assert.equal(state.cleanup.removedCandidates, 1)
+    } finally {
+      process.chdir(previous)
+      await stub.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('removes late evidence that arrives after index verification starts', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-cleanup-'))
+    const markers = cleanupMarkers('late')
+    let lateWritten = false
+    const stub = await startSearchStub(() => {
+      if (lateWritten) return { success: true, metadata: { results: [] } }
+      return {
+        success: true,
+        metadata: {
+          results: [
+            {
+              path: 'daily/2026-12-14/episode-late.md',
+              text: markers.label,
+              start_line: 1,
+              end_line: 1,
+            },
+          ],
+        },
+      }
+    })
+    const early = await writeProbeArtifacts(workspace, markers, 'early-session:1', markers.tokenA)
+    const latePromise = new Promise((resolveLate, rejectLate) => {
+      setTimeout(() => {
+        writeProbeArtifacts(workspace, markers, 'late-session:1', markers.tokenB)
+          .then((late) => {
+            lateWritten = true
+            resolveLate(late)
+            return late
+          })
+          .catch(rejectLate)
+      }, 500)
+    })
+    try {
+      const state = cleanupState(workspace, stub.endpoint, markers, 1)
+      await cleanupProbes(state)
+      const late = await latePromise
+      assert.equal(state.cleanup.observed, 2)
+      assert.deepEqual(
+        new Set(state.cleanup.removedEventIds),
+        new Set(['early-session:1', 'late-session:1']),
+      )
+      assert.equal(existsSync(early.evidencePath), false)
+      assert.equal(existsSync(early.candidatePath), false)
+      assert.equal(existsSync(late.evidencePath), false)
+      assert.equal(existsSync(late.candidatePath), false)
+      assert.equal(state.cleanup.diskResiduals, 0)
+      assert.equal(state.cleanup.indexClean, true)
+    } finally {
+      await latePromise.catch(() => undefined)
+      await stub.close()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('fails cleanup when the index envelope omits metadata.results', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-cleanup-'))
+    const markers = cleanupMarkers('bad-index')
+    const stub = await startSearchStub(() => ({ success: true, metadata: {} }))
+    try {
+      const state = cleanupState(workspace, stub.endpoint, markers)
+      await assert.rejects(() => cleanupProbes(state), /metadata\.results/u)
+    } finally {
+      await stub.close()
+      await rm(workspace, { recursive: true, force: true })
+    }
+  })
+
+  it('fails cleanup when a zstd snapshot cannot be decompressed', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'reme-accept-cleanup-'))
+    const markers = cleanupMarkers('bad-zst')
+    try {
+      await writeFile(join(workspace, 'file_chunks.jsonl.zst'), 'not zstd')
+      const state = cleanupState(workspace, 'http://127.0.0.1:1', markers)
+      await assert.rejects(() => cleanupProbes(state), /cannot decompress/u)
+    } finally {
+      await rm(workspace, { recursive: true, force: true })
+    }
   })
 })
 

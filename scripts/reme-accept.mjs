@@ -33,8 +33,6 @@ const SERVICE_START_TIMEOUT_MS = 90_000
 const PIPELINE_TIMEOUT_MS = 90_000
 const CLEANUP_DEADLINE_MS = 45_000
 const CLEANUP_SETTLE_MS = 3_000
-const CLEANUP_INDEX_TIMEOUT_MS = 45_000
-const CLEANUP_DISK_TIMEOUT_MS = 10_000
 const OUTPUT_LIMIT = 16_000
 const USERINFO = /\/\/[^/@\s]*@/gu
 const ERROR_PATTERN = /ECONNREFUSED|fetch failed|recall failed|dsh-reme|Unhandled|ERR_CONNECTION/iu
@@ -147,6 +145,80 @@ export function hasPathSpan(text, path) {
   if (typeof text !== 'string' || typeof path !== 'string' || path === '') return false
   const escaped = path.replaceAll(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   return new RegExp(`${escaped}:\\d+-\\d+`, 'u').test(text)
+}
+
+export function workspacePath(state, relativePath) {
+  return join(state.workspace, relativePath)
+}
+
+export function workspaceFileExists(state, relativePath) {
+  return existsSync(workspacePath(state, relativePath))
+}
+
+export async function removeWorkspaceFile(state, relativePath) {
+  const absolute = workspacePath(state, relativePath)
+  if (!existsSync(absolute)) return false
+  await rm(absolute, { force: true })
+  return true
+}
+
+export function requireSearchHits(response, context) {
+  if (!isRecord(response) || response.success !== true) {
+    throw new AcceptanceError(`${context}: search did not report success`)
+  }
+  if (!isRecord(response.metadata) || !Array.isArray(response.metadata.results)) {
+    throw new AcceptanceError(`${context}: search response has no metadata.results array`)
+  }
+  return response.metadata.results.map((hit, index) => {
+    if (!isRecord(hit)) {
+      throw new AcceptanceError(`${context}: search hit ${String(index)} is not an object`)
+    }
+    if (typeof hit.path !== 'string' || hit.path === '') {
+      throw new AcceptanceError(`${context}: search hit ${String(index)} has no path`)
+    }
+    if (typeof hit.text !== 'string') {
+      throw new AcceptanceError(`${context}: search hit ${String(index)} has no text`)
+    }
+    return hit
+  })
+}
+
+export async function scanWorkspaceForMarkers(workspace, markers) {
+  const markerBytes = markers.map((marker) => Buffer.from(marker))
+  const residuals = []
+  for (const file of await walkFiles(workspace)) {
+    const raw = await readWorkspaceFile(workspace, file, 'cleanup disk scan')
+    if (raw === undefined) continue
+    let data = raw
+    if (file.endsWith('.zst')) {
+      try {
+        data = zstdDecompressSync(raw)
+      } catch (error) {
+        throw new AcceptanceError(
+          `cannot decompress ${sanitizeText(relative(workspace, file))}: ${sanitizeText(String(error))}`,
+        )
+      }
+    }
+    const hitIndex = markerBytes.findIndex((marker) => data.includes(marker))
+    if (hitIndex >= 0) {
+      residuals.push({
+        path: relative(workspace, file),
+        marker: markers[hitIndex],
+      })
+    }
+  }
+  return residuals
+}
+
+async function readWorkspaceFile(workspace, file, context) {
+  try {
+    return await readFile(file)
+  } catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw new AcceptanceError(
+      `${context}: cannot read ${sanitizeText(relative(workspace, file))}: ${sanitizeText(String(error))}`,
+    )
+  }
 }
 
 export function unitCompositionTarget(unitText, label = 'the dsh-web unit') {
@@ -750,12 +822,13 @@ async function assertReadOnlySnapshot(state, before, what) {
   }
   const marked = []
   for (const file of added) {
-    let text = ''
-    try {
-      text = await readFile(join(state.workspace, file), 'utf8')
-    } catch {
-      continue
-    }
+    const raw = await readWorkspaceFile(
+      state.workspace,
+      join(state.workspace, file),
+      'snapshot check',
+    )
+    if (raw === undefined) continue
+    const text = raw.toString('utf8')
     if (state.markers.artifactMarkers.some((marker) => text.includes(marker))) marked.push(file)
   }
   check(
@@ -769,9 +842,11 @@ async function evidenceRecords(state) {
   const records = []
   for (const file of await walkFiles(directory)) {
     if (!file.endsWith('.json')) continue
+    const raw = await readWorkspaceFile(state.workspace, file, 'evidence read')
+    if (raw === undefined) continue
     let record
     try {
-      record = JSON.parse(await readFile(file, 'utf8'))
+      record = JSON.parse(raw.toString('utf8'))
     } catch {
       continue
     }
@@ -853,6 +928,13 @@ async function recordCandidate(state, evidence, { name, token, repoRoot }) {
   check(evidence !== undefined, `write ${name} reached ReMe as evidence`)
   check(evidence.eventId !== '', `write ${name} evidence carries an event id`)
   check(evidence.receivedAt !== '', `write ${name} evidence carries a receipt time`)
+  const candidateRel = candidateRelativePath({
+    eventId: evidence.eventId,
+    receivedAt: evidence.receivedAt,
+    dailyDir: state.config.dailyDir,
+    timezone: state.config.timezone,
+  })
+  state.candidatePaths.add(candidateRel)
   check(
     evidence.text.includes(state.markers.label) && evidence.text.includes(token),
     `write ${name} evidence carries the label and token`,
@@ -861,18 +943,12 @@ async function recordCandidate(state, evidence, { name, token, repoRoot }) {
     await sameRealPath(evidence.cwd, repoRoot),
     `write ${name} evidence records the repo root as its cwd`,
   )
-  const candidateRel = candidateRelativePath({
-    eventId: evidence.eventId,
-    receivedAt: evidence.receivedAt,
-    dailyDir: state.config.dailyDir,
-    timezone: state.config.timezone,
-  })
-  const candidateAbs = join(state.workspace, candidateRel)
-  await waitFor(async () => existsSync(candidateAbs), {
+  const candidateAbs = workspacePath(state, candidateRel)
+  await waitFor(async () => workspaceFileExists(state, candidateRel), {
     what: `candidate ${candidateRel}`,
     timeoutMs: PIPELINE_TIMEOUT_MS,
   })
-  check(existsSync(candidateAbs), `candidate ${name} formed at ${candidateRel}`)
+  check(workspaceFileExists(state, candidateRel), `candidate ${name} formed at ${candidateRel}`)
   const text = await readFile(candidateAbs, 'utf8')
   check(
     text.includes(state.markers.label) && text.includes(token),
@@ -990,7 +1066,8 @@ async function runWriteTurns(state) {
     otherPath: candidateA,
   })
   state.candidateB = candidateB
-  state.candidatePaths = new Set([candidateA, candidateB])
+  state.candidatePaths.add(candidateA)
+  state.candidatePaths.add(candidateB)
   await assertUnscopedIndexSeesBoth(state)
 }
 
@@ -1038,7 +1115,8 @@ async function seedSyntheticTurns(state) {
     repoRoot: b.root,
     token: tokenB,
   })
-  state.candidatePaths = new Set([state.candidateA, state.candidateB])
+  state.candidatePaths.add(state.candidateA)
+  state.candidatePaths.add(state.candidateB)
   await assertUnscopedIndexSeesBoth(state)
 }
 
@@ -1597,16 +1675,13 @@ async function findEvidenceArtifacts(state) {
   const matches = []
   for (const file of await walkFiles(directory)) {
     if (!file.endsWith('.json')) continue
-    let raw
-    try {
-      raw = await readFile(file, 'utf8')
-    } catch {
-      continue
-    }
-    if (!state.markers.artifactMarkers.some((marker) => raw.includes(marker))) continue
+    const raw = await readWorkspaceFile(state.workspace, file, 'cleanup evidence')
+    if (raw === undefined) continue
+    const text = raw.toString('utf8')
+    if (!state.markers.artifactMarkers.some((marker) => text.includes(marker))) continue
     let record
     try {
-      record = JSON.parse(raw)
+      record = JSON.parse(text)
     } catch {
       record = undefined
     }
@@ -1620,181 +1695,168 @@ async function findCandidateArtifacts(state) {
   const matches = []
   for (const file of await walkFiles(directory)) {
     if (!file.endsWith('.md')) continue
-    let raw
-    try {
-      raw = await readFile(file, 'utf8')
-    } catch {
-      continue
-    }
-    if (!state.markers.artifactMarkers.some((marker) => raw.includes(marker))) continue
-    if (basename(file).startsWith('episode-') || raw.includes('kind: episode')) matches.push(file)
+    const raw = await readWorkspaceFile(state.workspace, file, 'cleanup candidate')
+    if (raw === undefined) continue
+    const text = raw.toString('utf8')
+    if (!state.markers.artifactMarkers.some((marker) => text.includes(marker))) continue
+    if (basename(file).startsWith('episode-') || text.includes('kind: episode')) matches.push(file)
   }
   return matches
 }
 
-async function waitForCleanIndex(state) {
+async function probeCleanupIndex(state) {
   const queries = [state.markers.label, state.markers.tokenA, state.markers.tokenB]
-  const deadline = Date.now() + CLEANUP_INDEX_TIMEOUT_MS
-  let dirtyPaths = []
-  while (Date.now() < deadline) {
-    dirtyPaths = []
-    for (const query of queries) {
-      const response = await post(
-        state.endpoint,
-        'search',
-        { query, limit: 20, min_score: 0 },
-        15_000,
-      )
-      if (response.success !== true) {
-        throw new AcceptanceError('global search failed during cleanup verification')
-      }
-      for (const hit of searchHits(response)) {
-        const path = typeof hit.path === 'string' ? hit.path : ''
-        const text = typeof hit.text === 'string' ? hit.text : ''
-        const marked = state.markers.artifactMarkers.some((marker) => text.includes(marker))
-        if (marked || state.candidatePaths.has(path)) dirtyPaths.push(path)
-      }
+  const dirty = new Set()
+  for (const query of queries) {
+    const response = await post(
+      state.endpoint,
+      'search',
+      { query, limit: 20, min_score: 0 },
+      15_000,
+    )
+    const hits = requireSearchHits(response, `cleanup search for ${query}`)
+    for (const hit of hits) {
+      const marked = state.markers.artifactMarkers.some((marker) => hit.text.includes(marker))
+      if (marked || state.candidatePaths.has(hit.path)) dirty.add(hit.path)
     }
-    if (dirtyPaths.length === 0) return true
-    await sleep(500)
   }
-  throw new AcceptanceError(
-    `the unscoped search index still returns probe hits after ${String(CLEANUP_INDEX_TIMEOUT_MS / 1000)}s: ${[...new Set(dirtyPaths)].join(', ')}`,
-  )
+  return [...dirty]
 }
 
 async function scanWorkspaceMarkers(state) {
-  const markerBytes = state.markers.artifactMarkers.map((marker) => Buffer.from(marker))
-  const residuals = []
-  for (const file of await walkFiles(state.workspace)) {
-    let raw
-    try {
-      raw = await readFile(file)
-    } catch {
-      continue
-    }
-    const buffers = [raw]
-    if (file.endsWith('.zst')) {
-      try {
-        buffers.push(zstdDecompressSync(raw))
-      } catch {
-        buffers.push(raw)
-      }
-    }
-    const hitIndex = markerBytes.findIndex((marker) =>
-      buffers.some((buffer) => buffer.includes(marker)),
-    )
-    if (hitIndex >= 0) {
-      residuals.push({
-        path: relative(state.workspace, file),
-        marker: state.markers.artifactMarkers[hitIndex],
-      })
-    }
-  }
-  return residuals
+  return scanWorkspaceForMarkers(state.workspace, state.markers.artifactMarkers)
 }
 
-async function waitForCleanDisk(state) {
-  const deadline = Date.now() + CLEANUP_DISK_TIMEOUT_MS
-  let residuals = await scanWorkspaceMarkers(state)
-  while (residuals.length > 0 && Date.now() < deadline) {
-    await sleep(500)
-    residuals = await scanWorkspaceMarkers(state)
-  }
-  return residuals
-}
-
-async function cleanupProbes(state) {
-  const removedEventIds = new Set()
-  const observedEvents = new Set()
-  const removedEvidence = new Set()
-  const removedCandidates = new Set()
-  let lastFoundAt = Date.now()
-  const deadline = Date.now() + CLEANUP_DEADLINE_MS
-  while (Date.now() < deadline) {
-    let found = 0
-    for (const match of await findEvidenceArtifacts(state)) {
-      found += 1
-      let eventId
-      let candidateAbs
-      if (match.record !== undefined) {
-        const value = match.record.event_id
-        const receivedAt = match.record.received_at
-        if (typeof value === 'string' && value !== '' && typeof receivedAt === 'string') {
-          eventId = value
-          try {
-            candidateAbs = join(
-              state.workspace,
-              candidateRelativePath({
-                eventId,
-                receivedAt,
-                dailyDir: state.config.dailyDir,
-                timezone: state.config.timezone,
-              }),
-            )
-          } catch {
-            candidateAbs = undefined
-          }
+async function sweepProbeArtifacts(state, tracker) {
+  let found = 0
+  for (const match of await findEvidenceArtifacts(state)) {
+    found += 1
+    tracker.removedEvidence.add(match.file)
+    let eventId
+    let candidateRel
+    if (match.record !== undefined) {
+      const value = match.record.event_id
+      const receivedAt = match.record.received_at
+      if (typeof value === 'string' && value !== '' && typeof receivedAt === 'string') {
+        eventId = value
+        try {
+          candidateRel = candidateRelativePath({
+            eventId,
+            receivedAt,
+            dailyDir: state.config.dailyDir,
+            timezone: state.config.timezone,
+          })
+          state.candidatePaths.add(candidateRel)
+        } catch {
+          candidateRel = undefined
         }
       }
-      removedEvidence.add(match.file)
-      if (eventId === undefined) observedEvents.add(match.file)
-      else {
-        removedEventIds.add(eventId)
-        observedEvents.add(eventId)
-      }
-      await rm(match.file, { force: true })
-      if (candidateAbs !== undefined) {
-        await rm(candidateAbs, { force: true })
-        removedCandidates.add(candidateAbs)
-      }
     }
-    for (const file of await findCandidateArtifacts(state)) {
+    if (eventId === undefined) tracker.observedEvents.add(match.file)
+    else {
+      tracker.removedEventIds.add(eventId)
+      tracker.observedEvents.add(eventId)
+    }
+    await rm(match.file, { force: true })
+    if (candidateRel !== undefined && (await removeWorkspaceFile(state, candidateRel))) {
       found += 1
-      await rm(file, { force: true })
-      removedCandidates.add(file)
+      tracker.removedCandidates.add(workspacePath(state, candidateRel))
     }
-    for (const candidate of state.candidatePaths) {
-      if (!existsSync(candidate)) continue
-      found += 1
-      await rm(candidate, { force: true })
-      removedCandidates.add(candidate)
+  }
+  for (const file of await findCandidateArtifacts(state)) {
+    found += 1
+    state.candidatePaths.add(relative(state.workspace, file))
+    tracker.removedCandidates.add(file)
+    await rm(file, { force: true })
+  }
+  for (const candidateRel of state.candidatePaths) {
+    if (!(await removeWorkspaceFile(state, candidateRel))) continue
+    found += 1
+    tracker.removedCandidates.add(workspacePath(state, candidateRel))
+  }
+  return found
+}
+
+export async function cleanupProbes(state) {
+  const tracker = {
+    removedEventIds: new Set(),
+    observedEvents: new Set(),
+    removedEvidence: new Set(),
+    removedCandidates: new Set(),
+  }
+  let lastActivityAt = Date.now()
+  let residuals = []
+  let dirtyPaths = []
+  let clean = false
+  const deadline = Date.now() + CLEANUP_DEADLINE_MS
+  while (Date.now() < deadline) {
+    const found = await sweepProbeArtifacts(state, tracker)
+    if (found > 0) {
+      lastActivityAt = Date.now()
+      await sleep(300)
+      continue
     }
-    if (found > 0) lastFoundAt = Date.now()
-    const observedEnough = observedEvents.size >= state.expectedEvents
-    if (observedEnough && found === 0 && Date.now() - lastFoundAt >= CLEANUP_SETTLE_MS) break
+    if (tracker.observedEvents.size < state.expectedEvents) {
+      await sleep(300)
+      continue
+    }
+    residuals = await scanWorkspaceMarkers(state)
+    if (residuals.length > 0) {
+      lastActivityAt = Date.now()
+      await sleep(500)
+      continue
+    }
+    dirtyPaths = await probeCleanupIndex(state)
+    if (dirtyPaths.length > 0) {
+      await sleep(500)
+      continue
+    }
+    if (Date.now() - lastActivityAt >= CLEANUP_SETTLE_MS) {
+      const late = await sweepProbeArtifacts(state, tracker)
+      if (late > 0) {
+        lastActivityAt = Date.now()
+        continue
+      }
+      clean = true
+      break
+    }
     await sleep(300)
+  }
+  if (!clean) {
+    const evidenceLeft = await findEvidenceArtifacts(state)
+    const candidatesLeft = await findCandidateArtifacts(state)
+    const remaining = [...state.candidatePaths].filter((candidate) =>
+      workspaceFileExists(state, candidate),
+    )
+    throw new AcceptanceError(
+      `cleanup did not converge within ${String(CLEANUP_DEADLINE_MS / 1000)}s (evidence=${String(evidenceLeft.length)}, candidates=${String(candidatesLeft.length + remaining.length)}, observed=${String(tracker.observedEvents.size)}/${String(state.expectedEvents)}, diskResiduals=${String(residuals.length)}, indexDirty=${String(dirtyPaths.length)})`,
+    )
   }
   const evidenceLeft = await findEvidenceArtifacts(state)
   const candidatesLeft = await findCandidateArtifacts(state)
   check(evidenceLeft.length === 0, 'cleanup removed every probe evidence file')
   check(candidatesLeft.length === 0, 'cleanup removed every probe candidate file')
   check(
-    observedEvents.size >= state.expectedEvents,
-    `cleanup observed every expected probe delivery (${String(observedEvents.size)}/${String(state.expectedEvents)})`,
+    tracker.observedEvents.size >= state.expectedEvents,
+    `cleanup observed every expected probe delivery (${String(tracker.observedEvents.size)}/${String(state.expectedEvents)})`,
   )
   check(
-    [...state.candidatePaths].every((candidate) => !existsSync(candidate)),
+    [...state.candidatePaths].every((candidate) => !workspaceFileExists(state, candidate)),
     'every probe candidate is gone from disk',
   )
-  const indexClean = await waitForCleanIndex(state)
-  check(indexClean, 'the unscoped search index holds no probe token or candidate path')
-  const residuals = await waitForCleanDisk(state)
-  check(
-    residuals.length === 0,
-    `the workspace disk carries no probe marker${residuals.length === 0 ? '' : ` (found in: ${residuals.map((item) => item.path).join(', ')})`}`,
-  )
+  check(residuals.length === 0, 'the workspace disk carries no probe marker')
+  check(dirtyPaths.length === 0, 'the unscoped search index holds no probe token or candidate path')
   state.cleanup = {
-    observed: observedEvents.size,
+    observed: tracker.observedEvents.size,
     expected: state.expectedEvents,
-    removedEventIds: [...removedEventIds],
-    removedEvidence: removedEvidence.size,
-    removedCandidates: removedCandidates.size,
-    indexClean,
-    diskResiduals: residuals.length,
+    removedEventIds: [...tracker.removedEventIds],
+    removedEvidence: tracker.removedEvidence.size,
+    removedCandidates: tracker.removedCandidates.size,
+    indexClean: true,
+    diskResiduals: 0,
   }
   console.log(
-    `  ..  cleanup removed ${String(observedEvents.size)} evidence record(s) and ${String(removedCandidates.size)} candidate file(s)`,
+    `  ..  cleanup removed ${String(tracker.observedEvents.size)} evidence record(s) and ${String(tracker.removedCandidates.size)} candidate file(s)`,
   )
 }
 
