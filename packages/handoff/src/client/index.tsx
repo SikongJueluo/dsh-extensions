@@ -924,6 +924,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
         onClick={() => {
           const next = mode === 'new' ? 'session' : 'new'
           setMode(next)
+          setError(null)
           if (next === 'session') loadSessions()
         }}
         className={cn(
@@ -1332,6 +1333,14 @@ function Picker({ request, operations, onSettled }: PickerProps) {
     return path === undefined ? UNASKED : (creates[path] ?? UNASKED)
   }
 
+  /** Clear the create draft: its name and baseline belong to one target repository, so a different target starts from its own defaults. */
+  function resetCreateDraft(): void {
+    setCreatePick(null)
+    setDraftOpen(false)
+    setCreateName('')
+    setBaselineIndex(0)
+  }
+
   /** The target the workspace row currently names, as the chained form needs it. */
   function pickedTarget(): { id: string; path?: string; title: string } {
     const ws = effectiveWorkspace()
@@ -1470,8 +1479,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
           busy={busy}
           onPick={() => {
             setWsPick('origin')
-            setCreatePick(null)
-            setDraftOpen(false)
+            resetCreateDraft()
             if (request.createWorkspace === true) nav.push('workspace-form')
             else nav.reset()
           }}
@@ -1496,8 +1504,7 @@ function Picker({ request, operations, onSettled }: PickerProps) {
                 onPick={() => {
                   if (w.missing !== true) {
                     setWsPick(w.id)
-                    setCreatePick(null)
-                    setDraftOpen(false)
+                    resetCreateDraft()
                     if (request.createWorkspace === true) nav.push('workspace-form')
                     else nav.reset()
                   }
@@ -1595,15 +1602,27 @@ function Picker({ request, operations, onSettled }: PickerProps) {
 function Overlay({ operations }: { operations: Operations }) {
   const [request, setRequest] = useState<ChoiceRequestWire | null>(null)
 
+  /** Close the card only when the settled answer belongs to the card on screen: a settled card's late answer must not close its successor. */
+  function settle(requestId: string): void {
+    setRequest((current) => (current?.id === requestId ? null : current))
+  }
+
   useEffect(() => {
     let alive = true
+    let issued = 0
+    let applied = 0
     function tick() {
+      const seq = ++issued
       operations
         .pending()
         .then((result) => {
-          if (!alive) return undefined
+          if (!alive || seq < applied) return undefined
+          applied = seq
           const list = 'requests' in result && result.requests !== undefined ? result.requests : []
-          setRequest(list.length > 0 ? (list[0] ?? null) : null)
+          setRequest((current) => {
+            const held = current === null ? undefined : list.find((row) => row.id === current.id)
+            return held ?? list[0] ?? null
+          })
           return undefined
         })
         .catch(() => {})
@@ -1623,7 +1642,7 @@ function Overlay({ operations }: { operations: Operations }) {
           key={request.id}
           request={request}
           operations={operations}
-          onSettled={() => setRequest(null)}
+          onSettled={() => settle(request.id)}
         />
       )}
     </Root>

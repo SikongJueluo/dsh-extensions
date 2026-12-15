@@ -3,7 +3,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createRoot } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as handoffPlugin from '../lib/index.js'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -385,6 +385,71 @@ async function click(node) {
   })
   await flush()
 }
+
+/** Mount the card for one hand-built request and transport. */
+async function mountPicker(request, ops) {
+  let root
+  await act(async () => {
+    root = createRoot(container)
+    root.render(React.createElement(T.Picker, { request, operations: ops, onSettled: () => {} }))
+    await Promise.resolve()
+  })
+  await flush()
+  return root
+}
+
+/** Mount the real overlay so its poll loop and the card share one lifecycle. */
+async function mountOverlay(ops) {
+  let root
+  await act(async () => {
+    root = createRoot(container)
+    root.render(React.createElement(T.Overlay, { operations: ops }))
+    await Promise.resolve()
+  })
+  return root
+}
+
+/** Advance the overlay's poll interval once and let its answer land. */
+async function poll() {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1500)
+  })
+  await flush()
+}
+
+/** Type into a controlled input the way the browser does. */
+async function typeInto(input, value) {
+  const setValue = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+  await act(async () => {
+    setValue.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await flush()
+}
+
+/** One card as the overlay receives it from the poll. */
+function card(id, task) {
+  return {
+    id,
+    task,
+    inherited: { provider: 'deepseek', model: 'chat' },
+    fallback: { provider: 'deepseek', model: 'chat' },
+    defaultChoice: { kind: 'inherit' },
+    origin: { id: 'origin', title: 'Origin repo', path: '/repo' },
+    review: { defaultRounds: 5 },
+  }
+}
+
+const MODEL_GROUPS = [
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    models: [
+      { id: 'chat', name: 'Chat' },
+      { id: 'reasoner', name: 'Reasoner' },
+    ],
+  },
+]
 
 /** Mount the real card for one published request. */
 async function mountCard(host, request, overrides) {
@@ -1044,5 +1109,276 @@ describe('a late answer never reaches the next card', () => {
     } finally {
       await cleanSmoke()
     }
+  })
+})
+
+describe('an answer only affects the card it belongs to', () => {
+  it('keeps the next card when the cancelled one answers late', async () => {
+    vi.useFakeTimers()
+    try {
+      const ack = deferred()
+      const picked = []
+      let pendingCards = [card('req-a', 'first task')]
+      const ops = {
+        pending: async () => ({ requests: pendingCards }),
+        choose: async (requestId, choice) => {
+          picked.push({ requestId, choice })
+          return { ok: true }
+        },
+        cancel: () => ack.promise,
+        workspaces: async () => ({ ok: true, workspaces: [] }),
+        createWorkspace: async () => ({ ok: true }),
+        sessions: async () => ({ ok: true, sessions: [] }),
+        models: async () => ({ ok: true, groups: MODEL_GROUPS, failures: [] }),
+      }
+      const root = await mountOverlay(ops)
+      await flush()
+      expect(container.textContent, 'the first card is on screen').toContain('first task')
+
+      await click(buttonWith('取消'))
+      pendingCards = [card('req-b', 'second task')]
+      await poll()
+      expect(container.textContent, 'the next card is on screen').toContain('second task')
+
+      await click(changeButton('模型'))
+      await flush()
+      await click(buttonWith('Reasoner'))
+      expect(container.textContent, 'the new card keeps its own choice').toContain(
+        'deepseek/reasoner',
+      )
+
+      ack.settle({ ok: true })
+      await flush()
+      expect(container.textContent, 'the late answer left the new card alone').toContain(
+        'second task',
+      )
+      expect(container.textContent, 'the new card kept its choice').toContain('deepseek/reasoner')
+      await click(buttonWith('开始交接'))
+      expect(picked.at(-1)?.requestId, 'the new card is what gets submitted').toBe('req-b')
+      expect(picked.at(-1)?.choice).toMatchObject({
+        kind: 'model',
+        provider: 'deepseek',
+        model: 'reasoner',
+      })
+      act(() => root.unmount())
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the next card when a submitted one answers late', async () => {
+    vi.useFakeTimers()
+    try {
+      const ack = deferred()
+      let pendingCards = [card('req-c', 'first task')]
+      const ops = {
+        pending: async () => ({ requests: pendingCards }),
+        choose: () => ack.promise,
+        cancel: async () => ({ ok: true }),
+        workspaces: async () => ({ ok: true, workspaces: [] }),
+        createWorkspace: async () => ({ ok: true }),
+        sessions: async () => ({ ok: true, sessions: [] }),
+        models: async () => ({ ok: true, groups: MODEL_GROUPS, failures: [] }),
+      }
+      const root = await mountOverlay(ops)
+      await flush()
+      expect(container.textContent, 'the first card is on screen').toContain('first task')
+
+      await click(buttonWith('开始交接'))
+      pendingCards = [card('req-d', 'second task')]
+      await poll()
+      expect(container.textContent, 'the next card is on screen').toContain('second task')
+
+      ack.settle({ ok: true })
+      await flush()
+      expect(container.textContent, 'the late answer left the new card alone').toContain(
+        'second task',
+      )
+      expect(buttonWith('开始交接'), 'the new card is still confirmable').toBeTruthy()
+      act(() => root.unmount())
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores a poll answer that arrives after a newer one', async () => {
+    vi.useFakeTimers()
+    try {
+      const slow = deferred()
+      let call = 0
+      const ops = {
+        pending: async () => {
+          call += 1
+          return call === 1 ? { requests: [] } : slow.promise
+        },
+        choose: async () => ({ ok: true }),
+        cancel: async () => ({ ok: true }),
+        workspaces: async () => ({ ok: true, workspaces: [] }),
+        createWorkspace: async () => ({ ok: true }),
+        sessions: async () => ({ ok: true, sessions: [] }),
+        models: async () => ({ ok: true, groups: MODEL_GROUPS, failures: [] }),
+      }
+      const root = await mountOverlay(ops)
+      await flush()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500)
+      })
+      const stale = call
+      const pendingCards = [card('req-e', 'second task')]
+      ops.pending = async () => {
+        call += 1
+        return { requests: pendingCards }
+      }
+      await poll()
+      expect(call, 'the stale answer is still in flight').toBeGreaterThan(stale)
+      expect(container.textContent, 'the newer answer is on screen').toContain('second task')
+
+      slow.settle({ requests: [] })
+      await flush()
+      expect(container.textContent, 'the stale answer did not clear the card').toContain(
+        'second task',
+      )
+      act(() => root.unmount())
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('a create draft belongs to one repository', () => {
+  it('resets the name and baseline when the target changes', async () => {
+    const picked = []
+    const request = {
+      id: 'req-draft',
+      task: 'draft task',
+      inherited: { provider: 'deepseek', model: 'chat' },
+      fallback: { provider: 'deepseek', model: 'chat' },
+      defaultChoice: { kind: 'inherit' },
+      origin: { id: 'origin', title: 'Origin repo', path: '/repo/a' },
+      switchWorkspace: true,
+      createWorkspace: true,
+      review: { defaultRounds: 5 },
+    }
+    const ops = {
+      pending: async () => ({ requests: [] }),
+      choose: async (_requestId, choice) => {
+        picked.push(choice)
+        return { ok: true }
+      },
+      cancel: async () => ({ ok: true }),
+      workspaces: async () => ({
+        ok: true,
+        workspaces: [{ id: 'ws-b', title: 'Beta repo', path: '/repo/b', missing: false }],
+      }),
+      createWorkspace: async (_requestId, path) => ({
+        ok: true,
+        create:
+          path === '/repo/a'
+            ? {
+                git: false,
+                baselines: [
+                  { label: 'A 提交层', from: '@-' },
+                  { label: 'A 工作副本', from: '@' },
+                  { label: 'branchA', from: 'branchA' },
+                  { label: 'A 第四项', from: 'a4' },
+                ],
+              }
+            : {
+                git: false,
+                baselines: [
+                  { label: 'B 提交层', from: '@-' },
+                  { label: 'branchB', from: 'branchB' },
+                ],
+              },
+      }),
+      sessions: async () => ({ ok: true, sessions: [] }),
+      models: async () => ({ ok: true, groups: MODEL_GROUPS, failures: [] }),
+    }
+    const root = await mountPicker(request, ops)
+
+    await click(changeButton('工作区'))
+    await untilShown(() => buttonWith('原工作区') !== undefined, 'the workspace rows')
+    await click(buttonWith('原工作区'))
+    await untilShown(() => buttonWith('新建工作区') !== undefined, 'the form for A')
+    await click(buttonWith('新建工作区'))
+    await untilShown(() => (container.textContent ?? '').includes('branchA'), 'the A baselines')
+    const nameA = container.querySelector('[aria-label="新工作区名字"]')
+    await typeInto(nameA, 'draft-a')
+    await click(buttonWith('branchA'))
+
+    await click(buttonWith('返回'))
+    await untilShown(() => buttonWith('Beta repo') !== undefined, 'the workspace rows again')
+    await click(buttonWith('Beta repo'))
+    await untilShown(() => buttonWith('新建工作区') !== undefined, 'the form for B')
+    await click(buttonWith('新建工作区'))
+    await untilShown(() => (container.textContent ?? '').includes('B 提交层'), 'the B baselines')
+
+    const nameB = container.querySelector('[aria-label="新工作区名字"]')
+    expect(nameB.value, 'B starts with its own empty name').toBe('')
+    expect(container.textContent, 'B does not show A baselines').not.toContain('branchA')
+    const currentB = buttons().find((button) => (button.textContent ?? '').includes('B 提交层'))
+    expect(currentB.textContent, 'B defaults to its first baseline').toContain('当前')
+
+    await click(buttonWith('创建并使用该工作区'))
+    expect(container.textContent, 'the summary uses B defaults').toContain('自动命名 · B 提交层')
+    await click(buttonWith('开始交接'))
+    expect(picked.at(-1)?.createWorkspace, 'the submit carries B defaults').toEqual({ from: '@-' })
+    act(() => root.unmount())
+  })
+})
+
+describe('a delivery hint', () => {
+  it('is gone once the operator switches back to a new session', async () => {
+    const picked = []
+    const request = {
+      id: 'req-hint',
+      task: 'hint task',
+      inherited: { provider: 'deepseek', model: 'chat' },
+      fallback: { provider: 'deepseek', model: 'chat' },
+      defaultChoice: { kind: 'inherit' },
+      origin: { id: 'origin', title: 'Origin repo', path: '/repo/a' },
+      deliveryAvailable: true,
+      review: { defaultRounds: 5 },
+    }
+    const ops = {
+      pending: async () => ({ requests: [] }),
+      choose: async (_requestId, choice) => {
+        picked.push(choice)
+        return { ok: true }
+      },
+      cancel: async () => ({ ok: true }),
+      workspaces: async () => ({ ok: true, workspaces: [] }),
+      createWorkspace: async () => ({ ok: true }),
+      sessions: async () => ({
+        ok: true,
+        sessions: [
+          {
+            id: 's-1',
+            title: 'Live one',
+            updatedAt: 1,
+            running: false,
+            live: true,
+            blank: false,
+          },
+        ],
+      }),
+      models: async () => ({ ok: true, groups: MODEL_GROUPS, failures: [] }),
+    }
+    const root = await mountPicker(request, ops)
+
+    await click(buttonWith('投递'))
+    await click(buttonWith('开始交接'))
+    expect(container.textContent, 'the card asks for a delivery target').toContain(
+      '先选一个要投递的会话',
+    )
+
+    await click(buttonWith('新建'))
+    expect(container.textContent, 'the delivery hint is gone').not.toContain('先选一个要投递的会话')
+    await click(buttonWith('开始交接'))
+    expect(picked.at(-1), 'the new-session answer is what gets submitted').toMatchObject({
+      kind: 'inherit',
+    })
+    act(() => root.unmount())
   })
 })
