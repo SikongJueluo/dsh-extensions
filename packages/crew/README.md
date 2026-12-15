@@ -132,9 +132,11 @@ Team 开启且委派可用时，Crew 给根 agent 的系统提示加一段「Pro
 登记到任务板复用，不重复派发。成员失败或中断时任务留在板上并写明
 原因，迟到的结果不重复计入；简单或严格串行的任务不必建单或委派。
 
-这段提示只在四个条件同时满足时出现：当前 agent 是所在子代理树的根、Team 对该树开启、
-`crew.yaml` 有效、委派工具已挂载。Team 关闭、子代理、委派提供方未注册或策略无效时保持原
-提示，不新增配置项。实测对照见 [Loop 2 契约](../../docs/plans/20261214-handoff-and-agent-collaboration/2-agent-team-proactive-collaboration.md)。
+这段提示只在同时满足以下条件时出现：当前 agent 是所在子代理树的根、Team 对该树开启、
+`crew.yaml` 有效、委派工具已挂载、当前步骤的工具集里真的有 `team_task_create` 和
+`subagent`/`create_agent`、且还没到宿主的委派深度上限。Team 关闭、子代理、任务板工具被
+当前策略隐藏、委派提供方未注册、策略无效或深度耗尽时保持原提示，不要求调用不可用的工具，
+也不新增配置项。实测对照见 [Loop 2 契约](../../docs/plans/20261214-handoff-and-agent-collaboration/2-agent-team-proactive-collaboration.md)。
 
 ## Web 提示
 
@@ -169,8 +171,9 @@ node packages/crew/scripts/team-collaboration-experiment.mjs \
   --out /tmp/crew-team-exp --label variant --tasks p1e,p1m,p2e,s1,r1 --repeat 2
 ```
 
-`--selftest` 用固定事件序列校验统计口径（建单、实际委派、首次委派时机、结果
-收齐、重复派发）。真跑在 `--out` 里建隔离的 `DSH_HOME`、工作区与 overlay，
+`--selftest` 用固定事件序列校验统计口径：任务型派工与催进度之分、有效交付与仅回执/
+中断之分、旧提示快照失效、重复投递只计一次、任务板与实际交付是否一致，以及每个验收器的
+已知好坏样例；`--recheck` 只对已有 `results.json` 重跑验收器，不再调用模型。真跑在 `--out` 里建隔离的 `DSH_HOME`、工作区与 overlay，
 用真实 provider 启动 `dsh headless`，从会话 JSONL 还原每项的建单、派发与验收
 结果；`--check` 只组装 profile 并 dump 配置。需要 `~/.dsh/more-providers.yaml`
 与可用的 provider 密钥，默认模型写在脚本里的 `PROVIDER` / `MODEL`。

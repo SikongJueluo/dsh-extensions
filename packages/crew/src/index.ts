@@ -10,6 +10,7 @@ import type {
   SubagentResult,
 } from '@deepseek-ai/dsh-subagent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -358,15 +359,23 @@ The user follows that board, so it must match what is actually dispatched and de
  * Render the proactive-collaboration guidance for a request that can both use Team and delegate.
  * @param ctx - context carrying the subagent and Team services.
  * @param agent - the agent whose prompt is being assembled.
+ * @param toolSet - the step's resolved tool set; absent on diagnostic assemblies.
  * @param delegationAvailable - whether the delegation tools are mounted with a usable policy.
  * @returns the guidance, or an empty string when this request keeps the plain prompt.
  */
 function proactiveTeamGuidance(
   ctx: Context,
   agent: Agent | undefined,
+  toolSet: ResolvedToolSet | undefined,
   delegationAvailable: boolean,
 ): string {
-  if (!delegationAvailable || agent === undefined) return ''
+  if (!delegationAvailable || agent === undefined || toolSet === undefined) return ''
+  const visible = toolSet.view(agent)
+  if (!visible.has('team_task_create')) return ''
+  if (!visible.has('subagent') && !visible.has('create_agent')) return ''
+  const depth = agent.session.header.delegationDepth ?? 0
+  const maxDepth = ctx.subagents.resolveMaxDepth()
+  if (maxDepth !== undefined && depth >= maxDepth) return ''
   const teams = ctx.get('agentTeams')
   if (teams === undefined) return ''
   try {
@@ -613,7 +622,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     name: 'crew:team-collaboration',
     order: ctx.systemPrompt.getSectionOrder('TEAM_POLICY') + 1,
     interpolate: false,
-    text: ({ agent }) =>
-      proactiveTeamGuidance(ctx, agent, mounted !== undefined && store.get() !== undefined),
+    text: ({ agent, toolSet }) =>
+      proactiveTeamGuidance(
+        ctx,
+        agent,
+        toolSet,
+        mounted !== undefined && store.get() !== undefined,
+      ),
   })
 }

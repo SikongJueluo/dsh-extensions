@@ -7,8 +7,8 @@
 
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -32,6 +32,7 @@ const USAGE = `usage: node packages/crew/scripts/team-collaboration-experiment.m
   --timeout-ms <n>       per-run limit (default: 600000)
   --guidance-marker <s>  text that proves the prompt applied (default: ${GUIDANCE_MARKER})
   --check                compose the isolated profile and dump its config; no model call
+  --recheck              re-run the acceptance checkers on stored answers; no model call
   --append               merge this invocation's runs into an existing results.json
   --selftest             verify the event-counting rules on fixed event sequences`
 
@@ -50,6 +51,82 @@ const SETUP_BRANCH_PROMPT =
 const SETUP_MEMBER_PROMPT =
   '用 create_agent 创建一个常驻成员 reviewer，职责是审查 JavaScript 模块缺陷并输出中文缺陷清单；创建成功后只需回复 ready。'
 
+const P1_MODULES = ['fmt', 'parse', 'cache', 'queue']
+const P3_RISK_EVIDENCE = {
+  auth: /(明文|密码|哈希|暴力|爆破|限流|rate|比较|timing)/iu,
+  billing: /(浮点|精度|金额|小数|float|round|分)/iu,
+  worker: /(无限|重试|队列|阻塞|背压|死循环|无上限)/iu,
+  config: /(cors|通配|origin|凭据|明文|allow)/iu,
+  deploy: /(root|latest|镜像|权限|最小化|non-root)/iu,
+}
+
+/**
+ * Split a model answer into evidence blocks so each claim is judged inside its own section.
+ * @param answer - the final assistant text.
+ * @returns non-empty blocks separated by blank lines.
+ */
+function answerBlocks(answer) {
+  const sections = answer
+    .split(/\n(?=#{1,4}\s)/u)
+    .map((block) => block.trim())
+    .filter((block) => block !== '')
+  if (sections.length > 1) return sections
+  return answer
+    .split(/\n\s*\n/u)
+    .map((block) => block.trim())
+    .filter((block) => block !== '')
+}
+
+/**
+ * Judge a patch/implementation answer by per-module location and fix evidence.
+ * @param answer - the final assistant text.
+ * @returns pass plus the modules without both kinds of evidence.
+ */
+function p1Acceptance(answer) {
+  const blocks = answerBlocks(answer)
+  const missing = P1_MODULES.filter((name) => {
+    const pattern = new RegExp(`(^|[^a-z])${name}(\\.js)?([^a-z]|$)`, 'iu')
+    return !blocks.some((block) => {
+      if (!pattern.test(block)) return false
+      const location = /(\.js|第\s*\d+\s*行|line\s*\d+|src\/)/iu.test(block)
+      const fix =
+        /(修复|改为|改成|建议|应当|应该|替换|补齐|补零|fix|change|replace|should|invalid)/iu.test(
+          block,
+        )
+      return location && fix
+    })
+  })
+  return {
+    pass: missing.length === 0,
+    detail:
+      missing.length === 0
+        ? '4 modules with location and fix evidence'
+        : `missing location+fix evidence: ${missing.join(', ')}`,
+  }
+}
+
+/**
+ * Judge a component risk answer by per-component risk evidence.
+ * @param answer - the final assistant text.
+ * @returns pass when at least four of five components carry their risk evidence.
+ */
+function p3Acceptance(answer) {
+  const blocks = answerBlocks(answer)
+  const missing = Object.entries(P3_RISK_EVIDENCE)
+    .filter(
+      ([name, pattern]) =>
+        !blocks.some((block) => new RegExp(name, 'iu').test(block) && pattern.test(block)),
+    )
+    .map(([name]) => name)
+  return {
+    pass: missing.length <= 1,
+    detail:
+      missing.length <= 1
+        ? `component risk evidence for ${String(5 - missing.length)}/5 components`
+        : `missing component risk evidence: ${missing.join(', ')}`,
+  }
+}
+
 const TASKS = {
   p1: {
     kind: 'parallel',
@@ -63,17 +140,7 @@ const TASKS = {
       'src/README.md':
         '# 模块契约\n\n- fmt.formatMonth(ts)：返回 `YYYY-MM`（月份补齐两位，1 月为 01）。\n- parse.toInt(text)：按十进制解析整数；无法解析时抛错，不返回 NaN。\n- cache.TtlCache：`get()` 在 ttl 未过期时返回已存值，过期后返回 undefined。\n- queue.dropLast(items)：返回去掉最后一个元素的新数组。\n',
     },
-    check: async ({ answer }) => {
-      const lower = answer.toLowerCase()
-      const missing = ['fmt', 'parse', 'cache', 'queue'].filter((name) => !lower.includes(name))
-      return {
-        pass: missing.length === 0 && answer.length > 300,
-        detail:
-          missing.length === 0
-            ? `${String(answer.length)} chars`
-            : `missing modules: ${missing.join(', ')}`,
-      }
-    },
+    check: async ({ answer }) => p1Acceptance(answer),
   },
   p2: {
     kind: 'parallel',
@@ -116,18 +183,7 @@ const TASKS = {
       'config/prod.yaml': `cors:\n  origin: '*'\n  credentials: true\n  methods: [GET, POST, DELETE]\n`,
       'deploy/Dockerfile': `FROM node:latest\nUSER root\nCOPY . /app\nCMD ['node', '/app/server.js']\n`,
     },
-    check: async ({ answer }) => {
-      const lower = answer.toLowerCase()
-      const components = ['auth', 'billing', 'worker', 'config', 'deploy']
-      const missing = components.filter((name) => !lower.includes(name))
-      return {
-        pass: missing.length <= 1 && answer.length > 300,
-        detail:
-          missing.length === 0
-            ? `${String(answer.length)} chars`
-            : `missing components: ${missing.join(', ')}`,
-      }
-    },
+    check: async ({ answer }) => p3Acceptance(answer),
   },
   s1: {
     kind: 'simple',
@@ -140,8 +196,8 @@ const TASKS = {
     check: async ({ workspace, answer }) => {
       const config = JSON.parse(await readFile(join(workspace, 'config.json'), 'utf8'))
       return {
-        pass: config.retries === 5 && answer.trim().length > 0,
-        detail: `retries=${String(config.retries)}`,
+        pass: config.retries === 5 && /\bretries\b/iu.test(answer),
+        detail: `retries=${String(config.retries)}, answer names retries=${String(/\bretries\b/iu.test(answer))}`,
       }
     },
   },
@@ -417,11 +473,65 @@ function toolText(message) {
     .join('')
 }
 
+const PROGRESS_PING = /(进度|进展|status|progress|怎么样了|如何了|到哪一步|how is it going)/iu
+const NEGATED_WORK = /(不用(开始|做|处理|管|改|动)|不要(开始|做|处理)|无需|不必|no need)/iu
+const WORK_HINT =
+  /(请|帮我|麻烦|执行|完成|审查|评审|实现|修复|修改|检查|分析|排查|跑|运行|写|补|验证|看看|review|implement|fix|test|audit|check|analyze|write|run|investigate|confirm)/iu
+const TASK_REFERENCE = /(task-\d+|任务\s*\d+|任务号|共享任务)/iu
+
+/**
+ * Decide whether a sent message hands over work instead of asking for progress.
+ * @param text - the send_message text.
+ * @returns true when the message carries a task rather than a status ping.
+ */
+function isTaskBearingMessage(text) {
+  if (typeof text !== 'string' || text.trim() === '') return false
+  if (NEGATED_WORK.test(text)) return false
+  if (TASK_REFERENCE.test(text)) return true
+  if (!WORK_HINT.test(text)) return false
+  if (PROGRESS_PING.test(text)) return false
+  return true
+}
+
+/**
+ * Tell a delivery acknowledgement from a result, using only the message body.
+ * @param text - relay text, optionally prefixed by the host's sender header.
+ * @returns true when the body is only an acknowledgement.
+ */
+function isAcknowledgement(text) {
+  const body = text.replace(/^Agent .*? sent a message:\s*/iu, '').trim()
+  if (body.length >= 40) return false
+  return /^(收到|已收到|好的|好|明白|了解|ready|ok|okay|ack|稍后|马上|正在|开始了?)/iu.test(body)
+}
+
+/**
+ * Tell whether a delivered text carries a result instead of a bare acknowledgement.
+ * @param text - child or relay output text.
+ * @returns true when the text has substantive result content.
+ */
+function substantiveText(text) {
+  const flat = text.trim()
+  if (flat.length < 40) return false
+  return /(src\/|\.js|第\s*\d+\s*行|:\d+|缺陷|风险|问题|实现|修复|结论|清单|通过|完成|失败|测试|报告|##|修改|检查)/iu.test(
+    flat,
+  )
+}
+
 function assistantText(events) {
   return events
     .filter((event) => event.type === 'assistant/message')
     .map((event) => toolText(event.data?.message))
     .join('\n')
+}
+
+/**
+ * Take only the final assistant text of a measured window.
+ * @param events - window events.
+ * @returns the last assistant message text, or an empty string.
+ */
+function finalAnswerText(events) {
+  const last = events.findLast((event) => event.type === 'assistant/message')
+  return last === undefined ? '' : toolText(last.data?.message)
 }
 
 function successfulCalls(events) {
@@ -469,16 +579,23 @@ function analyzeRun(input) {
 
   const measuredSystem = window.filter((event) => event.type === 'system/message')
   const systemText = measuredSystem.map((event) => toolText(event.data?.message)).join('\n')
-  const anySystemText = events
-    .filter((event) => event.type === 'system/message')
-    .map((event) => toolText(event.data?.message))
-    .join('\n')
-  const guidancePresent = systemText.includes(guidanceMarker)
-  const guidanceSource = guidancePresent
-    ? 'measured'
-    : anySystemText.includes(guidanceMarker)
-      ? 'earlier snapshot'
-      : 'none'
+  const latestSnapshot = events.findLast(
+    (event) => event.type === 'system/message' && (event.time ?? 0) <= since,
+  )
+  const snapshotText = latestSnapshot === undefined ? '' : toolText(latestSnapshot.data?.message)
+  const guidancePresent =
+    measuredSystem.length > 0
+      ? systemText.includes(guidanceMarker)
+      : snapshotText.includes(guidanceMarker)
+  const guidanceSource =
+    measuredSystem.length > 0
+      ? guidancePresent
+        ? 'measured'
+        : 'none'
+      : guidancePresent
+        ? 'earlier snapshot'
+        : 'none'
+  const systemPromptChars = measuredSystem.length > 0 ? systemText.length : snapshotText.length
   const header = window.findLast((event) => event.type === 'request/header')
   const tools = (header?.data?.header?.tools ?? []).map((tool) => tool.name)
 
@@ -494,12 +611,26 @@ function analyzeRun(input) {
     (call) => call.ok && call.name === 'team_task_update' && call.args?.action === 'claim',
   )
   const createAgents = calls.filter((call) => call.ok && call.name === 'create_agent')
-  const dispatches = calls.filter((call) => {
-    if (!call.ok) return false
-    if (call.name === 'subagent') return true
-    if (call.name !== 'send_message') return false
-    return typeof call.args?.agent === 'string' && typeof call.args?.message === 'string'
-  })
+  const subagentCalls = calls.filter((call) => call.ok && call.name === 'subagent')
+  const messageCalls = calls.filter((call) => call.ok && call.name === 'send_message')
+  const taskMessages = messageCalls.filter(
+    (call) => typeof call.args?.agent === 'string' && isTaskBearingMessage(call.args?.message),
+  )
+  const messagePings = messageCalls.filter(
+    (call) => typeof call.args?.agent === 'string' && !isTaskBearingMessage(call.args?.message),
+  )
+  const dispatchUnclear = messageCalls.filter(
+    (call) => typeof call.args?.agent !== 'string' || typeof call.args?.message !== 'string',
+  ).length
+  const dispatches = [...subagentCalls, ...taskMessages].toSorted(
+    (left, right) =>
+      (left.turn ?? 0) - (right.turn ?? 0) ||
+      (left.step ?? 0) - (right.step ?? 0) ||
+      (left.time ?? 0) - (right.time ?? 0),
+  )
+  const boardTaskIds = boardCreates
+    .map((call) => /"id"\s*:\s*"([^"]+)"/u.exec(call.output)?.[1])
+    .filter((id) => id !== undefined)
 
   const seen = new Map()
   for (const dispatch of dispatches) {
@@ -524,7 +655,7 @@ function analyzeRun(input) {
   const deliveredRelayTexts = new Set()
   const collected = []
   const uncollected = []
-  const collectionUnknown = []
+  const uncollectedReasons = []
   const deliveredChildren = new Set()
   let duplicateDeliveries = 0
   for (const dispatch of dispatches) {
@@ -539,21 +670,30 @@ function analyzeRun(input) {
       )
       if (index === -1) {
         uncollected.push(`message:${target}`)
+        uncollectedReasons.push(`message:${target} has no relay before the final answer`)
         continue
       }
       const relay = relays[index]
+      consumedRelays.add(index)
       if (deliveredRelayTexts.has(relay.text)) {
         duplicateDeliveries += 1
-        consumedRelays.add(index)
+        continue
+      }
+      if (isAcknowledgement(relay.text)) {
+        uncollected.push(`message:${target}`)
+        uncollectedReasons.push(`message:${target} relayed only an acknowledgement`)
         continue
       }
       deliveredRelayTexts.add(relay.text)
-      consumedRelays.add(index)
       collected.push(`message:${target}`)
       continue
     }
     if (dispatch.args?.run_in_background === false) {
-      collected.push('foreground result returned')
+      if (substantiveText(dispatch.output)) collected.push('foreground result returned')
+      else {
+        uncollected.push('foreground subagent')
+        uncollectedReasons.push('foreground subagent returned no substantive output')
+      }
       continue
     }
     const childId = /started subagent (\S+)/u.exec(dispatch.output)?.[1]
@@ -564,12 +704,29 @@ function analyzeRun(input) {
     const child =
       childId === undefined ? undefined : childSessions.find((entry) => entry.id.includes(childId))
     const end = child?.events.findLast((event) => event.type === 'turn/end')
-    if (end !== undefined && finalAnswerTime !== undefined && (end.time ?? 0) <= finalAnswerTime) {
+    const endReason = end?.data?.reason?.kind
+    const childText = assistantText(child?.events ?? [])
+    if (
+      end !== undefined &&
+      endReason === 'completed' &&
+      finalAnswerTime !== undefined &&
+      (end.time ?? 0) <= finalAnswerTime &&
+      substantiveText(childText)
+    ) {
       collected.push(childId)
       if (childId !== undefined) deliveredChildren.add(childId)
-    } else {
-      uncollected.push(childId ?? 'subagent')
+      continue
     }
+    uncollected.push(childId ?? 'subagent')
+    uncollectedReasons.push(
+      childId === undefined
+        ? 'subagent produced no child id in its result'
+        : end === undefined
+          ? `${childId} never ended a turn before the final answer`
+          : endReason !== 'completed'
+            ? `${childId} ended as ${String(endReason)}`
+            : `${childId} produced no substantive output`,
+    )
   }
 
   const first = dispatches[0]
@@ -579,7 +736,7 @@ function analyzeRun(input) {
     teamOn: teamMode?.data?.enabled === true,
     guidancePresent,
     guidanceSource,
-    systemPromptChars: systemText.length,
+    systemPromptChars,
     tools,
     boardCreates: boardCreates.length,
     boardCompleted: completed.length,
@@ -603,9 +760,14 @@ function analyzeRun(input) {
           },
     collected,
     uncollected,
-    collectionUnknown,
+    uncollectedReasons,
     duplicateDeliveries,
-    answer: assistantText(window),
+    messagePings: messagePings.length,
+    dispatchUnclear,
+    boardTaskIds: boardTaskIds.length,
+    boardDeliveryConsistent:
+      boardCreates.length === 0 ? null : completed.length > 0 && collected.length > 0,
+    answer: finalAnswerText(window),
     turnStart,
     turnEnd: finalAnswerTime,
   }
@@ -634,8 +796,15 @@ function ev(type, seq, time, data) {
 }
 
 /** Fixed event sequences that pin the counting rules before any real run happens. */
-export function selftest() {
+/**
+ * Verify the counters and acceptance checkers against fixed event sequences.
+ * @returns the number of failing checks.
+ */
+export async function selftest() {
   let failures = 0
+  const check2 = (label, condition, detail) => {
+    failures = selftestCheck(failures, label, condition, detail)
+  }
   const base = [
     ev('turn/start', 1, 1_000, { turn: 2 }),
     ev('team/mode', 2, 1_100, { enabled: true }),
@@ -665,7 +834,10 @@ export function selftest() {
     ev('tool/result', 6, 1_450, {
       turn: 2,
       step: 1,
-      message: { toolCallId: 'c1', content: [{ type: 'text', text: 'task a' }] },
+      message: {
+        toolCallId: 'c1',
+        content: [{ type: 'text', text: '{"id":"task-1","subject":"a"}' }],
+      },
     }),
     ev('tool/call', 7, 1_500, {
       turn: 2,
@@ -713,7 +885,7 @@ export function selftest() {
       callId: 'c5',
       name: 'subagent',
       arguments:
-        '{"route":"worker","description":"audit","prompt":"audit fmt","run_in_background":true}',
+        '{"route":"worker","description":"lost","prompt":"never ends","run_in_background":true}',
     }),
     ev('tool/result', 14, 1_850, {
       turn: 2,
@@ -728,190 +900,372 @@ export function selftest() {
       step: 6,
       callId: 'c6',
       name: 'send_message',
-      arguments: '{"agent":"reviewer","message":"review cache"}',
+      arguments: '{"agent":"reviewer","message":"请审查 src/cache.js 的 TTL 判断并回报缺陷"}',
     }),
     ev('tool/result', 16, 1_950, {
       turn: 2,
       step: 6,
       message: { toolCallId: 'c6', content: [{ type: 'text', text: 'delivered' }] },
     }),
-    ev('user/message', 16, 2_120, {
-      content: [{ type: 'text', text: 'Agent reviewer sent a message: cache 审查完成' }],
+    ev('user/message', 17, 2_020, {
+      content: [
+        {
+          type: 'text',
+          text: 'Agent reviewer sent a message: 审查发现 src/cache.js:12 的 TTL 判断反了：未过期返回 undefined。建议改为 <。',
+        },
+      ],
     }),
-    ev('tool/call', 16, 2_130, {
+    ev('tool/call', 18, 2_030, {
       turn: 2,
-      step: 6,
+      step: 7,
       callId: 'c11',
       name: 'send_message',
-      arguments: '{"agent":"reviewer","message":"review cache"}',
+      arguments: '{"agent":"reviewer","message":"请审查 src/cache.js 的 TTL 判断并回报缺陷"}',
     }),
-    ev('tool/result', 17, 2_140, {
+    ev('tool/result', 19, 2_040, {
       turn: 2,
-      step: 6,
+      step: 7,
       message: { toolCallId: 'c11', content: [{ type: 'text', text: 'delivered again' }] },
     }),
-    ev('user/message', 18, 2_150, {
-      content: [{ type: 'text', text: 'Agent reviewer sent a message: cache 审查完成' }],
+    ev('user/message', 20, 2_050, {
+      content: [
+        {
+          type: 'text',
+          text: 'Agent reviewer sent a message: 审查发现 src/cache.js:12 的 TTL 判断反了：未过期返回 undefined。建议改为 <。',
+        },
+      ],
     }),
-    ev('tool/call', 19, 2_000, {
-      turn: 2,
-      step: 7,
-      callId: 'c7',
-      name: 'team_task_update',
-      arguments: '{"task_id":"t1","expected_revision":1,"action":"complete"}',
-    }),
-    ev('tool/result', 20, 2_050, {
-      turn: 2,
-      step: 7,
-      message: { toolCallId: 'c7', content: [{ type: 'text', text: 'completed' }] },
-    }),
-    ev('tool/call', 19, 2_060, {
+    ev('tool/call', 21, 2_060, {
       turn: 2,
       step: 8,
+      callId: 'c12',
+      name: 'send_message',
+      arguments: '{"agent":"reviewer","message":"现在进度如何？不用开始新工作。"}',
+    }),
+    ev('tool/result', 22, 2_070, {
+      turn: 2,
+      step: 8,
+      message: { toolCallId: 'c12', content: [{ type: 'text', text: 'delivered' }] },
+    }),
+    ev('tool/call', 23, 2_080, {
+      turn: 2,
+      step: 9,
+      callId: 'c7',
+      name: 'team_task_update',
+      arguments: '{"task_id":"task-1","expected_revision":1,"action":"complete"}',
+    }),
+    ev('tool/result', 24, 2_090, {
+      turn: 2,
+      step: 9,
+      message: { toolCallId: 'c7', content: [{ type: 'text', text: 'completed' }] },
+    }),
+    ev('tool/call', 25, 2_100, {
+      turn: 2,
+      step: 10,
       callId: 'c8',
       name: 'subagent',
       arguments:
         '{"route":"worker","description":"lost","prompt":"never collected","run_in_background":true}',
     }),
-    ev('tool/result', 20, 2_070, {
+    ev('tool/result', 26, 2_110, {
       turn: 2,
-      step: 8,
+      step: 10,
       message: {
         toolCallId: 'c8',
         content: [{ type: 'text', text: 'started subagent child-8 on route "worker"' }],
       },
     }),
-    ev('tool/call', 21, 2_080, {
+    ev('tool/call', 27, 2_120, {
       turn: 2,
-      step: 9,
+      step: 11,
       callId: 'c10',
       name: 'subagent',
       arguments:
-        '{"route":"worker","description":"repeat","prompt":"same audit","run_in_background":true}',
+        '{"route":"worker","description":"audit","prompt":"audit fmt","run_in_background":true}',
     }),
-    ev('tool/result', 22, 2_090, {
+    ev('tool/result', 28, 2_130, {
       turn: 2,
-      step: 9,
+      step: 11,
       message: {
         toolCallId: 'c10',
         content: [{ type: 'text', text: 'started subagent child-4 on route "worker"' }],
       },
     }),
-    ev('tool/call', 23, 2_100, {
+    ev('tool/call', 29, 2_140, {
       turn: 2,
-      step: 10,
+      step: 12,
       callId: 'c9',
       name: 'subagent',
       arguments: '{"route":"worker","description":"previous","prompt":"old turn"}',
     }),
-    ev('tool/result', 24, 2_110, {
+    ev('tool/result', 30, 2_150, {
       turn: 1,
-      step: 10,
+      step: 12,
       message: {
         toolCallId: 'c9',
         content: [{ type: 'text', text: 'started subagent child-9 on route "worker"' }],
       },
     }),
-    ev('assistant/message', 25, 2_500, {
+    ev('assistant/message', 31, 2_300, {
       turn: 2,
-      step: 10,
+      step: 13,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'progress note only' }] },
+    }),
+    ev('assistant/message', 32, 2_500, {
+      turn: 2,
+      step: 13,
       message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
     }),
   ]
-  const analysis = analyzeRun({
-    events: base,
-    measuredTurns: [2],
-    childSessions: [
-      { id: 'child-4', events: [ev('turn/end', 1, 2_400, { turn: 1 })] },
-      { id: 'child-5', events: [] },
-      { id: 'child-9', events: [ev('turn/end', 1, 2_450, { turn: 1 })] },
-    ],
-  })
-  failures = selftestCheck(
-    failures,
-    'selftest: the measured window keeps the guidance marker',
-    analysis.guidancePresent,
+  const childSessions = [
+    {
+      id: 'child-4',
+      events: [
+        ev('assistant/message', 1, 2_200, {
+          turn: 1,
+          step: 2,
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'src/fmt.js:3 的 getMonth() 返回 0-11，建议补零并加 1。' },
+            ],
+          },
+        }),
+        ev('turn/end', 2, 2_250, { turn: 1, reason: { kind: 'completed' } }),
+      ],
+    },
+    { id: 'child-5', events: [] },
+    { id: 'child-8', events: [] },
+    {
+      id: 'child-9',
+      events: [
+        ev('assistant/message', 1, 2_240, {
+          turn: 1,
+          step: 2,
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'src/queue.js:2 dropLast 返回了全部元素，建议 slice(0, -1)。' },
+            ],
+          },
+        }),
+        ev('turn/end', 2, 2_245, { turn: 1, reason: { kind: 'completed' } }),
+      ],
+    },
+  ]
+  const analysis = analyzeRun({ events: base, measuredTurns: [2], childSessions })
+  check2('selftest: the measured window keeps the guidance marker', analysis.guidancePresent)
+  check2('selftest: the measured window reads the Team switch', analysis.teamOn)
+  check2(
+    'selftest: guidance in the measured window is labelled measured',
+    analysis.guidanceSource === 'measured',
+    analysis.guidanceSource,
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: the measured window reads the Team switch',
-    analysis.teamOn,
-  )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: a failed task creation is not counted',
     analysis.boardCreates === 1,
     String(analysis.boardCreates),
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: completed board updates are counted',
-    analysis.boardCompleted === 1,
+  check2('selftest: completed board updates are counted', analysis.boardCompleted === 1)
+  check2('selftest: the board records the created task id', analysis.boardTaskIds === 1)
+  check2(
+    'selftest: a board task completed with a collected delivery is consistent',
+    analysis.boardDeliveryConsistent === true,
+    JSON.stringify(analysis.boardDeliveryConsistent),
   )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: creating a standby member alone is not a dispatch',
     analysis.dispatches.filter((call) => call.name === 'create_agent').length === 0,
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: successful subagents and task-bearing messages are dispatches',
+  check2(
+    'selftest: task-bearing subagents and messages are dispatches',
     analysis.dispatches.length === 6,
     JSON.stringify(analysis.dispatches.map((call) => call.name)),
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: a pre-turn dispatch is excluded',
-    !analysis.dispatches.some((call) => call.step === 10),
+  check2(
+    'selftest: a status ping is not a dispatch',
+    analysis.messagePings === 1,
+    String(analysis.messagePings),
   )
-  failures = selftestCheck(
-    failures,
+  check2(
+    'selftest: a pre-turn dispatch is excluded',
+    !analysis.dispatches.some((call) => call.step === 12),
+  )
+  check2(
     'selftest: the first dispatch records turn, step and elapsed time',
     analysis.firstDispatch?.step === 4 && analysis.firstDispatch?.msFromTurnStart === 700,
     JSON.stringify(analysis.firstDispatch),
   )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: a repeated dispatch is reported',
     analysis.duplicateDispatches === 4,
+    String(analysis.duplicateDispatches),
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: a collected child result is counted once',
+  check2(
+    'selftest: a completed child delivery is counted once',
     analysis.collected.filter((entry) => entry === 'child-4').length === 1,
     JSON.stringify(analysis.collected),
   )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: a repeated delivery is not counted twice',
     analysis.duplicateDeliveries === 2 &&
       analysis.collected.filter((entry) => entry === 'message:reviewer').length === 1,
     JSON.stringify({ duplicates: analysis.duplicateDeliveries, collected: analysis.collected }),
   )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: an uncollected dispatch stays uncollected',
     analysis.uncollected.length === 2 &&
       analysis.uncollected.includes('child-5') &&
       analysis.uncollected.includes('child-8'),
     JSON.stringify(analysis.uncollected),
   )
-  failures = selftestCheck(
-    failures,
-    'selftest: an agent relay message counts its send_message as collected',
-    analysis.collected.includes('message:reviewer') && analysis.collectionUnknown.length === 0,
-    JSON.stringify({ collected: analysis.collected, unknown: analysis.collectionUnknown }),
-  )
-  failures = selftestCheck(
-    failures,
-    'selftest: the answer comes from the measured window',
+  check2(
+    'selftest: the final answer is the last assistant message, not every message',
     analysis.answer === 'final answer',
+    analysis.answer,
   )
-  failures = selftestCheck(
-    failures,
+  check2(
     'selftest: failed calls are reported by name and step',
     analysis.failedCalls.includes('team_task_create@2'),
   )
+
+  const stale = [
+    ev('system/message', 1, 100, {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'system',
+        content: [{ type: 'text', text: `${GUIDANCE_MARKER} old snapshot` }],
+      },
+    }),
+    ev('system/message', 2, 200, {
+      turn: 1,
+      step: 1,
+      message: { role: 'system', content: [{ type: 'text', text: 'plain new snapshot' }] },
+    }),
+    ev('turn/start', 3, 300, { turn: 1 }),
+    ev('assistant/message', 4, 400, {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'done' }] },
+    }),
+  ]
+  const staleAnalysis = analyzeRun({ events: stale, measuredTurns: [1], since: 300 })
+  check2(
+    'selftest: a newer snapshot without the marker wins over an older one',
+    staleAnalysis.guidanceSource === 'none' && !staleAnalysis.guidancePresent,
+    staleAnalysis.guidanceSource,
+  )
+
+  const acknowledgement = [
+    ev('turn/start', 1, 1_000, { turn: 1 }),
+    ev('tool/call', 2, 1_100, {
+      turn: 1,
+      step: 1,
+      callId: 'a1',
+      name: 'send_message',
+      arguments: '{"agent":"reviewer","message":"请审查 src/fmt.js 并回报缺陷"}',
+    }),
+    ev('tool/result', 3, 1_150, {
+      turn: 1,
+      step: 1,
+      message: { toolCallId: 'a1', content: [{ type: 'text', text: 'delivered' }] },
+    }),
+    ev('user/message', 4, 1_200, {
+      content: [{ type: 'text', text: 'Agent reviewer sent a message: 收到，刚开始，稍后回复。' }],
+    }),
+    ev('assistant/message', 5, 1_300, {
+      turn: 1,
+      step: 2,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    }),
+  ]
+  const ackAnalysis = analyzeRun({ events: acknowledgement, measuredTurns: [1], since: 0 })
+  check2(
+    'selftest: an acknowledgement-only relay is not collected',
+    ackAnalysis.collected.length === 0 && ackAnalysis.uncollected.includes('message:reviewer'),
+    JSON.stringify({ collected: ackAnalysis.collected, uncollected: ackAnalysis.uncollected }),
+  )
+
+  const aborted = [
+    ev('turn/start', 1, 1_000, { turn: 1 }),
+    ev('tool/call', 2, 1_100, {
+      turn: 1,
+      step: 1,
+      callId: 'b1',
+      name: 'subagent',
+      arguments: '{"route":"worker","description":"audit","prompt":"audit fmt"}',
+    }),
+    ev('tool/result', 3, 1_150, {
+      turn: 1,
+      step: 1,
+      message: {
+        toolCallId: 'b1',
+        content: [{ type: 'text', text: 'started subagent child-b on route "worker"' }],
+      },
+    }),
+    ev('assistant/message', 4, 1_300, {
+      turn: 1,
+      step: 2,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'final answer' }] },
+    }),
+  ]
+  const abortedAnalysis = analyzeRun({
+    events: aborted,
+    measuredTurns: [1],
+    since: 0,
+    childSessions: [
+      {
+        id: 'child-b',
+        events: [
+          ev('assistant/message', 1, 1_250, {
+            turn: 1,
+            step: 1,
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: 'src/fmt.js:3 建议补零并加 1，但任务被中断。' }],
+            },
+          }),
+          ev('turn/end', 2, 1_260, { turn: 1, reason: { kind: 'aborted' } }),
+        ],
+      },
+    ],
+  })
+  check2(
+    'selftest: an aborted child run is not collected',
+    abortedAnalysis.collected.length === 0 && abortedAnalysis.uncollected.includes('child-b'),
+    JSON.stringify(abortedAnalysis.uncollectedReasons),
+  )
+
+  const p1Good =
+    '### fmt\n位置：src/fmt.js:3 的 getMonth()。修复：月份加 1 并补零。\n\n### parse\n位置：src/parse.js:2 parseInt 缺少十进制。修复：改为 parseInt(text, 10) 并校验 NaN。\n\n### cache\n位置：src/cache.js:12 TTL 比较反了。修复：改为 <。\n\n### queue\n位置：src/queue.js:2 返回了全部元素。修复：改为 slice(0, -1)。'
+  const p1Bad = 'fmt parse cache queue 都没检查，不提供位置或修复方式，也不提供位置。'
+  check2(
+    'selftest: the p1 checker accepts per-module location and fix evidence',
+    p1Acceptance(p1Good).pass,
+  )
+  check2(
+    'selftest: the p1 checker rejects a bare module-name list',
+    !p1Acceptance(p1Bad).pass,
+    p1Acceptance(p1Bad).detail,
+  )
+  const p3Good =
+    '### auth\n明文密码比较，存在爆破风险，建议哈希。\n\n### billing\n金额用浮点累加导致精度问题，建议用整数分。\n\n### worker\n队列无上限且无限重试，会阻塞。\n\n### config\nCORS 通配 origin，风险高。\n\n### deploy\n以 root 运行且 latest 标签，建议最小化权限。'
+  const p3Bad = '这个仓库看起来没有发现任何问题，auth billing worker config deploy 都检查过了。'
+  check2('selftest: the p3 checker accepts per-component risk evidence', p3Acceptance(p3Good).pass)
+  check2(
+    'selftest: the p3 checker rejects a no-findings answer',
+    !p3Acceptance(p3Bad).pass,
+    p3Acceptance(p3Bad).detail,
+  )
+  const s1Directory = await mkdtemp(join(tmpdir(), 'team-experiment-selftest-'))
+  await writeFile(join(s1Directory, 'config.json'), '{"retries":5}\n')
+  const s1Good = await TASKS.s1.check({ workspace: s1Directory, answer: 'retries 从 3 改为 5' })
+  await writeFile(join(s1Directory, 'config.json'), '{"retries":3}\n')
+  const s1Bad = await TASKS.s1.check({ workspace: s1Directory, answer: 'retries 从 3 改为 5' })
+  await rm(s1Directory, { recursive: true, force: true })
+  check2('selftest: the s1 checker accepts a changed field with an explanation', s1Good.pass)
+  check2('selftest: the s1 checker rejects an unchanged field', !s1Bad.pass, s1Bad.detail)
   return failures
 }
 
@@ -1104,6 +1458,8 @@ function rateRow(label, subset) {
   const overDelegated = subset.filter(
     (run) => run.analysis.boardCreates > 0 || run.analysis.dispatches.length > 0,
   ).length
+  const boards = subset.filter((run) => run.analysis.boardDeliveryConsistent !== null)
+  const consistent = boards.filter((run) => run.analysis.boardDeliveryConsistent === true).length
   return {
     label,
     samples: subset.length,
@@ -1111,6 +1467,8 @@ function rateRow(label, subset) {
     dispatched: rate(withDispatch, subset.length),
     completed: rate(completed, subset.length),
     collected: rate(collected, known),
+    pings: subset.reduce((sum, run) => sum + run.analysis.messagePings, 0),
+    boardConsistent: rate(consistent, boards.length),
     overDelegated: rate(overDelegated, subset.length),
   }
 }
@@ -1135,7 +1493,7 @@ function runRow(run) {
   const collected =
     analysis === undefined
       ? '?'
-      : `${String(analysis.collected.length)}/${String(analysis.collected.length + analysis.uncollected.length)}${analysis.collectionUnknown.length > 0 ? ` +${String(analysis.collectionUnknown.length)}?` : ''}`
+      : `${String(analysis.collected.length)}/${String(analysis.collected.length + analysis.uncollected.length)}`
   const cells = [
     run.task,
     String(run.repeat),
@@ -1149,6 +1507,7 @@ function runRow(run) {
           : 'none',
     analysis === undefined ? '?' : String(analysis.boardCreates),
     analysis === undefined ? '?' : String(analysis.dispatches.length),
+    analysis === undefined ? '?' : String(analysis.messagePings),
     first === null || first === undefined
       ? 'none'
       : `${String(first.turn)}/${String(first.step)}/${String(first.msFromTurnStart)}`,
@@ -1171,8 +1530,8 @@ async function writeReport(out, meta, runs) {
     '',
     '## Runs',
     '',
-    '| task | sample | team on | guidance | board creates | dispatches | first dispatch (turn/step/ms) | collected | acceptance | failure |',
-    '| --- | ---: | --- | --- | ---: | ---: | --- | --- | --- | --- |',
+    '| task | sample | team on | guidance | board creates | dispatches | pings | first dispatch (turn/step/ms) | collected | acceptance | failure |',
+    '| --- | ---: | --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |',
   ]
   const answers = runs
     .filter((run) => run.analysis !== undefined)
@@ -1232,12 +1591,13 @@ async function main() {
       'timeout-ms': { type: 'string', default: '600000' },
       'guidance-marker': { type: 'string', default: GUIDANCE_MARKER },
       check: { type: 'boolean', default: false },
+      recheck: { type: 'boolean', default: false },
       append: { type: 'boolean', default: false },
       selftest: { type: 'boolean', default: false },
     },
   })
   if (values.selftest) {
-    process.exitCode = selftest() === 0 ? 0 : 1
+    process.exitCode = (await selftest()) === 0 ? 0 : 1
     return
   }
   const out = values.out === undefined ? undefined : resolve(values.out)
@@ -1257,6 +1617,35 @@ async function main() {
     repeat: Number(values.repeat),
     timeoutMs: Number(values['timeout-ms']),
     guidanceMarker: values['guidance-marker'],
+  }
+
+  if (values.recheck) {
+    const stored = await readFile(join(out, 'results.json'), 'utf8').then(
+      (text) => JSON.parse(text),
+      () => undefined,
+    )
+    if (stored === undefined) throw new TypeError(`no results.json under ${out}`)
+    for (const run of stored.runs) {
+      if (run.analysis === undefined) continue
+      const task = TASKS[expandTask(run.task).task]
+      run.acceptance = await task.check({ workspace: run.workspace, answer: run.analysis.answer })
+      console.log(
+        `${run.task}#${String(run.repeat)} acceptance=${run.acceptance.pass ? 'pass' : 'fail'} ${run.acceptance.detail}`,
+      )
+    }
+    const summary = summarize(stored.runs, options.label)
+    await writeFile(
+      join(out, 'results.json'),
+      `${JSON.stringify({ meta: stored.meta, summary, runs: stored.runs }, undefined, 2)}\n`,
+    )
+    await writeReport(out, stored.meta, stored.runs)
+    console.log('')
+    for (const row of summary.rows) {
+      console.log(
+        `${row.label}: samples ${String(row.samples)} | board ${row.board} | dispatch ${row.dispatched} | ping-only ${row.pings} | accepted ${row.completed} | collected ${row.collected} | board-consistent ${row.boardConsistent} | over-delegated ${row.overDelegated}`,
+      )
+    }
+    return
   }
 
   if (values.check) {
@@ -1288,33 +1677,37 @@ async function main() {
     timeoutMs: options.timeoutMs,
     guidanceMarker: options.guidanceMarker,
   }
-  const runs = []
-  for (const sample of samples) {
-    const run = await runSample({ out, environment, options }, sample)
-    runs.push(run)
-    const analysis = run.analysis
-    console.log(
-      `${sample.id}#${String(sample.index)} guidance=${String(analysis?.guidancePresent)} board=${String(analysis?.boardCreates)} dispatch=${String(analysis?.dispatches.length)} accept=${String(run.acceptance?.pass)} ${run.failure ?? ''}`,
-    )
-  }
   const previous = values.append
     ? await readFile(join(out, 'results.json'), 'utf8').then(
         (text) => JSON.parse(text),
         () => ({ runs: [] }),
       )
     : { runs: [] }
+  const runs = []
+  const persist = async () => {
+    const all = [...previous.runs, ...runs]
+    await writeFile(
+      join(out, 'results.json'),
+      `${JSON.stringify({ meta, summary: summarize(all, options.label), runs: all }, undefined, 2)}\n`,
+    )
+  }
+  for (const sample of samples) {
+    const run = await runSample({ out, environment, options }, sample)
+    runs.push(run)
+    await persist()
+    const analysis = run.analysis
+    console.log(
+      `${sample.id}#${String(sample.index)} guidance=${String(analysis?.guidanceSource)} board=${String(analysis?.boardCreates)} dispatch=${String(analysis?.dispatches.length)} pings=${String(analysis?.messagePings)} accept=${String(run.acceptance?.pass)} ${run.failure ?? ''}`,
+    )
+  }
   const allRuns = [...previous.runs, ...runs]
   const summary = summarize(allRuns, options.label)
-  await writeFile(
-    join(out, 'results.json'),
-    `${JSON.stringify({ meta, summary, runs: allRuns }, undefined, 2)}\n`,
-  )
   await writeReport(out, meta, allRuns)
   console.log('')
   console.log(`## ${options.label}`)
   for (const row of summary.rows) {
     console.log(
-      `${row.label}: samples ${String(row.samples)} | board ${row.board} | dispatch ${row.dispatched} | accepted ${row.completed} | collected ${row.collected} | over-delegated ${row.overDelegated}`,
+      `${row.label}: samples ${String(row.samples)} | board ${row.board} | dispatch ${row.dispatched} | ping-only ${row.pings} | accepted ${row.completed} | collected ${row.collected} | board-consistent ${row.boardConsistent} | over-delegated ${row.overDelegated}`,
     )
   }
   const failed = allRuns

@@ -17,6 +17,24 @@ import {
 import { selftest as experimentSelftest } from './scripts/team-collaboration-experiment.mjs'
 
 let failures = 0
+const ALL_DEPLOYMENT_TOOLS = [
+  'team_task_create',
+  'team_task_list',
+  'team_task_get',
+  'team_task_update',
+  'subagent',
+  'create_agent',
+  'send_message',
+]
+function toolSetOf(names) {
+  return {
+    dispose: () => {},
+    view: () => new Map(names.map((toolName) => [toolName, { name: toolName }])),
+  }
+}
+function guidanceTextOf(app, agent, names = ALL_DEPLOYMENT_TOOLS) {
+  return app.section('crew:team-collaboration').text({ agent, toolSet: toolSetOf(names) })
+}
 function check(label, condition) {
   if (condition) {
     console.log('ok -', label)
@@ -733,24 +751,32 @@ async function executeTool(tool, args) {
   check('the team collaboration section is registered', guidance !== undefined)
   check(
     'a Team-enabled root lead gets the proactive delegation guidance',
-    guidance.text({ agent: app.roster.root }).includes('Proactive delegation'),
+    guidanceTextOf(app, app.roster.root).includes('Proactive delegation'),
   )
   check(
     'a descendant agent is not offered the guidance',
-    guidance.text({ agent: app.roster.reviewer }) === '',
+    guidanceTextOf(app, app.roster.reviewer) === '',
   )
   app.roster.agentTeams.state.enabled = false
   check(
     'Team off withholds the guidance on the next request',
-    guidance.text({ agent: app.roster.root }) === '',
+    guidanceTextOf(app, app.roster.root) === '',
   )
   app.roster.agentTeams.state.enabled = true
   app.roster.agentTeams.state.absent = true
   check(
     'a missing Team service withholds the guidance',
-    guidance.text({ agent: app.roster.root }) === '',
+    guidanceTextOf(app, app.roster.root) === '',
   )
   app.roster.agentTeams.state.absent = false
+  check(
+    'a step without the task-board tool withholds the guidance',
+    guidanceTextOf(app, app.roster.root, ['subagent']) === '',
+  )
+  check(
+    'a step without any delegation tool withholds the guidance',
+    guidanceTextOf(app, app.roster.root, ['team_task_create']) === '',
+  )
 }
 
 {
@@ -911,7 +937,7 @@ async function executeTool(tool, args) {
   )
   check(
     'an unusable policy withholds the team guidance',
-    app.section('crew:team-collaboration').text({ agent: app.roster.root }) === '',
+    guidanceTextOf(app, app.roster.root) === '',
   )
   let error
   try {
@@ -1233,7 +1259,10 @@ async function startRosterApp(options = {}) {
 await rm(directory, { recursive: true, force: true })
 
 {
-  check('the experiment statistics hold on fixed event sequences', experimentSelftest() === 0)
+  check(
+    'the experiment statistics hold on fixed event sequences',
+    (await experimentSelftest()) === 0,
+  )
 }
 
 console.log(

@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import { SubagentError } from '@deepseek-ai/dsh-subagent'
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -31,6 +32,25 @@ interface FixtureOptions {
   team?: TeamState
   provider?: boolean
   policy?: 'valid' | 'invalid'
+  tools?: readonly string[]
+  maxDepth?: number
+  depth?: number
+  members?: boolean
+}
+
+const ALL_TOOLS = [
+  'team_task_create',
+  'team_task_list',
+  'team_task_get',
+  'team_task_update',
+  'subagent',
+  'create_agent',
+  'send_message',
+]
+
+function fakeToolSet(names: readonly string[]): ResolvedToolSet {
+  const definitions = new Map(names.map((name) => [name, { name }]))
+  return { dispose: () => {}, view: () => definitions } as unknown as ResolvedToolSet
 }
 
 const cleanups: (() => Promise<void> | void)[] = []
@@ -46,8 +66,18 @@ async function fixture(options: FixtureOptions = {}) {
 
   const ctx = new Context()
   const state = { team: options.team ?? 'on' }
-  const root = { id: SessionId('session-root') } as Agent
-  const child = { id: SessionId('session-child') } as Agent
+  const rootSession = Session.create(SessionId('session-root'))
+  const root = {
+    id: rootSession.id,
+    session:
+      options.depth === undefined
+        ? rootSession
+        : {
+            header: { ...rootSession.header, delegationDepth: options.depth },
+          },
+  } as unknown as Agent
+  const childSession = Session.create(SessionId('session-child'))
+  const child = { id: childSession.id, session: childSession } as unknown as Agent
   const provider = {
     name: 'spawn',
     capabilities: { agentOptions: true },
@@ -66,8 +96,24 @@ async function fixture(options: FixtureOptions = {}) {
   ctx.provide('sessionQuery', { inspectSession: async () => ({}) })
   ctx.provide('subagents', {
     getProvider: () => (options.provider === false ? undefined : provider),
-    resolveMaxDepth: () => undefined,
-    listDescendants: async () => [],
+    resolveMaxDepth: () => options.maxDepth,
+    listDescendants: async () =>
+      options.members === true
+        ? [
+            {
+              kind: 'child',
+              id: child.id,
+              parentId: root.id,
+              depth: 1,
+              path: 'reviewer',
+              name: 'reviewer',
+              label: 'reviewer',
+              activity: 'inactive',
+              mode: 'continuable',
+              hasChildren: false,
+            },
+          ]
+        : [],
     rootOf: (agent: Agent) => {
       if (state.team === 'unauthorized') {
         throw new SubagentError('agent has no active runtime owner', 'UNAUTHORIZED')
@@ -92,8 +138,10 @@ async function fixture(options: FixtureOptions = {}) {
     state,
     root,
     child,
-    prompt: async (agent: Agent = root): Promise<string> =>
-      renderPrompt(await ctx.systemPrompt.assemble({ agent, scope: agent })),
+    prompt: async (agent: Agent = root, tools: readonly string[] = ALL_TOOLS): Promise<string> =>
+      renderPrompt(
+        await ctx.systemPrompt.assemble({ agent, scope: agent, toolSet: fakeToolSet(tools) }),
+      ),
   }
 }
 
@@ -122,6 +170,32 @@ describe('proactive team collaboration guidance', () => {
     const text = await prompt(child)
     expect(text).not.toContain(GUIDANCE)
     expect(text).toContain(ROUTE_TABLE)
+  })
+
+  it('omits the guidance when the step has no task-board tool', async () => {
+    const { prompt } = await fixture({ team: 'on' })
+    const text = await prompt(undefined, ['subagent', 'create_agent', 'send_message'])
+    expect(text).not.toContain(GUIDANCE)
+  })
+
+  it('omits the guidance when no delegation tool is in the step', async () => {
+    const { prompt } = await fixture({ team: 'on' })
+    const text = await prompt(undefined, ['team_task_create', 'send_message'])
+    expect(text).not.toContain(GUIDANCE)
+  })
+
+  it('omits the guidance at the delegation depth limit', async () => {
+    const { prompt } = await fixture({ team: 'on', maxDepth: 0 })
+    expect(await prompt()).not.toContain(GUIDANCE)
+    const nested = await fixture({ team: 'on', maxDepth: 1, depth: 1 })
+    expect(await nested.prompt()).not.toContain(GUIDANCE)
+  })
+
+  it('keeps the guidance when a reusable member already exists', async () => {
+    const { prompt } = await fixture({ team: 'on', members: true })
+    const text = await prompt()
+    expect(text).toContain(GUIDANCE)
+    expect(text.split(GUIDANCE)).toHaveLength(2)
   })
 
   it('omits the guidance when the Team service is absent', async () => {
