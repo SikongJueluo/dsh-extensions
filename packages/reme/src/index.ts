@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildIngestPayload, isRootAgent, TurnBuffer, type IngestPayload } from './ingest.js'
+import { buildTracePayload, TraceBuffer, type TraceConfig } from './trace.js'
 import { ReMeClient } from './reme/client.js'
 import {
   buildRecallMessage,
@@ -42,6 +43,17 @@ export {
   type IngestPayload,
   type TurnEvent,
 } from './ingest.js'
+export {
+  buildTracePayload,
+  redactText,
+  TraceBuffer,
+  type TraceCallPayload,
+  type TraceConfig,
+  type TraceEventCall,
+  type TraceLimits,
+  type TracePayload,
+  type TraceSessionEvent,
+} from './trace.js'
 
 /** Turn-delivery settings with every field resolved; the payload shape they feed is a forward contract with the ReMe side. */
 export interface IngestConfig {
@@ -65,6 +77,17 @@ export interface Config {
   readonly maxTotalChars: number
   readonly minPromptChars: number
   readonly ingest?: Partial<IngestConfig>
+  readonly trace?: Partial<TraceConfig>
+}
+
+export const TRACE_DEFAULTS: TraceConfig = {
+  enabled: false,
+  path: '/ingest_trace',
+  timeoutMs: 1000,
+  rootOnly: true,
+  maxCalls: 20,
+  maxItemChars: 4000,
+  maxTotalChars: 20_000,
 }
 
 const INGEST_DEFAULTS: IngestConfig = {
@@ -91,6 +114,23 @@ export function resolveIngest(given: Partial<IngestConfig> | undefined): IngestC
     rootOnly: given.rootOnly ?? INGEST_DEFAULTS.rootOnly,
     maxItemChars: given.maxItemChars ?? INGEST_DEFAULTS.maxItemChars,
     maxTotalChars: given.maxTotalChars ?? INGEST_DEFAULTS.maxTotalChars,
+  }
+}
+
+/**
+ * Resolve the trace row one field at a time, same reason as {@link resolveIngest}.
+ * @param given - the raw `trace` mapping from the composition row.
+ */
+export function resolveTrace(given: Partial<TraceConfig> | undefined): TraceConfig {
+  if (given === undefined) return TRACE_DEFAULTS
+  return {
+    enabled: given.enabled ?? TRACE_DEFAULTS.enabled,
+    path: given.path ?? TRACE_DEFAULTS.path,
+    timeoutMs: given.timeoutMs ?? TRACE_DEFAULTS.timeoutMs,
+    rootOnly: given.rootOnly ?? TRACE_DEFAULTS.rootOnly,
+    maxCalls: given.maxCalls ?? TRACE_DEFAULTS.maxCalls,
+    maxItemChars: given.maxItemChars ?? TRACE_DEFAULTS.maxItemChars,
+    maxTotalChars: given.maxTotalChars ?? TRACE_DEFAULTS.maxTotalChars,
   }
 }
 
@@ -135,6 +175,27 @@ export const Config = Schema.object({
       .min(512)
       .default(32_000)
       .description('Characters kept for the whole payload.'),
+  }),
+  trace: Schema.object({
+    enabled: Schema.boolean()
+      .default(false)
+      .description("Deliver each finished turn's observable tool calls; off unless asked for."),
+    path: Schema.string().default('/ingest_trace').description('Job path appended to `endpoint`.'),
+    timeoutMs: Schema.natural()
+      .min(50)
+      .max(30_000)
+      .default(1000)
+      .description('Per-delivery latency budget.'),
+    rootOnly: Schema.boolean().default(true).description('Deliver root-agent turns only.'),
+    maxCalls: Schema.natural().min(1).max(200).default(20).description('Calls kept per turn.'),
+    maxItemChars: Schema.natural()
+      .min(64)
+      .default(4000)
+      .description('Characters kept per argument or result field.'),
+    maxTotalChars: Schema.natural()
+      .min(512)
+      .default(20_000)
+      .description('Characters kept for the whole trace payload.'),
   }),
 })
 
@@ -217,9 +278,55 @@ export interface ApplyDeps {
  * @param deps - injectable client for tests.
  */
 export function apply(ctx: Context, config: Config, deps: ApplyDeps = {}): void {
-  if (!config.enabled) return
   const logger = ctx.logger
   const client = deps.client ?? new ReMeClient(config.endpoint)
+  const trace = resolveTrace(config.trace)
+
+  if (trace.enabled) {
+    const traceBuffers = new WeakMap<object, TraceBuffer>()
+    const traceBufferOf = (session: object): TraceBuffer => {
+      const existing = traceBuffers.get(session)
+      if (existing !== undefined) return existing
+      const created = new TraceBuffer()
+      traceBuffers.set(session, created)
+      return created
+    }
+
+    ctx.on('session/event', (session, event) => {
+      traceBufferOf(session).observe(event)
+    })
+
+    ctx.on('agent/turn-stopping', ({ agent, turn }) => {
+      try {
+        if (trace.rootOnly && !isRootAgent(ctx.get('subagents'), agent)) return
+        const session = agent.session
+        if (session === undefined) return
+        const cwd = session.header.cwd
+        const payload = buildTracePayload({
+          calls: traceBufferOf(session).take(turn),
+          turn,
+          sessionId: session.id,
+          ...(cwd === undefined || cwd === '' ? {} : { cwd }),
+          limits: {
+            maxCalls: trace.maxCalls,
+            maxItemChars: trace.maxItemChars,
+            maxTotalChars: trace.maxTotalChars,
+          },
+        })
+        if (payload === undefined) return
+        void (async () => {
+          const outcome = await client.dispatch(trace.path, payload, { timeoutMs: trace.timeoutMs })
+          if (!outcome.ok) logger.debug('dsh-reme: trace delivery failed: %s', outcome.error)
+        })().catch((error: unknown) => {
+          logger.debug('dsh-reme: trace delivery failed: %s', String(error))
+        })
+      } catch (error) {
+        logger.debug('dsh-reme: trace delivery failed: %s', String(error))
+      }
+    })
+  }
+
+  if (!config.enabled) return
   const ingest = resolveIngest(config.ingest)
 
   const deliver = async (payload: IngestPayload): Promise<void> => {

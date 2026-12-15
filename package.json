@@ -36,7 +36,8 @@
     "repro:profile-reload": "node scripts/profile-reload-repro.mjs",
     "accept:reme-ingest": "node scripts/reme-ingest-accept.mjs",
     "session-log": "node scripts/session-log.mjs",
-    "shot": "node scripts/story-shot.mjs"
+    "shot": "node scripts/story-shot.mjs",
+    "accept:reme-trace": "node scripts/reme-trace-accept.mjs"
   },
   "devDependencies": {
     "@storybook/react-vite": "catalog:",
