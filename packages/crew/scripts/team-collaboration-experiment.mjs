@@ -467,8 +467,18 @@ function analyzeRun(input) {
     (event) => event.type === 'team/mode' && (event.time ?? 0) <= windowEnd,
   )
 
-  const systemMessages = events.filter((event) => event.type === 'system/message')
-  const systemText = systemMessages.map((event) => toolText(event.data?.message)).join('\n')
+  const measuredSystem = window.filter((event) => event.type === 'system/message')
+  const systemText = measuredSystem.map((event) => toolText(event.data?.message)).join('\n')
+  const anySystemText = events
+    .filter((event) => event.type === 'system/message')
+    .map((event) => toolText(event.data?.message))
+    .join('\n')
+  const guidancePresent = systemText.includes(guidanceMarker)
+  const guidanceSource = guidancePresent
+    ? 'measured'
+    : anySystemText.includes(guidanceMarker)
+      ? 'earlier snapshot'
+      : 'none'
   const header = window.findLast((event) => event.type === 'request/header')
   const tools = (header?.data?.header?.tools ?? []).map((tool) => tool.name)
 
@@ -511,6 +521,7 @@ function analyzeRun(input) {
         .join(''),
     }))
   const consumedRelays = new Set()
+  const deliveredRelayTexts = new Set()
   const collected = []
   const uncollected = []
   const collectionUnknown = []
@@ -526,12 +537,19 @@ function analyzeRun(input) {
           (finalAnswerTime === undefined || relay.time <= finalAnswerTime) &&
           relay.text.includes(`Agent ${target} sent a message`),
       )
-      if (index >= 0) {
-        consumedRelays.add(index)
-        collected.push(`message:${target}`)
-      } else {
+      if (index === -1) {
         uncollected.push(`message:${target}`)
+        continue
       }
+      const relay = relays[index]
+      if (deliveredRelayTexts.has(relay.text)) {
+        duplicateDeliveries += 1
+        consumedRelays.add(index)
+        continue
+      }
+      deliveredRelayTexts.add(relay.text)
+      consumedRelays.add(index)
+      collected.push(`message:${target}`)
       continue
     }
     if (dispatch.args?.run_in_background === false) {
@@ -559,7 +577,8 @@ function analyzeRun(input) {
   return {
     measuredTurns,
     teamOn: teamMode?.data?.enabled === true,
-    guidancePresent: systemText.includes(guidanceMarker),
+    guidancePresent,
+    guidanceSource,
     systemPromptChars: systemText.length,
     tools,
     boardCreates: boardCreates.length,
@@ -570,7 +589,7 @@ function analyzeRun(input) {
       name: call.name,
       turn: call.turn,
       step: call.step,
-      summary: JSON.stringify(call.args ?? {}).slice(0, 200),
+      summary: redact(JSON.stringify(call.args ?? {}).slice(0, 200)),
     })),
     failedCalls,
     duplicateDispatches,
@@ -719,14 +738,29 @@ export function selftest() {
     ev('user/message', 16, 2_120, {
       content: [{ type: 'text', text: 'Agent reviewer sent a message: cache 审查完成' }],
     }),
-    ev('tool/call', 17, 2_000, {
+    ev('tool/call', 16, 2_130, {
+      turn: 2,
+      step: 6,
+      callId: 'c11',
+      name: 'send_message',
+      arguments: '{"agent":"reviewer","message":"review cache"}',
+    }),
+    ev('tool/result', 17, 2_140, {
+      turn: 2,
+      step: 6,
+      message: { toolCallId: 'c11', content: [{ type: 'text', text: 'delivered again' }] },
+    }),
+    ev('user/message', 18, 2_150, {
+      content: [{ type: 'text', text: 'Agent reviewer sent a message: cache 审查完成' }],
+    }),
+    ev('tool/call', 19, 2_000, {
       turn: 2,
       step: 7,
       callId: 'c7',
       name: 'team_task_update',
       arguments: '{"task_id":"t1","expected_revision":1,"action":"complete"}',
     }),
-    ev('tool/result', 18, 2_050, {
+    ev('tool/result', 20, 2_050, {
       turn: 2,
       step: 7,
       message: { toolCallId: 'c7', content: [{ type: 'text', text: 'completed' }] },
@@ -822,7 +856,7 @@ export function selftest() {
   failures = selftestCheck(
     failures,
     'selftest: successful subagents and task-bearing messages are dispatches',
-    analysis.dispatches.length === 5,
+    analysis.dispatches.length === 6,
     JSON.stringify(analysis.dispatches.map((call) => call.name)),
   )
   failures = selftestCheck(
@@ -839,7 +873,7 @@ export function selftest() {
   failures = selftestCheck(
     failures,
     'selftest: a repeated dispatch is reported',
-    analysis.duplicateDispatches === 2,
+    analysis.duplicateDispatches === 4,
   )
   failures = selftestCheck(
     failures,
@@ -849,9 +883,10 @@ export function selftest() {
   )
   failures = selftestCheck(
     failures,
-    'selftest: a repeated delivery for the same child is not counted twice',
-    analysis.duplicateDeliveries === 1,
-    String(analysis.duplicateDeliveries),
+    'selftest: a repeated delivery is not counted twice',
+    analysis.duplicateDeliveries === 2 &&
+      analysis.collected.filter((entry) => entry === 'message:reviewer').length === 1,
+    JSON.stringify({ duplicates: analysis.duplicateDeliveries, collected: analysis.collected }),
   )
   failures = selftestCheck(
     failures,
@@ -1105,7 +1140,13 @@ function runRow(run) {
     run.task,
     String(run.repeat),
     analysis === undefined ? '?' : String(analysis.teamOn),
-    analysis === undefined ? '?' : String(analysis.guidancePresent),
+    analysis === undefined
+      ? '?'
+      : analysis.guidanceSource === 'earlier snapshot'
+        ? 'earlier'
+        : analysis.guidanceSource === 'measured'
+          ? 'measured'
+          : 'none',
     analysis === undefined ? '?' : String(analysis.boardCreates),
     analysis === undefined ? '?' : String(analysis.dispatches.length),
     first === null || first === undefined
