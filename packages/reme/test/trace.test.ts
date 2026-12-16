@@ -301,7 +301,8 @@ describe('buildTracePayload', () => {
     })
 
     expect(payload?.calls[0]?.truncated).toBe(true)
-    expect(Array.from(payload?.calls[0]?.result ?? '').length).toBe(10)
+    expect(payload?.calls[0]?.result.endsWith('…')).toBe(true)
+    expect(JSON.stringify(payload?.calls[0]?.result ?? '').length).toBeLessThanOrEqual(10)
   })
 
   it('clips a call to the remaining total budget instead of dropping it', () => {
@@ -720,7 +721,7 @@ describe('exact budget boundaries', () => {
     }
   })
 
-  it('publishes a clipped call when the total budget is one character', () => {
+  it('drops the call when the total budget cannot hold two empty serialized fields', () => {
     const payload = buildTracePayload({
       calls: [traceCall({ arguments: 'A', result: 'B' })],
       turn: 3,
@@ -728,10 +729,267 @@ describe('exact budget boundaries', () => {
       limits: { ...LIMITS, maxItemChars: 100, maxTotalChars: 1 },
     })
 
+    expect(payload).toBeUndefined()
+  })
+
+  it('keeps a clipped call when the total budget fits two empty fields', () => {
+    const payload = buildTracePayload({
+      calls: [traceCall({ arguments: 'A', result: 'B' })],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 100, maxTotalChars: 4 },
+    })
+
     expect(payload?.calls).toHaveLength(1)
     expect(payload?.calls[0]?.truncated).toBe(true)
-    expect(
-      Array.from((payload?.calls[0]?.arguments ?? '') + (payload?.calls[0]?.result ?? '')).length,
-    ).toBeLessThanOrEqual(1)
+    expect(payload?.calls[0]?.arguments).toBe('')
+    expect(payload?.calls[0]?.result).toBe('')
+    expect(JSON.stringify(payload?.calls ?? []).length).toBeGreaterThan(4)
+  })
+})
+
+describe('serialized JSON budgets', () => {
+  it('keeps a quoted or emoji error code within the serialized field budget', () => {
+    for (const code of ['"'.repeat(256), '😀'.repeat(256)]) {
+      for (const limit of [64, 128]) {
+        const payload = buildTracePayload({
+          calls: [
+            traceCall({
+              status: 'error',
+              arguments: '',
+              result: '',
+              error: { name: 'BashError', code, reason: 'failed' },
+            }),
+          ],
+          turn: 3,
+          sessionId: 's',
+          limits: { ...LIMITS, maxItemChars: limit, maxTotalChars: 1000 },
+        })
+        const [entry] = payload?.calls ?? []
+        const error = entry?.error
+
+        expect(error).not.toBeNull()
+        expect(JSON.stringify(error).length).toBeLessThanOrEqual(limit)
+        expect(error?.code.endsWith('…')).toBe(true)
+        expect(entry?.truncated).toBe(true)
+        expect(() => {
+          JSON.parse(JSON.stringify(payload))
+        }).not.toThrow()
+      }
+    }
+  })
+
+  it('keeps a quoted or emoji error name within the serialized field budget', () => {
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          status: 'error',
+          arguments: '',
+          result: '',
+          error: { name: '"'.repeat(256), code: 'E' },
+        }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 64, maxTotalChars: 500 },
+    })
+    const error = payload?.calls[0]?.error
+
+    expect(error).not.toBeNull()
+    expect(JSON.stringify(error).length).toBeLessThanOrEqual(64)
+    expect(error?.name.endsWith('…')).toBe(true)
+    expect(error?.code).toBe('E')
+  })
+
+  it('keeps quoted and emoji text fields within the serialized field budget', () => {
+    for (const text of ['"'.repeat(256), '😀'.repeat(256)]) {
+      for (const limit of [64, 128]) {
+        const payload = buildTracePayload({
+          calls: [traceCall({ arguments: text, result: text })],
+          turn: 3,
+          sessionId: 's',
+          limits: { ...LIMITS, maxItemChars: limit, maxTotalChars: 10_000 },
+        })
+        const [entry] = payload?.calls ?? []
+
+        for (const field of [entry?.arguments ?? '', entry?.result ?? '']) {
+          expect(JSON.stringify(field).length).toBeLessThanOrEqual(limit)
+          expect(field.endsWith('…')).toBe(true)
+        }
+        expect(entry?.truncated).toBe(true)
+      }
+    }
+  })
+
+  it('bounds the serialized total budget and records dropped calls as gaps', () => {
+    const emoji = '😀'.repeat(50)
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({ callId: 'call-a', arguments: '', result: emoji }),
+        traceCall({ callId: 'call-b', arguments: '', result: emoji }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 200, maxTotalChars: 79 },
+    })
+    const [entry] = payload?.calls ?? []
+    const serializedResult = JSON.stringify(entry?.result ?? '').length
+
+    expect(payload?.calls.map((item) => item.call_id)).toEqual(['call-a'])
+    expect(serializedResult).toBeLessThanOrEqual(79)
+    expect(entry?.result.endsWith('…')).toBe(true)
+    expect(entry?.truncated).toBe(true)
+    expect(payload?.gaps).toEqual(['call-b'])
+  })
+
+  it('clips text before dropping meta or error and keeps the call within the total budget', () => {
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          arguments: '',
+          result: 'x'.repeat(100),
+          status: 'error',
+          error: { name: 'E', code: 'C' },
+          meta: { path: '/work' },
+        }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 1000, maxTotalChars: 80 },
+    })
+    const [entry] = payload?.calls ?? []
+    const errorSize = JSON.stringify({ name: 'E', code: 'C' }).length
+    const metaSize = JSON.stringify({ path: '/work' }).length
+    const textBudget = 80 - errorSize - metaSize - 4
+
+    expect(entry?.error).toEqual({ name: 'E', code: 'C' })
+    expect(entry?.meta).toEqual({ path: '/work' })
+    expect(JSON.stringify(entry?.result ?? '').length).toBeLessThanOrEqual(textBudget + 2)
+    expect(entry?.result.endsWith('…')).toBe(true)
+    expect(entry?.truncated).toBe(true)
+  })
+
+  it('drops meta and error before dropping the call when the total budget runs short', () => {
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          arguments: 'A',
+          result: 'B',
+          status: 'error',
+          error: { name: 'E', code: 'C' },
+          meta: { blob: 'm'.repeat(40) },
+        }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 1000, maxTotalChars: 10 },
+    })
+    const [entry] = payload?.calls ?? []
+
+    expect(entry?.error).toBeNull()
+    expect(entry?.meta).toBeUndefined()
+    expect(entry?.arguments).toBe('A')
+    expect(entry?.result).toBe('B')
+    expect(entry?.truncated).toBe(true)
+  })
+
+  it('counts error and meta toward the total budget before dropping a later call', () => {
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          callId: 'call-a',
+          arguments: '😀'.repeat(20),
+          result: '"'.repeat(20),
+          status: 'error',
+          error: { name: 'E', code: 'C' },
+          meta: { blob: '😀'.repeat(20) },
+        }),
+        traceCall({ callId: 'call-b', arguments: 'x', result: 'y' }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 200, maxTotalChars: 100 },
+    })
+    const kept = payload?.calls ?? []
+    const spent = kept.reduce((sum, entry) => {
+      const errorSize = entry.error === null ? 0 : JSON.stringify(entry.error).length
+      const metaSize = entry.meta === undefined ? 0 : JSON.stringify(entry.meta).length
+      const textSize = JSON.stringify(entry.arguments).length + JSON.stringify(entry.result).length
+      return sum + textSize + errorSize + metaSize
+    }, 0)
+
+    expect(kept.map((entry) => entry.call_id)).toEqual(['call-a'])
+    expect(spent).toBeLessThanOrEqual(100)
+    expect(payload?.gaps).toEqual(['call-b'])
+  })
+
+  it('keeps redaction rules and markers when serialized clipping shortens text', () => {
+    const secret = 'sk-live-ABCDEF0123456789'
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          arguments: `😀 ${secret} ${'"'.repeat(200)}`,
+          result: '"'.repeat(200),
+        }),
+      ],
+      turn: 3,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 64, maxTotalChars: 1000 },
+    })
+    const [entry] = payload?.calls ?? []
+    const serialized = JSON.stringify(payload)
+
+    expect(serialized).not.toContain(secret)
+    expect(entry?.arguments).toContain('<redacted:key-prefix>')
+    expect(entry?.redactions).toEqual(['key-prefix'])
+    expect(payload?.redactions).toEqual(['key-prefix'])
+    expect(entry?.truncated).toBe(true)
+  })
+})
+
+describe('serialized budgets after the closing review', () => {
+  it('clips plain text whose serialized value would exceed the field budget', () => {
+    for (const limit of [64, 128]) {
+      const payload = buildTracePayload({
+        calls: [traceCall({ arguments: '', result: 'x'.repeat(limit) })],
+        turn: 1,
+        sessionId: 's',
+        limits: { ...LIMITS, maxItemChars: limit, maxTotalChars: 10_000 },
+      })
+      const field = payload?.calls[0]?.result ?? ''
+
+      expect(JSON.stringify(field).length).toBeLessThanOrEqual(limit)
+      expect(field.endsWith('…')).toBe(true)
+    }
+  })
+
+  it('keeps the sum of serialized field values within the total budget', () => {
+    const payload = buildTracePayload({
+      calls: [
+        traceCall({
+          callId: 'call-a',
+          arguments: '😀'.repeat(80),
+          result: '"'.repeat(80),
+          status: 'error',
+          error: { name: 'E', code: 'C' },
+          meta: { blob: 'm'.repeat(20) },
+        }),
+      ],
+      turn: 1,
+      sessionId: 's',
+      limits: { ...LIMITS, maxItemChars: 1000, maxTotalChars: 320 },
+    })
+    const [entry] = payload?.calls ?? []
+    const spent =
+      JSON.stringify(entry?.arguments ?? '').length +
+      JSON.stringify(entry?.result ?? '').length +
+      (entry?.error === null ? 0 : JSON.stringify(entry?.error).length) +
+      (entry?.meta === undefined ? 0 : JSON.stringify(entry?.meta).length)
+
+    expect(spent).toBeLessThanOrEqual(320)
+    expect(entry?.truncated).toBe(true)
+    expect(() => {
+      JSON.parse(JSON.stringify(payload))
+    }).not.toThrow()
   })
 })

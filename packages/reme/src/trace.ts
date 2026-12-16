@@ -172,43 +172,88 @@ function redactJson(value: unknown): { value: unknown; rules: string[] } {
   return { value, rules: [] }
 }
 
+/** Serialized length of a JSON value; budgets compare against this. */
+function jsonLength(value: unknown): number {
+  const serialized = JSON.stringify(value)
+  return serialized === undefined ? 0 : serialized.length
+}
+
+/** JSON-escaped length of a string's contents; inner error fields add no quotes. */
+function escapedLength(value: unknown): number {
+  return Math.max(0, jsonLength(value) - 2)
+}
+
+/**
+ * Keep the longest code-point prefix whose whole JSON value fits `limit`.
+ * Quotes and escape sequences count, because the published field is the
+ * serialized string, not only the characters it carries.
+ */
+function clipSerialized(text: string, limit: number): { text: string; truncated: boolean } {
+  if (jsonLength(text) <= limit) return { text, truncated: false }
+  const contentBudget = limit - 3
+  if (contentBudget < 1) return { text: '', truncated: true }
+  let used = 0
+  let kept = ''
+  for (const point of text) {
+    const cost = escapedLength(point)
+    if (used + cost > contentBudget) break
+    kept += point
+    used += cost
+  }
+  return { text: `${kept}…`, truncated: true }
+}
+
+function fitErrorFields(name: string, code: string, room: number): { name: string; code: string } {
+  const nameLength = escapedLength(name)
+  const codeLength = escapedLength(code)
+  if (nameLength + codeLength <= room) return { name, code }
+  if (room <= 0) return { name: '', code: '' }
+  if (codeLength <= room - 1) return { name: clipSerialized(name, room - codeLength).text, code }
+  if (nameLength <= room - 1) return { name, code: clipSerialized(code, room - nameLength).text }
+  const nameRoom = Math.max(1, Math.floor(room / 2))
+  const codeRoom = room - nameRoom
+  return {
+    name: clipSerialized(name, nameRoom).text,
+    code: clipSerialized(code, codeRoom).text,
+  }
+}
+
 function clipError(
   error: TraceCallPayload['error'],
   limit: number,
 ): { value: TraceCallPayload['error']; truncated: boolean } {
-  if (error === null || JSON.stringify(error).length <= limit)
-    return { value: error, truncated: false }
-  const minimal = JSON.stringify({ name: '', code: '' }).length
-  if (minimal > limit) return { value: null, truncated: true }
-  const withoutReason = error.reason === undefined ? error : { name: error.name, code: error.code }
-  if (JSON.stringify(withoutReason).length <= limit)
-    return { value: withoutReason, truncated: true }
-  const room = Math.max(0, limit - minimal)
-  const code = clip(error.code, Math.min(error.code.length, room)).text
-  const nameRoom = Math.max(0, room - code.length)
-  return { value: { name: clip(error.name, nameRoom).text, code }, truncated: true }
+  if (error === null) return { value: null, truncated: false }
+  if (jsonLength(error) <= limit) return { value: error, truncated: false }
+  const overhead = jsonLength({ name: '', code: '' })
+  if (limit < overhead + 2) return { value: null, truncated: true }
+  if (error.reason !== undefined) {
+    const withoutReason = { name: error.name, code: error.code }
+    if (jsonLength(withoutReason) <= limit) return { value: withoutReason, truncated: true }
+  }
+  const fields = fitErrorFields(error.name, error.code, limit - overhead)
+  return { value: { name: fields.name, code: fields.code }, truncated: true }
 }
 
+const EMPTY_TEXT_COST = 4
+
+/**
+ * Fit both text fields into one content budget; every call first spends
+ * EMPTY_TEXT_COST because two serialized empty strings carry their quotes.
+ */
 function fitTexts(
   argumentsText: string,
   resultText: string,
-  budget: number,
-): { arguments: string; result: string } {
-  const args = Array.from(argumentsText)
-  const result = Array.from(resultText)
-  if (args.length + result.length <= budget) return { arguments: argumentsText, result: resultText }
-  const resultRoom = Math.min(result.length, Math.max(0, budget))
-  const keptResult = clip(resultText, resultRoom).text
-  const argumentRoom = Math.max(0, budget - Array.from(keptResult).length)
-  return { arguments: clip(argumentsText, argumentRoom).text, result: keptResult }
-}
-
-function clip(text: string, limit: number): { text: string; truncated: boolean } {
-  const points = Array.from(text)
-  if (points.length <= limit) return { text, truncated: false }
-  if (limit <= 0) return { text: '', truncated: true }
-  if (limit === 1) return { text: '…', truncated: true }
-  return { text: `${points.slice(0, limit - 1).join('')}…`, truncated: true }
+  contentBudget: number,
+): { arguments: string; result: string; truncated: boolean } {
+  const resultRoom = Math.min(escapedLength(resultText), Math.max(0, contentBudget))
+  const keptResult = clipSerialized(resultText, resultRoom + 2)
+  const argumentRoom = Math.max(0, contentBudget - escapedLength(keptResult.text))
+  const keptArguments = clipSerialized(argumentsText, argumentRoom + 2)
+  return {
+    arguments: keptArguments.text,
+    result: keptResult.text,
+    truncated: keptArguments.truncated || keptResult.truncated,
+  }
 }
 
 /**
@@ -348,69 +393,79 @@ export function buildTracePayload(input: {
   readonly limits: TraceLimits
 }): TracePayload | undefined {
   if (input.calls.length === 0) return undefined
+  const ordered = input.calls.toSorted(compareCalls)
   const calls: TraceCallPayload[] = []
   const gaps: string[] = []
   const rules = new Set<string>()
   let total = 0
-  for (const call of input.calls.toSorted(compareCalls)) {
+  for (const [index, call] of ordered.entries()) {
     if (calls.length >= input.limits.maxCalls) {
       gaps.push(call.callId)
       continue
+    }
+    const remaining = input.limits.maxTotalChars - total
+    if (remaining <= 0) {
+      for (const dropped of ordered.slice(index)) gaps.push(dropped.callId)
+      break
     }
     const redactedArguments = redactText(call.arguments)
     const redactedResult = redactText(call.result)
     const redactedError = call.error === undefined ? undefined : redactJson(call.error)
     const redactedMeta = call.meta === undefined ? undefined : redactJson(call.meta)
-    const clippedArguments = clip(redactedArguments.text, input.limits.maxItemChars)
-    const clippedResult = clip(redactedResult.text, input.limits.maxItemChars)
-    let meta = redactedMeta?.value
-    let metaTruncated = false
-    if (meta !== undefined && JSON.stringify(meta).length > input.limits.maxItemChars) {
-      meta = undefined
-      metaTruncated = true
-    }
-    const boundedError = clipError(traceError(redactedError?.value), input.limits.maxItemChars)
-    let errorValue = boundedError.value
-    let errorTruncated = boundedError.truncated
+    const clippedArguments = clipSerialized(redactedArguments.text, input.limits.maxItemChars)
+    const clippedResult = clipSerialized(redactedResult.text, input.limits.maxItemChars)
     let argumentText = clippedArguments.text
     let resultText = clippedResult.text
     let textTruncated = clippedArguments.truncated || clippedResult.truncated
-    let errorSize = errorValue === null ? 0 : JSON.stringify(errorValue).length
-    let callSize = Array.from(argumentText).length + Array.from(resultText).length + errorSize
-    if (meta !== undefined) callSize += JSON.stringify(meta).length
-    const remaining = input.limits.maxTotalChars - total
-    if (errorSize > remaining) {
-      errorValue = null
-      errorTruncated = true
-      errorSize = 0
-      callSize = Array.from(argumentText).length + Array.from(resultText).length
-    }
-    if (callSize > remaining && meta !== undefined) {
+    const boundedError = clipError(traceError(redactedError?.value), input.limits.maxItemChars)
+    let errorValue = boundedError.value
+    let errorTruncated = boundedError.truncated
+    let meta = redactedMeta?.value
+    let metaTruncated = false
+    if (meta !== undefined && jsonLength(meta) > input.limits.maxItemChars) {
       meta = undefined
-      callSize -= 0
+      metaTruncated = true
     }
+    let errorSize = errorValue === null ? 0 : jsonLength(errorValue)
+    let metaSize = meta === undefined ? 0 : jsonLength(meta)
+    if (errorSize + metaSize > remaining) {
+      if (errorValue !== null && errorSize > remaining) {
+        errorValue = null
+        errorTruncated = true
+        errorSize = 0
+      }
+      if (meta !== undefined && errorSize + metaSize > remaining) {
+        meta = undefined
+        metaTruncated = true
+        metaSize = 0
+      }
+    }
+    const fitted = fitTexts(
+      argumentText,
+      resultText,
+      Math.max(0, remaining - errorSize - metaSize - EMPTY_TEXT_COST),
+    )
+    argumentText = fitted.arguments
+    resultText = fitted.result
+    textTruncated = textTruncated || fitted.truncated
+    const callSize =
+      EMPTY_TEXT_COST +
+      escapedLength(argumentText) +
+      escapedLength(resultText) +
+      errorSize +
+      metaSize
     if (callSize > remaining) {
-      const textBudget = Math.max(0, remaining - errorSize)
-      const fitted = fitTexts(argumentText, resultText, textBudget)
-      argumentText = fitted.arguments
-      resultText = fitted.result
-      textTruncated = true
-      callSize = Array.from(argumentText).length + Array.from(resultText).length + errorSize
-    }
-    if (callSize > remaining || remaining <= 0) {
-      for (const dropped of input.calls.toSorted(compareCalls).slice(calls.length))
-        gaps.push(dropped.callId)
+      for (const dropped of ordered.slice(index)) gaps.push(dropped.callId)
       break
     }
     total += callSize
-    for (const rule of [
+    const callRules = [
       ...redactedArguments.rules,
       ...redactedResult.rules,
       ...(redactedError?.rules ?? []),
       ...(redactedMeta?.rules ?? []),
-    ]) {
-      rules.add(rule)
-    }
+    ]
+    for (const rule of callRules) rules.add(rule)
     calls.push({
       call_id: call.callId,
       name: call.name,
@@ -424,12 +479,7 @@ export function buildTracePayload(input: {
       result: resultText,
       error: errorValue ?? null,
       ...(meta === undefined ? {} : { meta }),
-      redactions: [
-        ...redactedArguments.rules,
-        ...redactedResult.rules,
-        ...(redactedError?.rules ?? []),
-        ...(redactedMeta?.rules ?? []),
-      ].filter((rule, index, all) => all.indexOf(rule) === index),
+      redactions: callRules.filter((rule, ruleIndex, all) => all.indexOf(rule) === ruleIndex),
       truncated: textTruncated || metaTruncated || errorTruncated,
     })
     if (call.endedAt === undefined) gaps.push(call.callId)
