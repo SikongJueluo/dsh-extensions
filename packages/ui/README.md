@@ -109,6 +109,15 @@ they serve Storybook and the jsdom tests and never reach a production bundle.
    while the module materializes; the DSH loader claims that tag and removes
    it when the plugin is disabled or reloaded. Do not ship a CSS asset next to
    `client.js`.
+9. **Build for the server render too.** `pnpm check:client` materializes every
+   registered slot component through `react-dom/server`, so a
+   `useSyncExternalStore` subscription needs its third `getServerSnapshot`
+   argument (the same reader is fine when the store exists only in the
+   browser). jsdom, by contrast, ignores CSS when deciding focusability:
+   `focus()` moves into a `visibility: hidden` subtree. A component test that
+   asserts focus must guard hidden ancestors (see
+   `packages/reme/test/recall-popover.test.mjs`); otherwise only the browser
+   acceptance catches that defect.
 
 ## Client build
 

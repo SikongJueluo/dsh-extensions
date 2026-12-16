@@ -8,6 +8,21 @@ import { RecallPopover } from '../src/client/recall-popover.tsx'
 import { messages } from '../src/client/messages.ts'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+function hiddenAncestor(element) {
+  for (let node = element; node !== null; node = node.parentElement) {
+    const style = node.style
+    if (style.display === 'none' || style.visibility === 'hidden') return true
+  }
+  return false
+}
+
+const nativeFocus = window.HTMLElement.prototype.focus
+window.HTMLElement.prototype.focus = function focus(...args) {
+  if (hiddenAncestor(this)) return
+  nativeFocus.apply(this, args)
+}
+
 window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
 
 class ResizeObserverStub {
@@ -499,4 +514,16 @@ it('closes with Escape while the trigger keeps focus', async () => {
   })
   expect(panel()).toBeNull()
   expect(document.activeElement).toBe(button)
+})
+
+it('keeps focus out of a hidden subtree like a browser does', () => {
+  const wrapper = document.createElement('div')
+  wrapper.style.visibility = 'hidden'
+  const button = document.createElement('button')
+  button.textContent = 'hidden'
+  wrapper.append(button)
+  document.body.append(wrapper)
+  button.focus()
+  expect(document.activeElement).not.toBe(button)
+  wrapper.remove()
 })

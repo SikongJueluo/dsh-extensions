@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useRef, type RefObject } from 'react'
 import type { Meta, StoryObj } from '@storybook/react-vite'
-import { ICON_SYMBOLS } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionEventWindow } from '@deepseek-ai/dsh-api-session-controller/client'
 import { storyWindow, type StoryFragment } from '../../test/support/story-window'
 import { messages, type RecallT } from './messages'
@@ -12,48 +11,10 @@ const SESSION_ID = 'story-session'
 
 const MESSAGE_ID = 'story-message'
 
-const SVG_NS = 'http://www.w3.org/2000/svg'
-
-const STORY_ICONS = [
-  'dsw-icon-close-outline-regular',
-  'dsw-icon-context-injection-outline-regular',
-] as const satisfies readonly (keyof typeof ICON_SYMBOLS)[]
-
-const DROPPED_ATTRIBUTES = new Set(['width', 'height', 'xmlns', 'class', 'aria-hidden'])
-
 interface DemoProps {
   readonly fragments: readonly StoryFragment[]
   readonly open: boolean
   readonly language: 'en' | 'zh'
-}
-
-/** Stand-in for the host document icon sprite that Storybook does not load. */
-function IconSprite() {
-  const host = useRef<SVGSVGElement>(null)
-  useEffect(() => {
-    const sprite = host.current
-    if (sprite === null) return
-    for (const id of STORY_ICONS) {
-      const root = new DOMParser().parseFromString(
-        ICON_SYMBOLS[id],
-        'image/svg+xml',
-      ).documentElement
-      const symbol = document.createElementNS(SVG_NS, 'symbol')
-      for (const { name, value } of root.attributes) {
-        if (!DROPPED_ATTRIBUTES.has(name)) symbol.setAttribute(name, value)
-      }
-      symbol.id = id
-      symbol.append(...[...root.childNodes].map((node) => document.importNode(node, true)))
-      sprite.append(symbol)
-    }
-  }, [])
-  return (
-    <svg
-      ref={host}
-      aria-hidden="true"
-      style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden' }}
-    />
-  )
 }
 
 function translator(language: DemoProps['language']): RecallT {
@@ -94,7 +55,6 @@ function Demo({ fragments, open, language }: DemoProps) {
   }, [open])
   return (
     <div className="dshx:relative dshx:flex dshx:w-full dshx:max-w-[600px] dshx:flex-col dshx:gap-4 dshx:py-4">
-      <IconSprite />
       <p className="dshx:m-0 dshx:text-[13px] dshx:leading-6 dshx:text-fg-secondary">
         {language === 'zh'
           ? '助手回复占位：这一段用来观察浮层与聊天内容的相对位置，浮层打开时不应推挤正文。'
