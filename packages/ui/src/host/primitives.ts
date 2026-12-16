@@ -5,6 +5,8 @@ export {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseFillRegular,
+  IconCloseOutlineRegular,
+  IconContextInjectionOutlineRegular,
   IconDataOutlineRegular,
   IconWarningOutlineRegular,
   Input,

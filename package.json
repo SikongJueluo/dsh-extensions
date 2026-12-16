@@ -37,7 +37,8 @@
     "accept:reme-ingest": "node scripts/reme-ingest-accept.mjs",
     "session-log": "node scripts/session-log.mjs",
     "shot": "node scripts/story-shot.mjs",
-    "accept:reme-trace": "node scripts/reme-trace-accept.mjs"
+    "accept:reme-trace": "node scripts/reme-trace-accept.mjs",
+    "accept:reme-recall": "node scripts/reme-recall-accept.mjs"
   },
   "devDependencies": {
     "@storybook/react-vite": "catalog:",

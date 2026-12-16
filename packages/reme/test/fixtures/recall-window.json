@@ -1,0 +1,696 @@
+{
+  "sessionId": "session-12e54efb-a5df-40f9-80e1-599d91b07030",
+  "turns": [
+    {
+      "turn": 1,
+      "messageId": "e94692e1-8c74-4ff6-8e47-a14b0c4f654c",
+      "injection": {
+        "seq": 11,
+        "summary": "ReMe 召回 3 条记忆"
+      }
+    },
+    {
+      "turn": 2,
+      "messageId": "b5d0f30e-5c56-4e80-9e79-849d9af7230b",
+      "injection": {
+        "seq": 24,
+        "summary": "ReMe 召回 2 条记忆"
+      }
+    },
+    {
+      "turn": 3,
+      "messageId": "58fa13fb-a3f7-4032-9a71-34a676098a49",
+      "injection": null
+    }
+  ],
+  "entries": [
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/start",
+        "seq": 4,
+        "time": 1797424264822,
+        "data": {
+          "turn": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/start",
+        "seq": 6,
+        "time": 1797424264931,
+        "data": {
+          "turn": 1,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 8,
+        "time": 1797424264935,
+        "data": {
+          "content": [
+            {
+              "type": "text",
+              "text": "alpha 标记"
+            }
+          ],
+          "source": {
+            "kind": "user"
+          },
+          "role": "user",
+          "id": "395f9baf-d6e7-4ece-86a3-87566fd44e25"
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 11,
+        "time": 1797424264936,
+        "data": {
+          "content": [
+            {
+              "type": "text",
+              "text": "[ReMe] 以下片段来自长期记忆，可能与当前对话相关；引用时带上路径与行号。\n- daily/2026-12-16/alpha.md:3-9\nALPHA-FIRST 第一条记忆正文，包含足够多的文字来验证裁剪行为。ALPHA-FIRST 第一条记忆正文，包含足够多的文字来验证裁剪行为。\n- projects/alpha/notes.md:40-62\nALPHA-SECOND 第二条记忆 很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长…\n- projects/alpha/over.md:1-5\nALPHA-OVER 预算之外的记忆。ALPHA-OVER 预算之外的记忆。ALPHA-OVER 预算之外的记忆。ALPHA-OVER 预算之外的记忆。ALP…"
+            }
+          ],
+          "source": {
+            "kind": "reme-memory",
+            "form": "recall",
+            "summary": "ReMe 召回 3 条记忆"
+          },
+          "role": "user",
+          "id": "8b6a6319-c44e-496d-870c-834dce6b6623"
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "assistant/message",
+        "seq": 15,
+        "time": 1797424264950,
+        "data": {
+          "turn": 1,
+          "step": 1,
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "FAKE_ACK:alpha 标记"
+              }
+            ],
+            "source": {
+              "kind": "model",
+              "provider": "reme-fake",
+              "model": "reme-fake"
+            },
+            "id": "e94692e1-8c74-4ff6-8e47-a14b0c4f654c"
+          },
+          "usage": {
+            "inputTokens": 1,
+            "outputTokens": 1
+          },
+          "stream": [
+            {
+              "type": "chunk",
+              "time": 1797424264949,
+              "chunk": {
+                "type": "block-start",
+                "index": 0,
+                "blockType": "text"
+              }
+            },
+            {
+              "type": "text-chunks",
+              "time0": 1797424264949,
+              "index": 0,
+              "dt": [],
+              "texts": ["FAKE_ACK:alpha 标记"]
+            },
+            {
+              "type": "chunk",
+              "time": 1797424264949,
+              "chunk": {
+                "type": "block-end",
+                "index": 0,
+                "block": {
+                  "type": "text",
+                  "text": "FAKE_ACK:alpha 标记"
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424264949,
+              "chunk": {
+                "type": "usage",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424264949,
+              "chunk": {
+                "type": "finish",
+                "reason": {
+                  "kind": "stop"
+                }
+              }
+            }
+          ]
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/end",
+        "seq": 16,
+        "time": 1797424264950,
+        "data": {
+          "turn": 1,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/end",
+        "seq": 17,
+        "time": 1797424264951,
+        "data": {
+          "turn": 1,
+          "reason": {
+            "kind": "completed"
+          }
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/start",
+        "seq": 20,
+        "time": 1797424266450,
+        "data": {
+          "turn": 2
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/start",
+        "seq": 22,
+        "time": 1797424266523,
+        "data": {
+          "turn": 2,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 23,
+        "time": 1797424266524,
+        "data": {
+          "content": [
+            {
+              "type": "text",
+              "text": "beta 标记，请先走一步工具再回答"
+            }
+          ],
+          "source": {
+            "kind": "user"
+          },
+          "role": "user",
+          "id": "effa2b61-d15e-40c3-af1b-8b601530e4f2"
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 24,
+        "time": 1797424266525,
+        "data": {
+          "content": [
+            {
+              "type": "text",
+              "text": "[ReMe] 以下片段来自长期记忆，可能与当前对话相关；引用时带上路径与行号。\n- daily/2026-12-16/beta.md:1-2\nBETA-ONE 第二条用户消息对应的记忆。\n- projects/beta/two.md:7-8\nBETA-TWO 同一轮的第二个片段。"
+            }
+          ],
+          "source": {
+            "kind": "reme-memory",
+            "form": "recall",
+            "summary": "ReMe 召回 2 条记忆"
+          },
+          "role": "user",
+          "id": "1abbe58e-774f-4a37-8ef6-74f508bdb7ce"
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "assistant/message",
+        "seq": 26,
+        "time": 1797424266533,
+        "data": {
+          "turn": 2,
+          "step": 1,
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "tool-call",
+                "id": "call-reme-step-1",
+                "name": "reme_step_probe",
+                "arguments": "{}"
+              }
+            ],
+            "source": {
+              "kind": "model",
+              "provider": "reme-fake",
+              "model": "reme-fake"
+            },
+            "id": "a215c9c1-dc13-4af8-a2a4-2c51f334f1f7"
+          },
+          "usage": {
+            "inputTokens": 1,
+            "outputTokens": 1
+          },
+          "stream": [
+            {
+              "type": "chunk",
+              "time": 1797424266532,
+              "chunk": {
+                "type": "block-start",
+                "index": 0,
+                "blockType": "tool-call"
+              }
+            },
+            {
+              "type": "tool-call-chunks",
+              "time0": 1797424266532,
+              "index": 0,
+              "dt": [],
+              "id": "call-reme-step-1",
+              "name": "reme_step_probe",
+              "args": ["{}"]
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266532,
+              "chunk": {
+                "type": "block-end",
+                "index": 0,
+                "block": {
+                  "type": "tool-call",
+                  "id": "call-reme-step-1",
+                  "name": "reme_step_probe",
+                  "arguments": "{}"
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266532,
+              "chunk": {
+                "type": "usage",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266532,
+              "chunk": {
+                "type": "finish",
+                "reason": {
+                  "kind": "tool-calls"
+                }
+              }
+            }
+          ]
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "tool/call",
+        "seq": 27,
+        "time": 1797424266533,
+        "data": {
+          "turn": 2,
+          "step": 1,
+          "callId": "call-reme-step-1",
+          "name": "reme_step_probe",
+          "arguments": "{}"
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "tool/result",
+        "seq": 28,
+        "time": 1797424266540,
+        "data": {
+          "turn": 2,
+          "step": 1,
+          "message": {
+            "role": "tool",
+            "source": {
+              "kind": "tool",
+              "callId": "call-reme-step-1"
+            },
+            "toolCallId": "call-reme-step-1",
+            "content": [
+              {
+                "type": "text",
+                "text": "probe ok"
+              }
+            ],
+            "isError": false,
+            "id": "ea70ce81-8877-437a-9012-2b941844d2a9"
+          }
+        },
+        "sourceEventSeqs": [27],
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/end",
+        "seq": 29,
+        "time": 1797424266540,
+        "data": {
+          "turn": 2,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/start",
+        "seq": 30,
+        "time": 1797424266549,
+        "data": {
+          "turn": 2,
+          "step": 2
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "assistant/message",
+        "seq": 31,
+        "time": 1797424266555,
+        "data": {
+          "turn": 2,
+          "step": 2,
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "FAKE_ACK:beta 标记，请先走一步工具再回答"
+              }
+            ],
+            "source": {
+              "kind": "model",
+              "provider": "reme-fake",
+              "model": "reme-fake"
+            },
+            "id": "b5d0f30e-5c56-4e80-9e79-849d9af7230b"
+          },
+          "usage": {
+            "inputTokens": 1,
+            "outputTokens": 1
+          },
+          "stream": [
+            {
+              "type": "chunk",
+              "time": 1797424266554,
+              "chunk": {
+                "type": "block-start",
+                "index": 0,
+                "blockType": "text"
+              }
+            },
+            {
+              "type": "text-chunks",
+              "time0": 1797424266554,
+              "index": 0,
+              "dt": [],
+              "texts": ["FAKE_ACK:beta 标记，请先走一步工具再回答"]
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266554,
+              "chunk": {
+                "type": "block-end",
+                "index": 0,
+                "block": {
+                  "type": "text",
+                  "text": "FAKE_ACK:beta 标记，请先走一步工具再回答"
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266554,
+              "chunk": {
+                "type": "usage",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424266554,
+              "chunk": {
+                "type": "finish",
+                "reason": {
+                  "kind": "stop"
+                }
+              }
+            }
+          ]
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/end",
+        "seq": 32,
+        "time": 1797424266555,
+        "data": {
+          "turn": 2,
+          "step": 2
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/end",
+        "seq": 33,
+        "time": 1797424266556,
+        "data": {
+          "turn": 2,
+          "reason": {
+            "kind": "completed"
+          }
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/start",
+        "seq": 36,
+        "time": 1797424268082,
+        "data": {
+          "turn": 3
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/start",
+        "seq": 38,
+        "time": 1797424268153,
+        "data": {
+          "turn": 3,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "user/message",
+        "seq": 39,
+        "time": 1797424268154,
+        "data": {
+          "content": [
+            {
+              "type": "text",
+              "text": "gamma 标记，这次不该有记忆"
+            }
+          ],
+          "source": {
+            "kind": "user"
+          },
+          "role": "user",
+          "id": "0c530781-3e85-4673-a113-1afd1dbc3740"
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "assistant/message",
+        "seq": 41,
+        "time": 1797424268164,
+        "data": {
+          "turn": 3,
+          "step": 1,
+          "message": {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "FAKE_ACK:gamma 标记，这次不该有记忆"
+              }
+            ],
+            "source": {
+              "kind": "model",
+              "provider": "reme-fake",
+              "model": "reme-fake"
+            },
+            "id": "58fa13fb-a3f7-4032-9a71-34a676098a49"
+          },
+          "usage": {
+            "inputTokens": 1,
+            "outputTokens": 1
+          },
+          "stream": [
+            {
+              "type": "chunk",
+              "time": 1797424268163,
+              "chunk": {
+                "type": "block-start",
+                "index": 0,
+                "blockType": "text"
+              }
+            },
+            {
+              "type": "text-chunks",
+              "time0": 1797424268163,
+              "index": 0,
+              "dt": [],
+              "texts": ["FAKE_ACK:gamma 标记，这次不该有记忆"]
+            },
+            {
+              "type": "chunk",
+              "time": 1797424268163,
+              "chunk": {
+                "type": "block-end",
+                "index": 0,
+                "block": {
+                  "type": "text",
+                  "text": "FAKE_ACK:gamma 标记，这次不该有记忆"
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424268163,
+              "chunk": {
+                "type": "usage",
+                "usage": {
+                  "inputTokens": 1,
+                  "outputTokens": 1
+                }
+              }
+            },
+            {
+              "type": "chunk",
+              "time": 1797424268163,
+              "chunk": {
+                "type": "finish",
+                "reason": {
+                  "kind": "stop"
+                }
+              }
+            }
+          ]
+        },
+        "surfaceOp": "append"
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "step/end",
+        "seq": 42,
+        "time": 1797424268164,
+        "data": {
+          "turn": 3,
+          "step": 1
+        }
+      }
+    },
+    {
+      "type": "event",
+      "event": {
+        "type": "turn/end",
+        "seq": 43,
+        "time": 1797424268165,
+        "data": {
+          "turn": 3,
+          "reason": {
+            "kind": "completed"
+          }
+        }
+      }
+    }
+  ]
+}
