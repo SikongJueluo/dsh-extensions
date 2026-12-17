@@ -32,6 +32,26 @@ export type ReMeOutcome<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: string }
 
+/** A failed observer read, keeping the transport facts the page classifies on. */
+export interface ReMeReadFailure {
+  readonly ok: false
+  readonly status: number | null
+  readonly detail: string
+  readonly refused: boolean
+  readonly malformed: boolean
+}
+
+/** Outcome of one observer read. */
+export type ReMeReadOutcome<T> = { readonly ok: true; readonly value: T } | ReMeReadFailure
+
+/** One `POST /observer_usage` filter; times are ISO instants with a time zone. */
+export interface ObserverUsageFilter {
+  readonly project: string | null
+  readonly task?: 'incremental' | 'history'
+  readonly since: string
+  readonly until: string
+}
+
 /** Per-call cancellation and latency budget. */
 export interface ReMeCallOptions {
   readonly signal?: AbortSignal
@@ -41,6 +61,12 @@ export interface ReMeCallOptions {
 /** The subset of the `POST /{job}` envelope this client reads. */
 interface Envelope {
   readonly answer: string
+  readonly metadata: unknown
+}
+
+/** The untyped answer of one job, for callers that validate its own shape. */
+interface RawEnvelope {
+  readonly answer: unknown
   readonly metadata: unknown
 }
 
@@ -187,11 +213,116 @@ export class ReMeClient {
     }
   }
 
+  /**
+   * Read `POST /observer_status`; the caller owns the shape check on the answer.
+   * @param options - cancellation and per-call budget.
+   */
+  async observerStatus(options: ReMeCallOptions): Promise<ReMeReadOutcome<unknown>> {
+    return this.#read('observer_status', {}, options)
+  }
+
+  /**
+   * Read `POST /observer_usage` for one filter; an absent task or project is omitted, never blanked.
+   * @param filter - the project, task, and inclusive time window.
+   * @param options - cancellation and per-call budget.
+   */
+  async observerUsage(
+    filter: ObserverUsageFilter,
+    options: ReMeCallOptions,
+  ): Promise<ReMeReadOutcome<unknown>> {
+    const payload: Record<string, unknown> = { since: filter.since, until: filter.until }
+    if (filter.task !== undefined) payload.task = filter.task
+    if (filter.project !== null && filter.project !== '') payload.project = filter.project
+    return this.#read('observer_usage', payload, options)
+  }
+
+  async #read(
+    job: string,
+    payload: Record<string, unknown>,
+    options: ReMeCallOptions,
+  ): Promise<ReMeReadOutcome<unknown>> {
+    const timeout = AbortSignal.timeout(options.timeoutMs)
+    const signal =
+      options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    try {
+      const response = await fetch(`${this.#endpoint}/${job}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal,
+      })
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: response.status,
+          detail: await errorDetail(response),
+          refused: false,
+          malformed: false,
+        }
+      }
+      let raw: unknown
+      try {
+        raw = await response.json()
+      } catch (error) {
+        if (error instanceof SyntaxError) {
+          return {
+            ok: false,
+            status: response.status,
+            detail: 'invalid JSON response',
+            refused: false,
+            malformed: true,
+          }
+        }
+        return {
+          ok: false,
+          status: null,
+          detail: describe(error),
+          refused: false,
+          malformed: false,
+        }
+      }
+      if (!isRecord(raw)) {
+        return {
+          ok: false,
+          status: response.status,
+          detail: 'invalid JSON response',
+          refused: false,
+          malformed: true,
+        }
+      }
+      if (raw.success === false) {
+        return {
+          ok: false,
+          status: null,
+          detail: sanitize(readString(raw.error)),
+          refused: true,
+          malformed: false,
+        }
+      }
+      return { ok: true, value: raw.answer }
+    } catch (error) {
+      return { ok: false, status: null, detail: describe(error), refused: false, malformed: false }
+    }
+  }
+
   async #call(
     job: string,
     payload: Record<string, unknown>,
     options: ReMeCallOptions,
   ): Promise<ReMeOutcome<Envelope>> {
+    const outcome = await this.#callRaw(job, payload, options)
+    if (!outcome.ok) return outcome
+    return {
+      ok: true,
+      value: { answer: readString(outcome.value.answer), metadata: outcome.value.metadata },
+    }
+  }
+
+  async #callRaw(
+    job: string,
+    payload: Record<string, unknown>,
+    options: ReMeCallOptions,
+  ): Promise<ReMeOutcome<RawEnvelope>> {
     const timeout = AbortSignal.timeout(options.timeoutMs)
     const signal =
       options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
@@ -212,7 +343,7 @@ export class ReMeClient {
           error: detail === '' ? 'service refused the request' : sanitize(detail),
         }
       }
-      return { ok: true, value: { answer: readString(raw.answer), metadata: raw.metadata } }
+      return { ok: true, value: { answer: raw.answer, metadata: raw.metadata } }
     } catch (error) {
       return { ok: false, error: describe(error) }
     }

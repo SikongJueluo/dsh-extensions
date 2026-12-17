@@ -479,6 +479,7 @@ function applyTrace(options: {
       handlers.set(name, registered)
     },
     get: () => (options.rootOf === undefined ? undefined : { rootOf: options.rootOf }),
+    inject: () => undefined,
   }
   const config: Config = {
     endpoint: 'http://127.0.0.1:1',

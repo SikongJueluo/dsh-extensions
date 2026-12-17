@@ -8,6 +8,7 @@ import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { buildIngestPayload, isRootAgent, TurnBuffer, type IngestPayload } from './ingest.js'
 import { buildTracePayload, TraceBuffer, type TraceConfig } from './trace.js'
+import { registerObserverChannel } from './channel.js'
 import { ReMeClient } from './reme/client.js'
 import {
   buildRecallMessage,
@@ -79,6 +80,8 @@ export interface Config {
   readonly ingest?: Partial<IngestConfig>
   readonly trace?: Partial<TraceConfig>
 }
+
+const OBSERVER_TIMEOUT_MS = 5000
 
 export const TRACE_DEFAULTS: TraceConfig = {
   enabled: false,
@@ -281,6 +284,12 @@ export function apply(ctx: Context, config: Config, deps: ApplyDeps = {}): void 
   const logger = ctx.logger
   const client = deps.client ?? new ReMeClient(config.endpoint)
   const trace = resolveTrace(config.trace)
+
+  registerObserverChannel(ctx, {
+    endpoint: config.endpoint,
+    timeoutMs: OBSERVER_TIMEOUT_MS,
+    log: (line, ...args) => logger.debug(`dsh-reme: ${line}`, ...args),
+  })
 
   if (trace.enabled) {
     const traceBuffers = new WeakMap<object, TraceBuffer>()

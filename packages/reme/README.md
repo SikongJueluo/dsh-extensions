@@ -2,7 +2,7 @@
 
 DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe 服务检索一次工作区记忆，把命中的 Markdown 片段作为一条**非 `user` 源**的合成消息注入本轮 step。一条 Cordis 插件行（`id: reme`）。
 
-记忆本体不在这个包里，而是在 ReMe 工作区（默认 `~/.reme`）的 Markdown 文件里：可以人工编辑、`grep`、`git diff`。插件负责两件事：把每轮对话投递给写回 job（`POST /ingest_turn`），以及在每条用户消息前按项目范围召回并注入（`POST /search_scoped`）。
+记忆本体不在这个包里，而是在 ReMe 工作区（默认 `~/.reme`）的 Markdown 文件里：可以人工编辑、`grep`、`git diff`。插件负责三件事：把每轮对话投递给写回 job（`POST /ingest_turn`），在每条用户消息前按项目范围召回并注入（`POST /search_scoped`），以及在设置页只读展示记忆整理（Observer）的状态与每日预估费用。
 
 ## 依赖与默认值
 
@@ -59,6 +59,25 @@ DSH 的 ReMe 记忆接入层：每条用户消息进入模型之前，向 ReMe �
 pnpm -C packages/reme run test        # 归属解析与交互单测
 pnpm build:storybook && pnpm shot reme-recall-popover--items --theme dark
 node scripts/reme-recall-accept.mjs   # 隔离 home + 假 ReMe：三轮、翻页、刷新、离线、深浅与窄屏截图
+```
+
+## 浏览器端：记忆整理与费用（只读）
+
+设置左侧导航的「记忆」是这张只读页的入口（独立分区，不在「插件」分区的标签页下），数据来自宿主经 `endpoint` 连接读取的两个 formem 接口：
+
+- `POST /observer_status`：Observer 的启用/配置状态、模型、首次启用时间与积压。状态不是健康心跳；`answer.usage` 的累计值不当作今日费用，`answer.history.tasks` 不下发。
+- `POST /observer_usage`：按 `project`/`task`/`since`/`until` 聚合账本。`task=incremental` 是自动整理，`task=history` 是历史补处理；两端时间都包含，所以相邻自然日都按「本地零点」到「次日零点前 1µs」请求，午夜调用只计一次。
+
+口径：今日 = 今天零点至本次刷新时刻（自动 + 补处理，补处理金额单列）；日均 = 截至昨天、首次启用后最近最多 7 个完整自然日、只算自动整理，除以有完整记录的天数并标明天数（无调用的完整日也计入，记录不全的日子不按零计入）；趋势与日均同窗口、最右单列今天；本月 = 当月首日零点至本次刷新时刻的合计。金额是服务按模型价格算出的估值，按币种分别展示，不换汇、不相加；缺单价或有调用缺用量时标明不完整，不把未知显示为零。浏览器只向宿主通道 `POST /dsh-reme/observer/snapshot` 取数，不直连 ReMe 服务，也不读本地账本。
+
+项目筛选默认「全部项目」，选项来自宿主 workspace registry 里能解析出账本键（`repo:<仓库根>` / `dir:<目录>`，与 formem 的归属规则一致）的目录；状态信息始终是全局的，不随筛选变化。打开/手动刷新/切换项目时才取数，页面停留与关闭不轮询；刷新失败保留上次成功的数据并标出时间，不冒充最新。旧版 formem 没有这两个接口时页面提示接口不存在，召回与写回不受影响。
+
+开发与验收：
+
+```sh
+pnpm -C packages/reme run test              # 日边界/汇总/解析/格式与页面状态单测
+pnpm build:storybook && pnpm shot reme-observerpage--normal --theme dark --size 900x1000
+node scripts/reme-observer-accept.mjs       # 隔离 home + 假 ReMe：七组验收断言、深浅/窄屏截图与请求账本
 ```
 
 ## 降级

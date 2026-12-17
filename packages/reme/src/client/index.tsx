@@ -3,6 +3,8 @@
 import { registerMessages } from '@dsh-extensions/i18n'
 import type { DshClientContext } from '@dsh-extensions/ui'
 import { messages } from './messages'
+import { ObserverPage } from './observer'
+import { fetchSnapshot } from './observer-api'
 import { RecallPanel, RecallPopover, type SessionsLike } from './recall-popover'
 import './styles.css'
 
@@ -26,6 +28,18 @@ function apply(ctx: DshClientContext): void {
         inject: () => ({ sessions, t }),
       },
       RecallPopover,
+    )
+  })
+  ctx.slots.inject('settings.section', () => {
+    return ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: 'dsh-reme-memory',
+        order: 23,
+        label: () => t('nav'),
+        inject: () => ({ t, fetchSnapshot }),
+      },
+      ObserverPage,
     )
   })
 }

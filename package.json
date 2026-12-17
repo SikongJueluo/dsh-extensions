@@ -38,7 +38,8 @@
     "session-log": "node scripts/session-log.mjs",
     "shot": "node scripts/story-shot.mjs",
     "accept:reme-trace": "node scripts/reme-trace-accept.mjs",
-    "accept:reme-recall": "node scripts/reme-recall-accept.mjs"
+    "accept:reme-recall": "node scripts/reme-recall-accept.mjs",
+    "accept:reme-observer": "node scripts/reme-observer-accept.mjs"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-client-ui-primitives": "catalog:",
