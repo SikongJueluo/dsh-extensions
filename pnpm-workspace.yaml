@@ -9,6 +9,7 @@ catalog:
   '@types/node': ^24.10.1
   '@types/react': ^18.3.31
   '@types/react-dom': ^18.3.7
+  animejs: ^4.5.0
   class-variance-authority: ^0.7.1
   esbuild: ^0.28.2
   clsx: ^2.1.1
@@ -68,6 +69,7 @@ catalog:
   '@deepseek-ai/dsh-sandbox-policy': 0.2.2-rc.5
   '@deepseek-ai/dsh-scope': 0.2.2-rc.5
   '@deepseek-ai/dsh-session': 0.2.2-rc.5
+  '@deepseek-ai/dsh-session-persistence': 0.2.2-rc.5
   '@deepseek-ai/dsh-session-projection': 0.2.2-rc.5
   '@deepseek-ai/dsh-session-query': 0.2.2-rc.5
   '@deepseek-ai/dsh-session-title': 0.2.2-rc.5

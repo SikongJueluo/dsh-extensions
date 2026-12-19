@@ -7,6 +7,7 @@
     "packages/*/smoke.mjs",
     "packages/*/scripts/smoke-*.mjs",
     "packages/*/live-check.mjs",
+    "packages/mailbox/scripts/browser/inbox.test.tsx",
   ],
 
   "dynamicallyLoaded": ["packages/*/test/fixtures/*.mjs"],

@@ -109,6 +109,8 @@ function createDocument() {
   const appended = []
   return {
     appended,
+    addEventListener() {},
+    removeEventListener() {},
     createElement: () => fakeElement(),
     querySelector: () => null,
     head: {
@@ -298,6 +300,10 @@ for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })
         document: documentStub,
         require: checkRequire,
         console,
+        requestAnimationFrame: () => {
+          throw new Error('unexpected animation during client registration')
+        },
+        cancelAnimationFrame: () => {},
         setTimeout: () => 0,
         clearTimeout: () => {},
         setInterval: () => 0,

@@ -1,0 +1,3 @@
+- insert:
+    - id: mailbox
+      name: dsh-mailbox

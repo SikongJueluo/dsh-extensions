@@ -1,0 +1,3 @@
+- insert:
+    - id: mailbox
+      name: '/home/sikongjueluo/Projects/dsh-extensions/packages/mailbox/lib/index.js'

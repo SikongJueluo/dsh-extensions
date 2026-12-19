@@ -1,0 +1,339 @@
+@layer theme, base, components, utilities;
+@import 'tailwindcss/theme.css' layer(theme) prefix(dshx);
+@import 'tailwindcss/utilities.css' layer(utilities) prefix(dshx);
+@import '@dsh-extensions/ui/theme.css';
+
+@source "./**/*.tsx";
+@source "../../../ui/src/**/*.tsx";
+
+.dsh-mailbox {
+  --dsh-mailbox-top: 64px;
+  --dsh-mailbox-trigger-size: 40px;
+  --dsh-mailbox-bottom: 16px;
+  position: fixed;
+  top: calc(var(--dsh-frame-overlay-top, 0px) + var(--dsh-mailbox-top));
+  right: 16px;
+  z-index: 50;
+  max-width: 100vw;
+  pointer-events: none;
+}
+
+.dsh-mailbox-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.dsh-mailbox-trigger {
+  position: relative;
+  width: var(--dsh-mailbox-trigger-size);
+  height: var(--dsh-mailbox-trigger-size);
+  flex: none;
+  padding: 0;
+  border-color: var(--dsw-alias-border-l1);
+  border-radius: 50%;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  pointer-events: auto;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.dsh-mailbox-trigger[aria-expanded='true'] {
+  border-color: var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-primary);
+}
+
+.dsh-mailbox-trigger:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.dsh-mailbox-dot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--dsw-alias-bg-layer-1);
+  border-radius: 999px;
+  background: var(--dsw-alias-state-error-primary);
+  box-sizing: content-box;
+  animation: dsh-mailbox-dot-in 160ms ease-out;
+}
+
+.dsh-mailbox-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(360px, calc(100vw - 24px));
+  max-height: calc(
+    100vh - var(--dsh-frame-overlay-top, 0px) - var(--dsh-mailbox-top) -
+      var(--dsh-mailbox-trigger-size) - var(--dsh-mailbox-bottom)
+  );
+  max-height: calc(
+    100dvh - var(--dsh-frame-overlay-top, 0px) - var(--dsh-mailbox-top) -
+      var(--dsh-mailbox-trigger-size) - var(--dsh-mailbox-bottom)
+  );
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 180ms ease-in,
+    visibility 0s linear 180ms;
+}
+
+.dsh-mailbox-panel[data-open='true'] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 220ms ease-out;
+}
+
+.dsh-mailbox-card-dismiss {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.dsh-mailbox-alert {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 8px 0;
+  background: var(--dsw-alias-bg-layer-1);
+  line-height: 18px;
+}
+
+.dsh-mailbox-alert > span {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.dsh-mailbox-alert > button {
+  flex: none;
+}
+
+.dsh-mailbox-list {
+  --dsh-mailbox-fade: 14px;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: var(--dsh-mailbox-fade) 8px;
+  scroll-padding-block: var(--dsh-mailbox-fade);
+  mask-image: linear-gradient(
+    transparent,
+    black var(--dsh-mailbox-fade),
+    black calc(100% - var(--dsh-mailbox-fade)),
+    transparent
+  );
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+  -webkit-overflow-scrolling: touch;
+}
+
+.dsh-mailbox-item {
+  position: relative;
+  min-width: 0;
+  flex: none;
+  animation: dsh-mailbox-item-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.dsh-mailbox-card {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  border-color: var(--dsw-alias-border-l1);
+  border-radius: 18px;
+  background: var(--dsw-alias-bg-layer-1);
+  transition:
+    border-color 140ms ease,
+    opacity 140ms ease;
+}
+
+.dsh-mailbox-card[data-pending='true'] {
+  opacity: 0.62;
+}
+
+.dsh-mailbox-card-open {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 64px;
+  padding: 10px 42px 10px 14px;
+  border-radius: inherit;
+  text-align: left;
+  white-space: normal;
+}
+
+.dsh-mailbox-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.dsh-mailbox-card-title,
+.dsh-mailbox-card-preview {
+  display: -webkit-box;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+}
+
+.dsh-mailbox-card-title {
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: -0.01em;
+  -webkit-line-clamp: 2;
+}
+
+.dsh-mailbox-card-preview {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  -webkit-line-clamp: 2;
+}
+
+.dsh-mailbox-card-preview[data-unavailable='true'] {
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.dsh-mailbox-card-dismiss {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+}
+
+.dsh-mailbox-card-retry {
+  height: 28px;
+  margin: 0 8px 5px 7px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.dsh-mailbox-empty {
+  align-self: flex-end;
+  padding: 8px 14px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+  text-align: center;
+}
+
+@keyframes dsh-mailbox-dot-in {
+  from {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes dsh-mailbox-item-in {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (hover: hover) {
+  .dsh-mailbox-trigger:hover:not(:disabled),
+  .dsh-mailbox-card-dismiss:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .dsh-mailbox-card:hover {
+    border-color: var(--dsw-alias-border-l2);
+  }
+
+  .dsh-mailbox-card-open:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+@media (max-width: 480px) {
+  .dsh-mailbox {
+    --dsh-mailbox-top: 56px;
+    --dsh-mailbox-trigger-size: 44px;
+    --dsh-mailbox-bottom: 12px;
+    right: 12px;
+    left: 12px;
+  }
+
+  .dsh-mailbox-panel {
+    width: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .dsh-mailbox {
+    --dsh-mailbox-trigger-size: 44px;
+  }
+}
+
+@media (max-width: 480px), (pointer: coarse) {
+  .dsh-mailbox-trigger,
+  .dsh-mailbox-card-dismiss {
+    width: 44px;
+    height: 44px;
+  }
+
+  .dsh-mailbox-card-dismiss {
+    top: 3px;
+    right: 3px;
+  }
+
+  .dsh-mailbox-card-open {
+    min-height: 64px;
+    padding-right: 52px;
+  }
+
+  .dsh-mailbox-card-retry,
+  .dsh-mailbox-alert > button {
+    height: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dsh-mailbox-trigger,
+  .dsh-mailbox-dot,
+  .dsh-mailbox-panel,
+  .dsh-mailbox-item,
+  .dsh-mailbox-card {
+    animation: none;
+    transition: none;
+  }
+}
