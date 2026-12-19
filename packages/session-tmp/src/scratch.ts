@@ -1,5 +1,5 @@
 /**
- * Scratch-directory mechanics: one absolute, owner-controlled root below /tmp, one `session-<hash>`
+ * Scratch-directory mechanics: one absolute, owner-controlled root outside /tmp, one `session-<hash>`
  * directory per root session, and a startup sweep that only ever removes entries of that exact shape.
  * @module dsh-session-tmp/scratch
  */
@@ -17,8 +17,9 @@ import {
 } from 'node:fs'
 import type { Stats } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 
-export const DEFAULT_SCRATCH_ROOT = '/tmp/dsh-scratch'
+export const DEFAULT_SCRATCH_ROOT = dshHomePath('scratch')
 
 const SESSION_DIR_RE = /^session-[0-9a-f]{12}$/u
 const DAY_MS = 86_400_000

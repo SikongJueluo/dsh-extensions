@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   SESSION_FORMAT_VERSION,
   Session,
@@ -126,8 +126,9 @@ describe('scratchDirName', () => {
 })
 
 describe('DEFAULT_SCRATCH_ROOT', () => {
-  it('points at the plugin scratch root below /tmp', () => {
-    expect(DEFAULT_SCRATCH_ROOT).toBe('/tmp/dsh-scratch')
+  it('lives outside /tmp so bash can still resolve it', () => {
+    expect(basename(DEFAULT_SCRATCH_ROOT)).toBe('scratch')
+    expect(DEFAULT_SCRATCH_ROOT.startsWith('/tmp/')).toBe(false)
   })
 })
 
