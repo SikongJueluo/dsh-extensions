@@ -67,6 +67,7 @@ export function preview(cut: SessionObservation, ref: Reference): Card {
     id: identity(ref),
     sessionId: ref.sessionId,
     kind: ref.kind,
+    ...(ref.kind === 'result' && { endSeq: ref.seq }),
     title: cut.projections?.values.title ?? ref.sessionId,
     preview: text ? excerpt(text) : null,
   }

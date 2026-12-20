@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
 import { Inbox } from '../../src/client/Inbox'
 import { excerpt } from '../../src/shared'
+import { checkReading } from './reading.test'
 import '../../../../.storybook/preview.css'
 import '../../src/client/styles.css'
 
@@ -135,6 +136,7 @@ if (window === window.parent && new URLSearchParams(location.search).has('touch'
   const status = window.parent.document.documentElement
   try {
     await run()
+    await checkReading()
     status.dataset.check = 'passed'
   } catch (error) {
     status.dataset.failure = String(error)

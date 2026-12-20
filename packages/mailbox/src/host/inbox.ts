@@ -30,6 +30,7 @@ function placeholder(ref: Reference): Card {
     sessionId: ref.sessionId,
     title: ref.sessionId,
     kind: ref.kind,
+    ...(ref.kind === 'result' && { endSeq: ref.seq }),
     preview: null,
   }
 }

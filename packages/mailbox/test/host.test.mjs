@@ -160,6 +160,10 @@ test('each successful turn uses its own final text; no progress, failed turns or
     cards.map((card) => card.preview),
     ['two', 'one'],
   )
+  assert.deepEqual(
+    cards.map((card) => card.endSeq),
+    [5, 2],
+  )
   assert.equal(cards[0].title, 'Session a')
   assert.ok(!JSON.stringify(host.snapshot()).includes('one'))
   const dismissal = host.request({ ids: [cards[1].id] })

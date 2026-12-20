@@ -2,6 +2,7 @@ export interface Card {
   id: string
   sessionId: string
   kind: 'approval' | 'question' | 'result'
+  endSeq?: number
   title: string
   preview: string | null
 }

@@ -15,9 +15,9 @@ const card = (id, sessionId, kind = 'result', preview = id) => ({
 })
 const approval = card('approval-1', 'A', 'approval')
 const question = card('question-1', 'B', 'question')
-const first = card('first', 'C')
-const second = card('second', 'C')
-const unreadable = card('offline', 'C', 'result', null)
+const first = { ...card('first', 'C'), endSeq: 12 }
+const second = { ...card('second', 'C'), endSeq: 24 }
+const unreadable = { ...card('offline', 'C', 'result', null), endSeq: 3 }
 
 function changes() {
   const listeners = new Set()
@@ -57,6 +57,7 @@ async function fixture(t, cards, initial = 'A') {
   const server = {
     cards,
     state: undefined,
+    emissions: [],
     calls,
     jumps,
     page,
@@ -87,6 +88,12 @@ async function fixture(t, cards, initial = 'A') {
     phase: 'ready',
     byId: current ? { [current]: { id: current, retainedBy: { mainView: 1 } } } : {},
   })
+  const viewport = changes()
+  viewport.readThrough = () => undefined
+  server.bottom = (id, seq = first.endSeq) => {
+    viewport.readThrough = (target) => (target === id ? seq : undefined)
+    viewport.notify()
+  }
   const actions = connectInbox(
     { list, binding },
     (id) => {
@@ -95,8 +102,10 @@ async function fixture(t, cards, initial = 'A') {
     },
     (state) => {
       server.state = state
+      server.emissions.push(server.ids())
     },
     () => {},
+    viewport,
   )
   t.after(() => {
     actions.dispose()
@@ -108,10 +117,80 @@ async function fixture(t, cards, initial = 'A') {
   return { actions, server }
 }
 
-test('sidebar navigation only clears readable results from the newly opened session', async (t) => {
+test('scrolling to the bottom clears the current reply without another navigation', async (t) => {
+  const { server } = await fixture(t, [first], 'C')
+  assert.deepEqual(server.ids(), ['first'])
+  server.bottom('C')
+  await turn()
+  assert.deepEqual(server.ids(), [])
+  assert.deepEqual(server.calls, [['first']])
+})
+
+test('opening a session above the bottom keeps its result reminder', async (t) => {
+  const { server } = await fixture(t, [first])
+  server.navigate('C')
+  await turn()
+  assert.deepEqual(server.ids(), ['first'])
+})
+
+test('a reply arriving at the visible bottom never flashes a new reminder', async (t) => {
+  const { actions, server } = await fixture(t, [], 'C')
+  server.bottom('C')
+  server.cards = [first]
+  actions.retry()
+  await turn()
+  assert.deepEqual(server.calls, [['first']])
+  assert.ok(server.emissions.every((ids) => ids.length === 0))
+  server.bottom(null)
+  actions.retry()
+  await turn()
+  assert.deepEqual(server.ids(), [])
+})
+
+test('an earlier rendered tail cannot acknowledge a newer reply, other sessions or pending input', async (t) => {
+  const pending = card('pending', 'C', 'question')
+  const other = { ...first, sessionId: 'D', id: 'other' }
+  const { actions, server } = await fixture(t, [first, pending, other, unreadable], 'C')
+  server.bottom('C')
+  await turn()
+  server.cards.push(second)
+  actions.retry()
+  await turn()
+  assert.deepEqual(server.ids(), ['pending', 'other', 'offline', 'second'])
+  server.bottom('C', second.endSeq)
+  await turn()
+  assert.deepEqual(server.calls, [['first'], ['second']])
+  assert.deepEqual(server.ids(), ['pending', 'other', 'offline'])
+})
+
+test('only the visible open main session can acknowledge and failed writes restore reminders', async (t) => {
+  const { actions, server } = await fixture(t, [first], 'C')
+  server.page.hidden = true
+  server.bottom('C')
+  server.page.hidden = false
+  server.update('C', 'loading')
+  server.bottom('C')
+  server.update('C', 'open')
+  server.bottom('D')
+  assert.deepEqual(server.calls, [])
+  server.remove = () => new Response(null, { status: 503 })
+  server.bottom('C')
+  server.bottom('C')
+  await turn()
+  assert.deepEqual(server.calls, [['first']])
+  assert.equal(server.state.error, 'sync')
+  assert.deepEqual(server.ids(), ['first'])
+  server.remove = () => Response.json({ ok: true })
+  actions.retry()
+  await turn()
+  assert.deepEqual(server.ids(), [])
+})
+
+test('sidebar navigation only clears readable results at the newly opened session bottom', async (t) => {
   const { server } = await fixture(t, [approval, question, first, second, unreadable])
   server.navigate('B')
   await turn()
+  server.bottom('C', second.endSeq)
   assert.deepEqual(server.calls, [])
   server.navigate('C')
   await turn()

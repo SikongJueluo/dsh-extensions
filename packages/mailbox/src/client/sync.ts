@@ -1,5 +1,6 @@
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { Card } from '../shared'
+import type { ChatViewport } from './viewport'
 
 export interface InboxState {
   cards: readonly Card[]
@@ -21,6 +22,8 @@ function isCard(item: unknown): item is Card {
     (item.kind === 'approval' || item.kind === 'question' || item.kind === 'result') &&
     'title' in item &&
     typeof item.title === 'string' &&
+    (!('endSeq' in item) ||
+      (Number.isSafeInteger(item.endSeq) && typeof item.endSeq === 'number' && item.endSeq >= 0)) &&
     'preview' in item &&
     (item.preview === null || typeof item.preview === 'string')
   )
@@ -70,6 +73,7 @@ export function connectInbox(
   openSession: (id: string) => void,
   publish: (state: InboxState) => void,
   warn: (error: unknown) => void,
+  viewport: Pick<ChatViewport, 'readThrough' | 'subscribe'>,
 ) {
   const lifetime = new AbortController()
   const { signal } = lifetime
@@ -81,7 +85,13 @@ export function connectInbox(
   let selectedId = selected(sessions)
   let cancelWait: (() => void) | undefined
   let failedOpen: Card | undefined
-  const emit = () => publish({ cards, busy, error })
+  const dismissing = new Set<string>()
+  const emit = () =>
+    publish({
+      cards: dismissing.size > 0 ? cards.filter((card) => !dismissing.has(card.id)) : cards,
+      busy,
+      error,
+    })
 
   async function refresh() {
     if (reading || signal.aborted) return
@@ -95,6 +105,7 @@ export function connectInbox(
         error = null
         failedOpen = undefined
       }
+      acknowledgeVisible()
       emit()
     } catch (reason) {
       if (signal.aborted || atStart !== revision) return
@@ -107,8 +118,10 @@ export function connectInbox(
     }
   }
 
-  async function dismiss(ids: string[]) {
+  async function dismiss(requested: string[]) {
+    const ids = requested.filter((id) => !dismissing.has(id))
     if (ids.length === 0 || signal.aborted) return
+    for (const id of ids) dismissing.add(id)
     try {
       const body = await request('dismiss', signal, ids)
       if (signal.aborted) return
@@ -126,37 +139,47 @@ export function connectInbox(
       warn(reason)
       cancelWait?.()
       error = 'sync'
+    } finally {
+      for (const id of ids) dismissing.delete(id)
     }
     emit()
   }
 
-  function failOpen(card?: Card) {
+  function acknowledgeVisible() {
+    if (signal.aborted || document.hidden || error === 'sync' || !selectedId) return
+    const results = cards.filter(
+      (item) =>
+        item.sessionId === selectedId &&
+        item.kind === 'result' &&
+        item.preview !== null &&
+        !dismissing.has(item.id),
+    )
+    if (results.length === 0 || selected(sessions) !== selectedId) return
+    const snapshot = sessions.binding(selectedId)?.session.getSnapshot()
+    if (snapshot?.openState !== 'open' || snapshot.sessionId !== selectedId || snapshot.removed)
+      return
+    const through = viewport.readThrough(selectedId)
+    if (through === undefined) return
+    const read = results.filter((item) => item.endSeq !== undefined && item.endSeq <= through)
+    if (read.length > 0) void dismiss(read.map((item) => item.id))
+  }
+
+  function failOpen(card: Card) {
     cancelWait?.()
     failedOpen = card
     error = 'open'
     emit()
   }
 
-  function confirm(target: string, clicked?: Card) {
-    cancelWait?.()
-    const ids = new Set(
-      cards
-        .filter(
-          (item) =>
-            item.sessionId === target &&
-            item.preview !== null &&
-            (item.kind === 'result' || item.id === clicked?.id),
-        )
-        .map((item) => item.id),
-    )
-    if (ids.size === 0 || error === 'sync') return
+  function confirm(clicked: Card) {
+    const target = clicked.sessionId
     const id = selected(sessions)
     const session = id === target ? sessions.binding(id)?.session : undefined
     if (!session) {
       failOpen(clicked)
       return
     }
-    busy = clicked?.id ?? null
+    busy = clicked.id
     const check = () => {
       if (signal.aborted || cancelWait !== cancel) return
       const snapshot = session.getSnapshot()
@@ -175,8 +198,13 @@ export function connectInbox(
         return
       }
       cancel()
-      const readable = cards.filter((item) => ids.has(item.id) && item.preview !== null)
-      if (error !== 'sync') void dismiss(readable.map((item) => item.id))
+      if (
+        error !== 'sync' &&
+        cards.some((item) => item.id === clicked.id && item.preview !== null)
+      ) {
+        void dismiss([clicked.id])
+      }
+      acknowledgeVisible()
       emit()
     }
     const unsubscribe = session.subscribe(check)
@@ -209,7 +237,7 @@ export function connectInbox(
       return
     }
     selectedId = selected(sessions)
-    confirm(card.sessionId, card)
+    confirm(card)
   }
 
   /** A switch retains the new main view before releasing the previous one in the same stack. */
@@ -222,9 +250,10 @@ export function connectInbox(
       cancelWait()
       emit()
     }
-    if (previous && selectedId && !document.hidden) confirm(selectedId)
+    acknowledgeVisible()
   }
 
+  const stopReading = viewport.subscribe(acknowledgeVisible)
   const unsubscribe = sessions.list.subscribe(() => queueMicrotask(onSelection))
   const poll = setInterval(() => void refresh(), 3000)
   void refresh()
@@ -241,6 +270,7 @@ export function connectInbox(
     dispose() {
       lifetime.abort()
       clearInterval(poll)
+      stopReading()
       unsubscribe()
       cancelWait?.()
     },
