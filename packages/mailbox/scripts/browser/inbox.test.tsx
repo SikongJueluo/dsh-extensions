@@ -73,6 +73,21 @@ function check(condition: unknown, label: string): asserts condition {
   if (!condition) throw new Error(label)
 }
 
+function checkCircle(element: Element) {
+  const { width, height } = element.getBoundingClientRect()
+  const style = getComputedStyle(element)
+  const shape = style.getPropertyValue('corner-shape')
+  const radius = style.borderRadius
+  const round =
+    !CSS.supports('corner-shape: superellipse(1.5)') ||
+    shape === 'round' ||
+    shape === 'superellipse(1)'
+  check(
+    width > 0 && width === height && round && radius === '50%',
+    `Expected circle: ${width}x${height}, radius ${radius}, corner-shape ${shape}`,
+  )
+}
+
 async function run() {
   if (new URLSearchParams(location.search).has('touch')) {
     check(innerWidth === 360, `Expected 360px, got ${innerWidth}`)
@@ -80,15 +95,19 @@ async function run() {
   render([])
   await delay(80)
   check(trigger() && !dot(), 'Empty inbox')
+  checkCircle(trigger())
   const rect = trigger().getBoundingClientRect()
   check(rect.top >= 0 && rect.top < 100 && rect.right > innerWidth - 100, 'Top right')
   scrollTo(0, 200)
   check(scrollY > 0 && trigger().getBoundingClientRect().top === rect.top, 'Fixed while scrolling')
   render(sample)
   await delay(400)
-  check(dot(), 'Unread dot')
+  const unread = dot()
+  check(unread, 'Unread dot')
+  checkCircle(unread)
   trigger().click()
   await delay(550)
+  checkCircle(trigger())
   const first = open(sample[0])
   check(first && first.textContent.includes(sample[0].preview), 'First preview')
   const list = first.closest('.dsh-mailbox-list')

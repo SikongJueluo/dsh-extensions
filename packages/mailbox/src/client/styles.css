@@ -32,6 +32,7 @@
   padding: 0;
   border-color: var(--dsw-alias-border-l1);
   border-radius: 50%;
+  corner-shape: round;
   background: var(--dsw-alias-bg-layer-1);
   color: var(--dsw-alias-label-secondary);
   pointer-events: auto;
@@ -58,7 +59,8 @@
   width: 9px;
   height: 9px;
   border: 2px solid var(--dsw-alias-bg-layer-1);
-  border-radius: 999px;
+  border-radius: 50%;
+  corner-shape: round;
   background: var(--dsw-alias-state-error-primary);
   box-sizing: content-box;
   animation: dsh-mailbox-dot-in 160ms ease-out;
